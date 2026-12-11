@@ -4701,8 +4701,8 @@ func TestLegacyMatchRowsRelabeledOnce(t *testing.T) {
 	if err := reopened.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("expected user_version 1 after migration, got %d", version)
+	if version != 2 {
+		t.Fatalf("expected user_version 2 after migration, got %d", version)
 	}
 
 	for _, stmt := range []string{

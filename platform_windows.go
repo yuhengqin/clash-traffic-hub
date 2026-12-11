@@ -807,6 +807,9 @@ func runPlatform() error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	if _, configured := os.LookupEnv("TRAFFIC_MONITOR_LISTEN"); !configured {
+		cfg.ListenAddr = "127.0.0.1:18081"
+	}
 
 	exePath, err := resolveExecutablePath()
 	if err != nil {

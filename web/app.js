@@ -44,6 +44,7 @@ const drilldownConfig = {
 const DIMENSION_STORAGE_KEY = "traffic-monitor:selected-dimension"
 const RANGE_STORAGE_KEY = "traffic-monitor:selected-range"
 const MODE_STORAGE_KEY = "traffic-monitor:display-mode"
+const SOURCE_STORAGE_KEY = "traffic-monitor:data-source"
 const MAX_LIST_ROWS = 50
 const autoSwitchStatusLabels = {
   switched: "已切换目标节点",
@@ -122,6 +123,9 @@ const elements = {
 
 const state = {
   source: "local",
+  localDeviceId: "local",
+  hubMode: false,
+  devices: [],
   lastTrendPoints: [],
   trendPlotPoints: [],
   trendHoverIndex: -1,
@@ -428,13 +432,88 @@ function syncDimensionTabs() {
   })
 }
 
+function isLoopbackHost() {
+  return ["localhost", "127.0.0.1", "[::1]", "::1"].includes(window.location.hostname)
+}
+
+function isMultiDeviceMode() {
+  return state.hubMode || state.devices.length > 1
+}
+
+function usesLegacyRemote() {
+  return !isMultiDeviceMode() && state.source === "lenovo" &&
+    !state.devices.some((device) => device.deviceId === "lenovo")
+}
+
+function canUseLocalControls() {
+  return isLoopbackHost() && state.source === state.localDeviceId
+}
+
+function requiresMihomoSetup() {
+  return !state.hubMode && canUseLocalControls() && !state.mihomoSettings.url
+}
+
+function syncSourceControls() {
+  const disabled = !canUseLocalControls()
+  const reason = disabled ? "请在对应设备的本机看板中修改" : ""
+  elements.settingsBtn.disabled = disabled
+  elements.autoSwitchBtn.disabled = disabled
+  elements.settingsBtn.title = reason
+  elements.autoSwitchBtn.title = reason
+}
+
+async function loadDeviceSources() {
+  const catalog = await fetchJSON("/api/devices").catch(() => null)
+  if (catalog && Array.isArray(catalog.devices) && catalog.localDeviceId) {
+    state.devices = catalog.devices
+    state.hubMode = Boolean(catalog.hubMode)
+    state.localDeviceId = catalog.localDeviceId
+
+    const options = isMultiDeviceMode()
+      ? [new Option("全部设备", "all"), ...state.devices.map((device) =>
+        new Option(device.isLocal ? `${device.deviceId}（本机）` : device.deviceId, device.deviceId))]
+      : [new Option("本机", state.localDeviceId)]
+    if (!isMultiDeviceMode() && state.localDeviceId !== "lenovo") {
+      options.push(new Option("Lenovo", "lenovo"))
+    }
+    elements.dataSource.replaceChildren(...options)
+  }
+
+  let savedSource
+  try {
+    savedSource = window.localStorage.getItem(SOURCE_STORAGE_KEY)
+  } catch {
+    // The selector remains usable when storage is unavailable.
+  }
+  const requestedSource = new URLSearchParams(window.location.search).get("device")
+  const available = Array.from(elements.dataSource.options, (option) => option.value)
+  state.source = [requestedSource, savedSource].find((value) => available.includes(value)) ||
+    (state.hubMode ? "all" : state.localDeviceId)
+  elements.dataSource.value = state.source
+  syncSourceControls()
+}
+
 function syncContextSummary() {
   const config = drilldownConfig[elements.dimension.value] || drilldownConfig.sourceIP
-  elements.runtimeConnectionState.textContent = state.source === "lenovo" ? "Lenovo（只读）" : (state.mihomoSettings.url ? "本机已配置" : "本机待配置")
+  if (usesLegacyRemote()) {
+    elements.runtimeConnectionState.textContent = "Lenovo（只读）"
+  } else if (state.source === "all") {
+    elements.runtimeConnectionState.textContent = `中心汇总（全部 ${state.devices.length} 台设备）`
+  } else if (state.source !== state.localDeviceId) {
+    const device = state.devices.find((item) => item.deviceId === state.source)
+    elements.runtimeConnectionState.textContent = device?.lastUploadAt || device?.lastBucketEnd
+      ? `已上报（${state.source}）` : `等待上报（${state.source}）`
+  } else {
+    elements.runtimeConnectionState.textContent = state.mihomoSettings.url ? "本机已配置" : "本机待配置"
+  }
+
   elements.runtimeDimension.textContent = config.primaryTitle
   elements.runtimeRangeLabel.textContent = currentRangeLabel()
-  elements.runtimeAutoSwitchState.textContent = state.source === "lenovo" ? "不可用" : (state.autoSwitch.enabled ? "已开启" : "未开启")
-  elements.runtimeAutoSwitchMeta.textContent = state.source === "lenovo" ? "服务器数据仅供查看" : buildAutoSwitchSummary()
+  const localControls = canUseLocalControls()
+  elements.runtimeAutoSwitchState.textContent = localControls
+    ? (state.autoSwitch.enabled ? "已开启" : "未开启") : (usesLegacyRemote() ? "不可用" : "各端本机控制")
+  elements.runtimeAutoSwitchMeta.textContent = localControls
+    ? buildAutoSwitchSummary() : (usesLegacyRemote() ? "服务器数据仅供查看" : "请在对应设备上修改")
 
   if (!state.selectedPrimary) {
     elements.selectionPath.textContent = `当前维度为${config.countLabel}，等待选择主分组。`
@@ -499,10 +578,17 @@ async function fetchJSON(path, params) {
     }
   })
 
-  const headers = path.startsWith("/api/traffic/") ? {"X-Traffic-Source": state.source} : {}
+  const headers = {}
+  const legacyRemote = path.startsWith("/api/traffic/") && usesLegacyRemote()
+  if (legacyRemote) {
+    headers["X-Traffic-Source"] = "lenovo"
+  } else if (path.startsWith("/api/traffic/") && (isMultiDeviceMode() || state.source !== "local")) {
+    url.searchParams.set("device", state.source)
+  }
   const response = await fetch(url, {headers})
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}))
+    if (response.status === 502 && legacyRemote) throw new Error("无法连接 Lenovo 监控服务，请检查服务器和局域网连接")
     throw new Error(payload.error || `Request failed: ${response.status}`)
   }
   return response.json()
@@ -764,13 +850,14 @@ async function loadSettings() {
   state.filterDirectTraffic = Boolean(directFilter.enabled)
   state.retentionDays = retention.days || 30
   syncModeUI()
-  state.settingsRequired = !state.mihomoSettings.url
+  state.settingsRequired = requiresMihomoSetup()
   state.settingsOpen = state.settingsRequired
   syncSettingsForm()
   syncSettingsUI()
 }
 
 function openSettingsPanel() {
+  if (!canUseLocalControls()) return
   state.settingsOpen = true
   state.autoSwitchOpen = false
   syncSettingsForm()
@@ -787,6 +874,7 @@ function closeSettingsPanel() {
 }
 
 function openAutoSwitchPanel() {
+  if (!canUseLocalControls()) return
   state.autoSwitchOpen = true
   state.settingsOpen = false
   syncAutoSwitchForm()
@@ -836,7 +924,7 @@ async function saveSettings(event) {
     state.domainGroupingEnabled = groupingPayload.enabled
     state.filterDirectTraffic = directFilterPayload.enabled
     state.retentionDays = retentionDays
-    state.settingsRequired = !state.mihomoSettings.url
+    state.settingsRequired = requiresMihomoSetup()
     state.settingsOpen = false
     syncSettingsForm()
     syncSettingsUI()
@@ -1280,6 +1368,7 @@ function renderTrend(points) {
 
 async function loadSecondaryRows(primaryLabel) {
   const sourceAtStart = state.source
+  const loadAtStart = state.loadSeq
   const { start, end } = getTimeRange()
   const dimension = elements.dimension.value
 
@@ -1309,7 +1398,7 @@ async function loadSecondaryRows(primaryLabel) {
   }
 
   const rows = await fetchJSON(path, params)
-  if (sourceAtStart !== state.source) return
+  if (sourceAtStart !== state.source || loadAtStart !== state.loadSeq) return
   state.secondaryRows = rows
   state.selectedSecondary = subdomainMode ? null : (rows[0]?.label || null)
   renderSecondaryTable(rows)
@@ -1357,7 +1446,7 @@ function resetDetailPanels() {
 }
 
 async function loadData() {
-  if (!state.mihomoSettings.url) {
+  if (requiresMihomoSetup()) {
     state.settingsRequired = true
     state.settingsOpen = true
     syncSettingsUI()
@@ -1415,12 +1504,22 @@ async function loadData() {
     console.error(error)
     if (seq === state.loadSeq) setStatus(error.message || "加载失败", true)
   } finally {
-    elements.refreshBtn.disabled = false
+    if (seq === state.loadSeq) elements.refreshBtn.disabled = false
   }
 }
 
 elements.dataSource.addEventListener("change", () => {
   state.source = elements.dataSource.value
+  try {
+    window.localStorage.setItem(SOURCE_STORAGE_KEY, state.source)
+  } catch {
+    // A storage error does not affect the current selection.
+  }
+  const url = new URL(window.location.href)
+  if (url.searchParams.has("device")) {
+    url.searchParams.set("device", state.source)
+    window.history.replaceState(null, "", url)
+  }
   state.loadSeq++
   state.detailSeq++
   state.primaryRows = []
@@ -1429,11 +1528,16 @@ elements.dataSource.addEventListener("change", () => {
   renderPrimaryTable([])
   renderTrend([])
   resetDetailPanels()
-  const remote = state.source === "lenovo"
-  elements.settingsBtn.disabled = remote
-  elements.autoSwitchBtn.disabled = remote
-  elements.settingsBtn.title = remote ? "Lenovo 数据为只读" : ""
-  elements.autoSwitchBtn.title = remote ? "Lenovo 数据为只读" : ""
+  syncSourceControls()
+  state.settingsRequired = requiresMihomoSetup()
+  state.settingsOpen = state.settingsRequired
+  state.autoSwitchOpen = false
+  syncSettingsUI()
+  syncAutoSwitchUI()
+  elements.refreshBtn.disabled = false
+  if (canUseLocalControls() && !state.settingsRequired) {
+    refreshAutoSwitchData().catch(console.error)
+  }
   loadData()
 })
 
@@ -1611,19 +1715,24 @@ async function initializeApp() {
   syncAutoSwitchUI()
 
   try {
+    await loadDeviceSources()
     await loadSettings()
     if (state.settingsRequired) {
       setStatus("请先填写 Mihomo URL 和 Secret")
       return
     }
-    await refreshAutoSwitchData()
+    if (canUseLocalControls()) {
+      refreshAutoSwitchData().catch(console.error)
+    }
     await loadData()
   } catch (error) {
     console.error(error)
-    state.settingsRequired = true
-    state.settingsOpen = true
+    state.settingsRequired = requiresMihomoSetup()
+    state.settingsOpen = state.settingsRequired
     syncSettingsUI()
-    setStatus(error.message || "加载 Mihomo 设置失败", true)
+    setStatus(error.message || "加载看板设置失败", true)
+  } finally {
+    elements.dataSource.disabled = false
   }
 }
 

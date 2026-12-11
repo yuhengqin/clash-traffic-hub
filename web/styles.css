@@ -208,6 +208,11 @@ select {
   min-width: 0;
 }
 
+#dataSource {
+  min-height: 28px;
+  max-width: min(13rem, 100%);
+}
+
 #range {
   width: 84px;
 }
@@ -249,7 +254,12 @@ select {
     background-color 180ms ease;
 }
 
-.toolbar-action:hover,
+.toolbar-action:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.toolbar-action:enabled:hover,
 .mode-tab:hover,
 .dimension-tab:hover {
   transform: translateY(-1px);
@@ -351,6 +361,7 @@ select {
 }
 
 .summary-value {
+  overflow-wrap: anywhere;
   font-size: 16px;
   font-weight: 800;
 }

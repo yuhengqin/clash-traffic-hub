@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -49,9 +50,13 @@ var isContainerRuntime = func() bool {
 var collectorShutdownTimeout = 5 * time.Second
 
 type config struct {
-	ListenAddr   string
-	MihomoURL    string
-	MihomoSecret string
+	ListenAddr     string
+	MihomoURL      string
+	MihomoSecret   string
+	DeviceID       string
+	HubMode        bool
+	UploadURL      string
+	UploadInterval time.Duration
 }
 
 type mihomoSettings struct {
@@ -179,6 +184,16 @@ type mihomoProxiesResponse struct {
 }
 
 type service struct {
+	deviceID               string
+	hubMode                bool
+	uploadURL              string
+	uploadInterval         time.Duration
+	uploadClient           *http.Client
+	clockOffsetMS          int64        // owned by the uploader
+	lastLoggedShiftMS      int64        // owned by the uploader
+	trafficMu              sync.RWMutex // protects buffer-to-database transfers and summary reads
+	syncVer                int64        // protected by trafficMu
+	remoteURL              string
 	db                     *sql.DB
 	client                 *http.Client
 	now                    func() time.Time
@@ -203,6 +218,7 @@ type service struct {
 }
 
 type aggregatedEntry struct {
+	DeviceID      string
 	BucketStart   int64
 	BucketEnd     int64
 	SourceIP      string
@@ -235,6 +251,7 @@ type application struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	collectorDone chan struct{}
+	uploaderDone  chan struct{}
 	serverErr     chan error
 	shutdownOnce  sync.Once
 	shutdownErr   error
@@ -248,7 +265,12 @@ func main() {
 }
 
 func newApplication(cfg config, dbPath string) (*application, error) {
-	db, err := openDatabase(dbPath)
+	cfg.DeviceID = localDeviceID(cfg.DeviceID)
+	if cfg.DeviceID == "all" {
+		return nil, errors.New("TRAFFIC_MONITOR_DEVICE_ID cannot be all")
+	}
+	cfg.UploadInterval = uploadIntervalOrDefault(cfg.UploadInterval)
+	db, err := openDatabaseForDevice(dbPath, cfg.DeviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -272,12 +294,30 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		return closeDBOnError(fmt.Errorf("resolve mihomo settings: %w", err))
 	}
 
+	var syncVer int64
+	if err := db.QueryRow(`SELECT COALESCE(MAX(sync_ver), 0) FROM traffic_aggregated WHERE device_id = ?`,
+		cfg.DeviceID).Scan(&syncVer); err != nil {
+		return closeDBOnError(fmt.Errorf("load local sync version: %w", err))
+	}
+	// The cursor can outlive every aggregate after retention or a manual clear.
+	cursor, err := readUploadCursor(context.Background(), db, cfg.DeviceID)
+	if err != nil {
+		return closeDBOnError(fmt.Errorf("load upload cursor: %w", err))
+	}
+	syncVer = maxInt64(syncVer, cursor)
+
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return closeDBOnError(fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err))
 	}
 
 	svc := &service{
+		deviceID:               cfg.DeviceID,
+		hubMode:                cfg.HubMode,
+		uploadURL:              cfg.UploadURL,
+		uploadInterval:         cfg.UploadInterval,
+		syncVer:                syncVer,
+		remoteURL:              getenv("TRAFFIC_MONITOR_REMOTE_URL", "http://192.168.0.105:18080"),
 		db:                     db,
 		client:                 &http.Client{Timeout: 10 * time.Second},
 		now:                    time.Now,
@@ -309,6 +349,14 @@ func (a *application) start() {
 		defer close(collectorDone)
 		a.svc.runCollector(a.ctx)
 	}()
+
+	if a.svc.uploadURL != "" {
+		a.uploaderDone = make(chan struct{})
+		go func() {
+			defer close(a.uploaderDone)
+			a.svc.runUploader(a.ctx)
+		}()
+	}
 
 	go func() {
 		log.Printf("traffic monitor listening on %s", a.cfg.ListenAddr)
@@ -344,11 +392,20 @@ func (a *application) shutdownApplication() error {
 		errs = append(errs, fmt.Errorf("shutdown server: %w", err))
 	}
 
-	select {
-	case <-a.collectorDone:
-	case <-time.After(collectorShutdownTimeout):
-		log.Printf("collector shutdown timed out")
-		errs = append(errs, errors.New("collector shutdown timed out"))
+	workerCtx, stopWaiting := context.WithTimeout(context.Background(), collectorShutdownTimeout)
+	defer stopWaiting()
+	for _, worker := range []struct {
+		name string
+		done <-chan struct{}
+	}{{"collector", a.collectorDone}, {"uploader", a.uploaderDone}} {
+		if worker.done == nil {
+			continue
+		}
+		select {
+		case <-worker.done:
+		case <-workerCtx.Done():
+			errs = append(errs, fmt.Errorf("%s shutdown timed out", worker.name))
+		}
 	}
 
 	if len(errs) > 0 {
@@ -358,9 +415,19 @@ func (a *application) shutdownApplication() error {
 		return errors.Join(errs...)
 	}
 
-	if err := a.svc.flushAggregateBuffer(); err != nil {
-		log.Printf("flush aggregate buffer on shutdown: %v", err)
-		errs = append(errs, fmt.Errorf("flush aggregate buffer: %w", err))
+	var flushErr error
+	if a.uploaderDone != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		flushErr = a.svc.flushAggregateEntriesContext(ctx, func(*aggregatedEntry) bool { return true })
+		if err := a.svc.syncOnce(ctx); err != nil {
+			log.Printf("final upload failed: %v", err)
+		}
+		cancel()
+	} else {
+		flushErr = a.svc.flushAggregateBuffer()
+	}
+	if flushErr != nil {
+		errs = append(errs, fmt.Errorf("flush aggregate buffer: %w", flushErr))
 	}
 	if err := backfillSummary(a.db, time.Now().UnixMilli()); err != nil {
 		log.Printf("build traffic summary on shutdown: %v", err)
@@ -373,11 +440,25 @@ func (a *application) shutdownApplication() error {
 	return errors.Join(errs...)
 }
 
+var (
+	defaultDeviceID  = ""
+	defaultUploadURL = ""
+)
+
 func loadConfig() (config, error) {
+	interval, err := time.ParseDuration(strings.TrimSpace(os.Getenv("TRAFFIC_MONITOR_UPLOAD_INTERVAL")))
+	if err != nil {
+		interval = defaultUploadInterval
+	}
+	hubMode := strings.TrimSpace(os.Getenv("TRAFFIC_MONITOR_HUB_MODE"))
 	cfg := config{
-		ListenAddr:   getenv("TRAFFIC_MONITOR_LISTEN", defaultListenAddr),
-		MihomoURL:    strings.TrimRight(getenv("MIHOMO_URL", ""), "/"),
-		MihomoSecret: getenv("MIHOMO_SECRET", ""),
+		DeviceID:       localDeviceID(getenv("TRAFFIC_MONITOR_DEVICE_ID", defaultDeviceID)),
+		HubMode:        hubMode == "1" || strings.EqualFold(hubMode, "true"),
+		UploadURL:      strings.TrimRight(getenv("TRAFFIC_MONITOR_UPLOAD_URL", defaultUploadURL), "/"),
+		UploadInterval: clampUploadInterval(interval),
+		ListenAddr:     getenv("TRAFFIC_MONITOR_LISTEN", defaultListenAddr),
+		MihomoURL:      strings.TrimRight(getenv("MIHOMO_URL", ""), "/"),
+		MihomoSecret:   getenv("MIHOMO_SECRET", ""),
 	}
 
 	return cfg, nil
@@ -391,6 +472,11 @@ func defaultDatabasePath() string {
 }
 
 func openDatabase(path string) (*sql.DB, error) {
+	return openDatabaseForDevice(path, "local")
+}
+
+func openDatabaseForDevice(path, deviceID string) (*sql.DB, error) {
+	deviceID = localDeviceID(deviceID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -439,12 +525,6 @@ func openDatabase(path string) (*sql.DB, error) {
 	-- the other per-column indexes only amplified write cost for a write-only table.
 	CREATE INDEX IF NOT EXISTS idx_traffic_logs_timestamp ON traffic_logs(timestamp);
 
-	CREATE INDEX IF NOT EXISTS idx_traffic_aggregated_bucket ON traffic_aggregated(bucket_start, bucket_end);
-	CREATE INDEX IF NOT EXISTS idx_traffic_aggregated_source_ip ON traffic_aggregated(source_ip);
-	CREATE INDEX IF NOT EXISTS idx_traffic_aggregated_host ON traffic_aggregated(host);
-	CREATE INDEX IF NOT EXISTS idx_traffic_aggregated_process ON traffic_aggregated(process);
-	CREATE INDEX IF NOT EXISTS idx_traffic_aggregated_outbound ON traffic_aggregated(outbound);
-
 	CREATE TABLE IF NOT EXISTS traffic_summary (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		bucket_start INTEGER NOT NULL,
@@ -457,10 +537,6 @@ func openDatabase(path string) (*sql.DB, error) {
 		count INTEGER NOT NULL,
 		UNIQUE(bucket_start, bucket_end, dimension, label, secondary_label)
 	);
-
-	CREATE INDEX IF NOT EXISTS idx_traffic_summary_bucket ON traffic_summary(bucket_start, bucket_end);
-	CREATE INDEX IF NOT EXISTS idx_traffic_summary_dimension_label ON traffic_summary(dimension, label, bucket_start, bucket_end);
-	CREATE INDEX IF NOT EXISTS idx_traffic_summary_secondary_label ON traffic_summary(dimension, secondary_label, bucket_start, bucket_end);
 
 	CREATE TABLE IF NOT EXISTS app_settings (
 		key TEXT PRIMARY KEY,
@@ -505,21 +581,11 @@ func openDatabase(path string) (*sql.DB, error) {
 		`ALTER TABLE traffic_logs ADD COLUMN destination_ip TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE traffic_logs ADD COLUMN chains TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE traffic_logs ADD COLUMN rule_group TEXT NOT NULL DEFAULT 'unknown'`,
+		`ALTER TABLE traffic_aggregated ADD COLUMN destination_ip TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE traffic_aggregated ADD COLUMN chains TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE traffic_aggregated ADD COLUMN rule_group TEXT NOT NULL DEFAULT 'unknown'`,
 	} {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
-			db.Close()
-			return nil, err
-		}
-	}
-
-	// rule_group indexes must be created after the ALTER migrations above:
-	// legacy databases do not have the column yet, and CREATE INDEX runs in the
-	// schema block would fail before the ALTER could add it.
-	for _, stmt := range []string{
-		`CREATE INDEX IF NOT EXISTS idx_traffic_aggregated_rule_group ON traffic_aggregated(rule_group)`,
-	} {
-		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -541,38 +607,18 @@ func openDatabase(path string) (*sql.DB, error) {
 		}
 	}
 
-	// One-time re-label (user_version 0 -> 1): rows persisted before rule
-	// capture got the "match" default. Re-label them to the hidden "unknown"
-	// sentinel so legacy data disappears from the 规则 view while a real
-	// catch-all MATCH rule (which is also labelled "match") stays visible.
-	var userVersion int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
+	if err := migrateDeviceSchema(db, deviceID); err != nil {
 		db.Close()
-		return nil, err
-	}
-	if userVersion < 1 {
-		for _, stmt := range []string{
-			`UPDATE traffic_logs SET rule_group = '` + unknownRuleGroup + `' WHERE rule_group = 'match'`,
-			`UPDATE traffic_aggregated SET rule_group = '` + unknownRuleGroup + `' WHERE rule_group = 'match'`,
-			`UPDATE traffic_summary SET label = '` + unknownRuleGroup + `' WHERE dimension = 'rule' AND label = 'match'`,
-		} {
-			if _, err := db.Exec(stmt); err != nil {
-				db.Close()
-				return nil, err
-			}
-		}
-		if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
-			db.Close()
-			return nil, err
-		}
+		return nil, fmt.Errorf("migrate traffic database: %w", err)
 	}
 
-	currentBucketStart := (time.Now().UnixMilli() / 60000) * 60000
-	if err := backfillAggregatedLogs(db, currentBucketStart); err != nil {
+	nowMS := time.Now().UnixMilli()
+	currentBucketStart := (nowMS / minuteMS) * minuteMS
+	if err := backfillAggregatedLogsForDevice(db, deviceID, currentBucketStart); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if err := backfillSummary(db, time.Now().UnixMilli()); err != nil {
+	if err := backfillSummary(db, nowMS); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -1114,141 +1160,41 @@ func (s *service) switchProxyGroup(ctx context.Context, settings mihomoSettings,
 }
 
 func backfillAggregatedLogs(db *sql.DB, beforeMS int64) error {
-	if beforeMS <= 0 {
-		return nil
-	}
-
-	var lastBucketEnd sql.NullInt64
-	if err := db.QueryRow(`SELECT MAX(bucket_end) FROM traffic_aggregated`).Scan(&lastBucketEnd); err != nil {
-		return err
-	}
-
-	startMS := int64(0)
-	if lastBucketEnd.Valid {
-		startMS = lastBucketEnd.Int64
-	}
-	if startMS >= beforeMS {
-		return nil
-	}
-
-	_, err := db.Exec(`
-		INSERT INTO traffic_aggregated
-		(bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, upload, download, count)
-		SELECT ((timestamp / 60000) * 60000) AS bucket_start,
-		       ((timestamp / 60000) * 60000) + 60000 AS bucket_end,
-		       source_ip,
-		       host,
-		       destination_ip,
-		       process,
-		       outbound,
-		       chains,
-		       rule_group,
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download,
-		       COUNT(*) AS count
-		FROM traffic_logs
-		WHERE timestamp >= ? AND timestamp < ?
-		GROUP BY bucket_start, source_ip, host, destination_ip, process, outbound, chains
-		ON CONFLICT(bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains)
-		DO UPDATE SET
-			upload = excluded.upload,
-			download = excluded.download,
-			count = excluded.count
-	`, startMS, beforeMS)
-	return err
+	return backfillAggregatedLogsForDevice(db, "local", beforeMS)
 }
 
-func backfillSummary(db *sql.DB, beforeMS int64) error {
+func backfillAggregatedLogsForDevice(db *sql.DB, deviceID string, beforeMS int64) error {
 	if beforeMS <= 0 {
 		return nil
 	}
 
-	var lastBucketEnd sql.NullInt64
-	if err := db.QueryRow(`SELECT MAX(bucket_end) FROM traffic_summary`).Scan(&lastBucketEnd); err != nil {
-		return err
-	}
-
-	startMS := int64(0)
-	if lastBucketEnd.Valid {
-		startMS = lastBucketEnd.Int64
-	}
-	endExclusive := (beforeMS / summaryBucketSize) * summaryBucketSize
-	if startMS >= endExclusive {
-		return nil
-	}
-
 	_, err := db.Exec(`
-		INSERT INTO traffic_summary
-		(bucket_start, bucket_end, dimension, label, secondary_label, upload, download, count)
-		SELECT ((bucket_start / ?) * ?) AS bucket_start,
-		       ((bucket_start / ?) * ?) + ? AS bucket_end,
-		       'source_ip',
-		       source_ip,
-		       host,
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download,
-		       COALESCE(SUM(count), 0) AS count
-		FROM traffic_aggregated
-		WHERE bucket_start >= ? AND bucket_start < ?
-		GROUP BY ((bucket_start / ?) * ?), source_ip, host
-
-		UNION ALL
-
-		SELECT ((bucket_start / ?) * ?) AS bucket_start,
-		       ((bucket_start / ?) * ?) + ? AS bucket_end,
-		       'outbound',
-		       outbound,
-		       host,
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download,
-		       COALESCE(SUM(count), 0) AS count
-		FROM traffic_aggregated
-		WHERE bucket_start >= ? AND bucket_start < ?
-		GROUP BY ((bucket_start / ?) * ?), outbound, host
-
-		UNION ALL
-
-		SELECT ((bucket_start / ?) * ?) AS bucket_start,
-		       ((bucket_start / ?) * ?) + ? AS bucket_end,
-		       'rule',
-		       rule_group,
-		       host,
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download,
-		       COALESCE(SUM(count), 0) AS count
-		FROM traffic_aggregated
-		WHERE bucket_start >= ? AND bucket_start < ?
-		GROUP BY ((bucket_start / ?) * ?), rule_group, host
-
-		UNION ALL
-
-		SELECT ((bucket_start / ?) * ?) AS bucket_start,
-		       ((bucket_start / ?) * ?) + ? AS bucket_end,
-		       'total',
-		       'total',
-		       '',
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download,
-		       COALESCE(SUM(count), 0) AS count
-		FROM traffic_aggregated
-		WHERE bucket_start >= ? AND bucket_start < ?
-		GROUP BY ((bucket_start / ?) * ?)
-
-		ON CONFLICT(bucket_start, bucket_end, dimension, label, secondary_label)
-		DO UPDATE SET
-			upload = excluded.upload,
-			download = excluded.download,
-			count = excluded.count
-	`, summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize,
-		startMS, endExclusive, summaryBucketSize, summaryBucketSize,
-		summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize,
-		startMS, endExclusive, summaryBucketSize, summaryBucketSize,
-		summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize,
-		startMS, endExclusive, summaryBucketSize, summaryBucketSize,
-		summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize,
-		startMS, endExclusive, summaryBucketSize, summaryBucketSize,
-		summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize, summaryBucketSize,
-		startMS, endExclusive, summaryBucketSize, summaryBucketSize)
+		WITH previous AS (
+			SELECT COALESCE(MAX(bucket_end), 0) AS bucket_end,
+			       MAX(COALESCE(MAX(sync_ver), 0), COALESCE((
+			           SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = :cursor_key
+			       ), 0)) AS sync_ver
+			FROM traffic_aggregated WHERE device_id = :device
+		), entries AS (
+			SELECT (timestamp / 60000) * 60000 AS bucket_start, source_ip, host, destination_ip,
+			       process, outbound, chains, rule_group, SUM(upload) AS upload,
+			       SUM(download) AS download, COUNT(*) AS count
+			FROM traffic_logs
+			WHERE timestamp >= (SELECT bucket_end FROM previous) AND timestamp < :before
+			GROUP BY (timestamp / 60000) * 60000, source_ip, host, destination_ip, process, outbound, chains
+		)
+		INSERT INTO traffic_aggregated
+		(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
+		 chains, rule_group, upload, download, count, sync_ver, updated_at)
+		SELECT :device, bucket_start, bucket_start + 60000, source_ip, host, destination_ip, process,
+		       outbound, chains, rule_group, upload, download, count, (SELECT sync_ver FROM previous) +
+		       ROW_NUMBER() OVER (ORDER BY bucket_start, source_ip, host, destination_ip, process, outbound, chains),
+		       bucket_start + 60000
+		FROM entries WHERE true
+		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains)
+		DO UPDATE SET upload = excluded.upload, download = excluded.download, count = excluded.count,
+		              sync_ver = excluded.sync_ver, updated_at = excluded.updated_at
+	`, sql.Named("device", deviceID), sql.Named("before", beforeMS), sql.Named("cursor_key", deviceUploadCursorKey(deviceID)))
 	return err
 }
 
@@ -1271,12 +1217,18 @@ func (s *service) runCollector(ctx context.Context) {
 func (s *service) collectOnce(ctx context.Context) {
 	settings := s.currentMihomoSettings()
 	if settings.URL == "" {
+		if s.hubMode {
+			s.maintainTraffic(s.currentTime())
+		}
 		return
 	}
 
 	resp, err := s.fetchConnections(ctx, settings)
 	if err != nil {
 		log.Printf("poll Mihomo connections: %v", err)
+		if s.hubMode && ctx.Err() == nil {
+			s.maintainTraffic(s.currentTime())
+		}
 		return
 	}
 	s.mu.Lock()
@@ -1507,8 +1459,17 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		log.Printf("flush aggregate buffer: %v", err)
 	}
 
-	if time.Since(s.lastSummaryBuild) >= summaryBuildInterval {
-		if err := backfillSummary(s.db, nowMS); err != nil {
+	s.maintainTraffic(now)
+	return nil
+}
+
+func (s *service) maintainTraffic(now time.Time) {
+	nowMS := now.UnixMilli()
+	if now.Sub(s.lastSummaryBuild) >= summaryBuildInterval {
+		s.trafficMu.Lock()
+		err := backfillSummary(s.db, nowMS)
+		s.trafficMu.Unlock()
+		if err != nil {
 			log.Printf("build traffic summary: %v", err)
 		} else {
 			s.lastSummaryBuild = now
@@ -1530,8 +1491,6 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 			s.lastCheckpoint = now
 		}
 	}
-
-	return nil
 }
 
 func (s *service) evaluateAutoSwitch(ctx context.Context, logs []trafficLog, nowMS int64) error {
@@ -2061,17 +2020,10 @@ func (s *service) insertLogs(logs []trafficLog) error {
 }
 
 func (s *service) cleanupOldLogs(nowMS int64) error {
-	if _, err := s.db.Exec(`DELETE FROM traffic_logs`); err != nil {
-		return err
-	}
-
-	aggCutoff := nowMS - int64(s.aggregateRetentionDays)*86400000
-	if _, err := s.db.Exec(`DELETE FROM traffic_aggregated WHERE bucket_end < ?`, aggCutoff); err != nil {
-		return err
-	}
-
-	summaryCutoff := nowMS - int64(s.aggregateRetentionDays)*4*86400000
-	if _, err := s.db.Exec(`DELETE FROM traffic_summary WHERE bucket_end < ?`, summaryCutoff); err != nil {
+	s.trafficMu.Lock()
+	err := s.expireTraffic(nowMS)
+	s.trafficMu.Unlock()
+	if err != nil {
 		return err
 	}
 
@@ -2089,6 +2041,46 @@ func (s *service) cleanupOldLogs(nowMS int64) error {
 	}
 
 	return nil
+}
+
+func (s *service) expireTraffic(nowMS int64) error {
+	retentionMS := int64(s.currentRetentionDays()) * summaryBucketSize
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM traffic_logs`); err != nil {
+		return err
+	}
+
+	summaryCutoff := nowMS - 4*retentionMS
+	deleteAggregates := `DELETE FROM traffic_aggregated WHERE bucket_end < ?`
+	args := []any{nowMS - retentionMS}
+	if s.hubMode {
+		// A retained rollup must remain rebuildable after an Agent sends an
+		// older bucket. Expire its minutes and their time mapping as a full day.
+		firstRetainedDay := (summaryCutoff - 1) / summaryBucketSize * summaryBucketSize
+		deleteAggregates = `DELETE FROM traffic_aggregated WHERE bucket_start < ?`
+		args[0] = firstRetainedDay
+		if _, err := tx.Exec(`DELETE FROM agent_bucket_times WHERE bucket_start < ?`, firstRetainedDay); err != nil {
+			return err
+		}
+	}
+
+	if s.uploadURL != "" {
+		deleteAggregates += ` AND sync_ver <= COALESCE((
+			SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = ? || traffic_aggregated.device_id
+		), 0)`
+		args = append(args, uploadCursorKey+":")
+	}
+	if _, err := tx.Exec(deleteAggregates, args...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM traffic_summary WHERE bucket_end < ?`, summaryCutoff); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // normalizeHost returns the eTLD+1 of host, stripping subdomains.
@@ -2111,8 +2103,8 @@ func normalizeHost(host string) string {
 }
 
 func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.trafficMu.Lock()
+	defer s.trafficMu.Unlock()
 
 	bucketStart := (nowMS / 60000) * 60000 // 1分钟桶
 	bucketEnd := bucketStart + 60000
@@ -2130,6 +2122,7 @@ func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
 				return err
 			}
 			s.aggregateBuffer[key] = &aggregatedEntry{
+				DeviceID:      localDeviceID(s.deviceID),
 				BucketStart:   bucketStart,
 				BucketEnd:     bucketEnd,
 				SourceIP:      log.SourceIP,
@@ -2163,58 +2156,77 @@ func (s *service) flushAggregateBuffer() error {
 }
 
 func (s *service) flushAggregateEntries(shouldFlush func(*aggregatedEntry) bool) error {
+	return s.flushAggregateEntriesContext(context.Background(), shouldFlush)
+}
+
+func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush func(*aggregatedEntry) bool) error {
+	s.trafficMu.Lock()
+	defer s.trafficMu.Unlock()
+
 	buffer := s.snapshotAggregateEntries(shouldFlush)
 	if len(buffer) == 0 {
 		return nil
 	}
 
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
 
-	stmt, err := tx.Prepare(`
+	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO traffic_aggregated
-		(bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, upload, download, count)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains)
+		(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
+		 chains, rule_group, upload, download, count, sync_ver, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains)
 		DO UPDATE SET
 			upload = traffic_aggregated.upload + excluded.upload,
 			download = traffic_aggregated.download + excluded.download,
-			count = traffic_aggregated.count + excluded.count
+			count = traffic_aggregated.count + excluded.count,
+			sync_ver = excluded.sync_ver,
+			updated_at = excluded.updated_at
 	`)
 	if err != nil {
-		tx.Rollback()
 		return err
 	}
 	defer stmt.Close()
 
+	deviceID := localDeviceID(s.deviceID)
+	nowMS := s.currentTime().UnixMilli()
+	todayStart := nowMS / summaryBucketSize * summaryBucketSize
+	days := make(map[int64]struct{})
+	version := s.syncVer
 	for _, entry := range buffer {
-		if _, err := stmt.Exec(
+		version++
+		if _, err := stmt.ExecContext(ctx, deviceID,
 			entry.BucketStart, entry.BucketEnd, entry.SourceIP, entry.Host, entry.DestinationIP,
-			entry.Process, entry.Outbound, entry.Chains, entry.RuleGroup, entry.Upload, entry.Download, entry.Count,
+			entry.Process, entry.Outbound, entry.Chains, defaultString(entry.RuleGroup, unknownRuleGroup),
+			entry.Upload, entry.Download, entry.Count, version, nowMS,
 		); err != nil {
-			tx.Rollback()
 			return err
+		}
+		if day := entry.BucketStart / summaryBucketSize * summaryBucketSize; day < todayStart {
+			days[day] = struct{}{}
 		}
 	}
 
+	if err := rebuildSummaryDays(ctx, tx, deviceID, days); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.syncVer = version
 	for key := range buffer {
 		delete(s.aggregateBuffer, key)
 	}
 	return nil
 }
 
+// Call with trafficMu held so a read cannot count a bucket both in SQLite and in memory.
 func (s *service) snapshotAggregateEntries(shouldFlush func(*aggregatedEntry) bool) map[string]aggregatedEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	buffer := make(map[string]aggregatedEntry)
 	for key, entry := range s.aggregateBuffer {
 		if shouldFlush(entry) {
@@ -2234,6 +2246,11 @@ func (s *service) routes() http.Handler {
 	mux.HandleFunc("/LICENSE", s.handleLicense)
 	mux.Handle("/", fileServer)
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/api/devices", s.handleDevices)
+	if s.hubMode {
+		mux.HandleFunc("/api/time", s.handleTime)
+		mux.HandleFunc("/api/ingest/buckets", s.handleIngestBuckets)
+	}
 	mux.HandleFunc("/api/settings/mihomo", s.handleMihomoSettings)
 	mux.HandleFunc("/api/settings/domain-grouping", s.handleDomainGroupingSettings)
 	mux.HandleFunc("/api/settings/direct-traffic-filter", s.handleDirectTrafficFilterSettings)
@@ -2249,31 +2266,127 @@ func (s *service) routes() http.Handler {
 	mux.HandleFunc("/api/traffic/details", s.handleConnectionDetails)
 	mux.HandleFunc("/api/traffic/trend", s.handleTrend)
 	mux.HandleFunc("/api/traffic/logs", s.handleLogs)
-	return s.withCORS(mux)
+	if s.hubMode {
+		return s.withCORS(mux)
+	}
+	return s.withCORS(s.withRemoteSource(mux))
+}
+
+var remoteReadPaths = map[string]bool{
+	"/api/traffic/aggregate": true, "/api/traffic/substats": true,
+	"/api/traffic/proxy-stats": true, "/api/traffic/devices-by-host": true,
+	"/api/traffic/devices-by-proxy-host": true, "/api/traffic/details": true,
+	"/api/traffic/trend": true, "/api/traffic/logs": true,
+}
+
+var remoteReadClient = &http.Client{
+	Timeout:       5 * time.Second,
+	Transport:     &http.Transport{Proxy: nil},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func (s *service) withRemoteSource(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		source := r.Header.Get("X-Traffic-Source")
+		if source == "" || source == "local" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if source != "lenovo" {
+			http.Error(w, "unknown data source", http.StatusBadRequest)
+			return
+		}
+		if r.Method != http.MethodGet || !remoteReadPaths[r.URL.Path] {
+			http.Error(w, "remote source is read-only", http.StatusForbidden)
+			return
+		}
+		target := strings.TrimRight(s.remoteURL, "/") + r.URL.RequestURI()
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+		if err != nil {
+			http.Error(w, "remote data source unavailable", http.StatusBadGateway)
+			return
+		}
+		resp, err := remoteReadClient.Do(req)
+		if err != nil {
+			http.Error(w, "remote data source unavailable", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			http.Error(w, "remote redirect denied", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	})
 }
 
 func (s *service) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)
-		remoteHost, _, remoteErr := net.SplitHostPort(r.RemoteAddr)
+		if s.hubMode && err != nil {
+			bareHost := strings.Trim(r.Host, "[]")
+			if !strings.ContainsAny(bareHost, ":[]") || net.ParseIP(bareHost) != nil {
+				host, err = bareHost, nil
+			}
+		}
+		remoteHost, _, _ := net.SplitHostPort(r.RemoteAddr)
 		remoteIP := net.ParseIP(remoteHost)
-		loopback := remoteErr == nil && remoteIP != nil && remoteIP.IsLoopback() && (host == "127.0.0.1" || host == "localhost" || host == "::1")
-		lanRead := host != "" && host == os.Getenv("TRAFFIC_MONITOR_LAN_HOST") && r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/api/traffic/") || r.URL.Path == "/health")
+		loopback := remoteIP.IsLoopback() && isLoopbackHost(host)
+		lanHost := os.Getenv("TRAFFIC_MONITOR_LAN_HOST")
+		lanRead := host != "" && host == lanHost && r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/api/traffic/") || r.URL.Path == "/health")
+		if s.hubMode {
+			// Require a LAN address literal or the configured name so DNS
+			// rebinding cannot turn an untrusted hostname into an allowed Host.
+			trustedHost := isLoopbackHost(host) || (host != "" && host == lanHost) ||
+				(lanHost == "" && net.ParseIP(host).IsPrivate())
+			lanRead = (remoteIP.IsLoopback() || remoteIP.IsPrivate()) && trustedHost && hubLANRequestAllowed(r)
+		}
 		if err != nil || (!loopback && !lanRead) {
 			http.Error(w, "local access only", http.StatusForbidden)
 			return
 		}
 		origin := r.Header.Get("Origin")
-		if (origin != "" && origin != "http://"+r.Host) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		isTopNavigation := r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/index.html") && r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document"
+		if (origin != "" && origin != "http://"+r.Host) || (r.Header.Get("Sec-Fetch-Site") == "cross-site" && !isTopNavigation) {
 			http.Error(w, "cross-origin access denied", http.StatusForbidden)
 			return
 		}
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if s.hubMode && r.Method == http.MethodHead {
+			r = r.Clone(r.Context())
+			r.Method = http.MethodGet
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func hubLANRequestAllowed(r *http.Request) bool {
+	path := r.URL.Path
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		switch path {
+		case "/", "/index.html", "/app.js", "/styles.css", "/favicon.svg", "/LICENSE", "/health", "/api/time", "/api/devices":
+			return true
+		}
+		return strings.HasPrefix(path, "/api/traffic/") || strings.HasPrefix(path, "/api/settings/") ||
+			strings.HasPrefix(path, "/api/auto-switch/")
+	case http.MethodPost:
+		return path == "/api/ingest/buckets"
+	case http.MethodPut:
+		return path == "/api/settings/domain-grouping" || path == "/api/settings/retention"
+	default:
+		return false
+	}
 }
 
 func (s *service) handleLicense(w http.ResponseWriter, r *http.Request) {
@@ -2303,7 +2416,12 @@ func (s *service) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *service) handleMihomoSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, s.currentMihomoSettings())
+		settings := s.currentMihomoSettings()
+		remoteHost, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if s.hubMode && !net.ParseIP(remoteHost).IsLoopback() {
+			settings.Secret = ""
+		}
+		writeJSON(w, http.StatusOK, settings)
 	case http.MethodPut:
 		var payload mihomoSettings
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -2486,6 +2604,8 @@ func (s *service) handleAggregate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
+
 	dimension := r.URL.Query().Get("dimension")
 	start, end, err := parseTimeRange(r)
 	if err != nil {
@@ -2496,9 +2616,9 @@ func (s *service) handleAggregate(w http.ResponseWriter, r *http.Request) {
 	raw := r.URL.Query().Get("raw") == "1"
 	var data []aggregatedData
 	if r.URL.Query().Get("summary") == "1" {
-		data, err = s.querySummaryAggregate(dimension, start, end, raw)
+		data, err = s.querySummaryAggregate(dimension, start, end, raw, device)
 	} else {
-		data, err = s.queryAggregate(dimension, start, end, raw)
+		data, err = s.queryAggregate(dimension, start, end, raw, device)
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -2514,6 +2634,8 @@ func (s *service) handleSubstats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
+
 	dimension := r.URL.Query().Get("dimension")
 	label := r.URL.Query().Get("label")
 	start, end, err := parseTimeRange(r)
@@ -2528,9 +2650,9 @@ func (s *service) handleSubstats(w http.ResponseWriter, r *http.Request) {
 
 	var data []aggregatedData
 	if r.URL.Query().Get("summary") == "1" {
-		data, err = s.querySummarySecondary(dimension, label, start, end)
+		data, err = s.querySummarySecondary(dimension, label, start, end, device)
 	} else {
-		data, err = s.querySubstats(dimension, label, start, end)
+		data, err = s.querySubstats(dimension, label, start, end, device)
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -2544,6 +2666,8 @@ func (s *service) handleProxyStats(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
+
+	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	dimension := r.URL.Query().Get("dimension")
 	parentLabel := r.URL.Query().Get("parentLabel")
@@ -2560,9 +2684,9 @@ func (s *service) handleProxyStats(w http.ResponseWriter, r *http.Request) {
 
 	var data []aggregatedData
 	if r.URL.Query().Get("summary") == "1" {
-		data, err = s.querySummaryProxyStats(dimension, parentLabel, host, start, end)
+		data, err = s.querySummaryProxyStats(dimension, parentLabel, host, start, end, device)
 	} else {
-		data, err = s.queryProxyStats(dimension, parentLabel, host, start, end)
+		data, err = s.queryProxyStats(dimension, parentLabel, host, start, end, device)
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -2576,6 +2700,8 @@ func (s *service) handleDevicesByHost(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
+
+	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	host := r.URL.Query().Get("host")
 	start, end, err := parseTimeRange(r)
@@ -2591,9 +2717,9 @@ func (s *service) handleDevicesByHost(w http.ResponseWriter, r *http.Request) {
 	hostFilter, hostArgs := s.hostFilterArgs(host)
 	var data []aggregatedData
 	if r.URL.Query().Get("summary") == "1" {
-		data, err = s.querySummarySecondary("host", host, start, end)
+		data, err = s.querySummarySecondary("host", host, start, end, device)
 	} else {
-		data, err = s.queryByFilters("source_ip", hostFilter, hostArgs, start, end)
+		data, err = s.queryByFilters("source_ip", hostFilter, hostArgs, start, end, device)
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -2607,6 +2733,8 @@ func (s *service) handleDevicesByProxyHost(w http.ResponseWriter, r *http.Reques
 		writeMethodNotAllowed(w)
 		return
 	}
+
+	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	proxy := r.URL.Query().Get("proxy")
 	host := r.URL.Query().Get("host")
@@ -2626,6 +2754,7 @@ func (s *service) handleDevicesByProxyHost(w http.ResponseWriter, r *http.Reques
 		[]any{proxy, host},
 		start,
 		end,
+		device,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -2640,6 +2769,8 @@ func (s *service) handleTrend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
+
 	start, end, err := parseTimeRange(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -2653,9 +2784,9 @@ func (s *service) handleTrend(w http.ResponseWriter, r *http.Request) {
 
 	var data []trendPoint
 	if r.URL.Query().Get("summary") == "1" {
-		data, err = s.queryTrendSummary(start, end, bucket)
+		data, err = s.queryTrendSummary(start, end, bucket, device)
 	} else {
-		data, err = s.queryTrend(start, end, bucket)
+		data, err = s.queryTrend(start, end, bucket, device)
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -2669,6 +2800,8 @@ func (s *service) handleConnectionDetails(w http.ResponseWriter, r *http.Request
 		writeMethodNotAllowed(w)
 		return
 	}
+
+	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	dimension := r.URL.Query().Get("dimension")
 	primary := r.URL.Query().Get("primary")
@@ -2688,7 +2821,7 @@ func (s *service) handleConnectionDetails(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	data, err := s.queryConnectionDetails(dimension, primary, secondary, start, end)
+	data, err := s.queryConnectionDetails(dimension, primary, secondary, start, end, device)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -2701,6 +2834,9 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
+
+	s.trafficMu.Lock()
+	defer s.trafficMu.Unlock()
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2718,7 +2854,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if _, err := tx.Exec(`DELETE FROM traffic_summary`); err != nil {
+	if _, err := tx.Exec(`DELETE FROM traffic_summary; DELETE FROM agent_bucket_times`); err != nil {
 		tx.Rollback()
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -2728,19 +2864,17 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
 	s.aggregateBuffer = make(map[string]*aggregatedEntry)
-	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *service) queryAggregate(dimension string, start, end int64, raw bool) ([]aggregatedData, error) {
+func (s *service) queryAggregate(dimension string, start, end int64, raw bool, device ...string) ([]aggregatedData, error) {
 	column, err := dimensionColumn(dimension)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.queryByFilters(column, "", nil, start, end)
+	rows, err := s.queryByFilters(column, "", nil, start, end, device...)
 	if err != nil {
 		return nil, err
 	}
@@ -2794,7 +2928,7 @@ func (s *service) hostFilterArgs(host string) (string, []any) {
 	return "host = ?", []any{host}
 }
 
-func (s *service) querySubstats(dimension, label string, start, end int64) ([]aggregatedData, error) {
+func (s *service) querySubstats(dimension, label string, start, end int64, device ...string) ([]aggregatedData, error) {
 	column, err := dimensionColumn(dimension)
 	if err != nil {
 		return nil, err
@@ -2804,12 +2938,12 @@ func (s *service) querySubstats(dimension, label string, start, end int64) ([]ag
 			return nil, errors.New("host substats require domain grouping to be enabled")
 		}
 		hostFilter, hostArgs := s.hostFilterArgs(label)
-		return s.queryByFilters("host", hostFilter, hostArgs, start, end)
+		return s.queryByFilters("host", hostFilter, hostArgs, start, end, device...)
 	}
-	return s.queryByFilters("host", column+" = ?", []any{label}, start, end)
+	return s.queryByFilters("host", column+" = ?", []any{label}, start, end, device...)
 }
 
-func (s *service) queryProxyStats(dimension, parentLabel, host string, start, end int64) ([]aggregatedData, error) {
+func (s *service) queryProxyStats(dimension, parentLabel, host string, start, end int64, device ...string) ([]aggregatedData, error) {
 	column, err := dimensionColumn(dimension)
 	if err != nil {
 		return nil, err
@@ -2817,30 +2951,34 @@ func (s *service) queryProxyStats(dimension, parentLabel, host string, start, en
 	if column == "host" {
 		return nil, errors.New("host is not supported for proxy stats")
 	}
-	return s.queryByFilters("outbound", column+" = ? AND host = ?", []any{parentLabel, host}, start, end)
+	return s.queryByFilters("outbound", column+" = ? AND host = ?", []any{parentLabel, host}, start, end, device...)
 }
 
-func (s *service) queryByFilters(groupColumn, extraFilter string, extraArgs []any, start, end int64) ([]aggregatedData, error) {
+func (s *service) queryByFilters(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) ([]aggregatedData, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+
 	merged := make(map[string]*aggregatedData)
 
-	items, err := s.queryByFiltersFromAggregates(groupColumn, extraFilter, extraArgs, start, end)
+	filter, args := deviceFilter(device, extraFilter, extraArgs)
+	items, err := s.queryByFiltersFromAggregates(groupColumn, filter, args, start, end)
 	if err != nil {
 		return nil, err
 	}
 	mergeAggregatedDataRows(merged, items)
 
-	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(groupColumn, extraFilter, extraArgs, start, end))
+	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(groupColumn, extraFilter, extraArgs, start, end, device...))
 
 	return sortedAggregatedDataRows(merged), nil
 }
 
-func (s *service) querySummaryAggregate(dimension string, start, end int64, raw bool) ([]aggregatedData, error) {
+func (s *service) querySummaryAggregate(dimension string, start, end int64, raw bool, device ...string) ([]aggregatedData, error) {
 	column, err := dimensionColumn(dimension)
 	if err != nil {
 		return nil, err
 	}
 
-	data, err := s.querySummaryByDimension(dimension, start, end)
+	data, err := s.querySummaryByDimension(dimension, start, end, device...)
 	if err != nil {
 		return nil, err
 	}
@@ -2853,13 +2991,16 @@ func (s *service) querySummaryAggregate(dimension string, start, end int64, raw 
 	return data, nil
 }
 
-func (s *service) querySummaryByDimension(dimension string, start, end int64) ([]aggregatedData, error) {
+func (s *service) querySummaryByDimension(dimension string, start, end int64, device ...string) ([]aggregatedData, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+
 	summaryDimension, labelColumn, err := summaryDimensionParts(dimension)
 	if err != nil {
 		return nil, err
 	}
 
-	rows, err := s.querySummaryRows(summaryDimension, labelColumn, "", nil, start, end)
+	rows, err := s.querySummaryRows(summaryDimension, labelColumn, "", nil, start, end, device...)
 	if err != nil {
 		return nil, err
 	}
@@ -2870,24 +3011,26 @@ func (s *service) querySummaryByDimension(dimension string, start, end int64) ([
 	if err != nil {
 		return nil, err
 	}
-	detailStart, err := s.summaryCoveredEnd()
+	fallbackStart, err := s.summaryFallbackStart(start, end, device)
 	if err != nil {
 		return nil, err
 	}
-	fallbackStart := detailStart
-	if fallbackStart < start {
-		fallbackStart = start
-	}
-	detailItems, err := s.queryByFiltersFromAggregates(column, "", nil, fallbackStart, end)
+	filter, args := deviceFilter(device, uncoveredSummaryDay, nil)
+	detailItems, err := s.queryByFiltersFromAggregates(column, filter, args, fallbackStart, end)
 	if err != nil {
 		return nil, err
 	}
 	mergeAggregatedDataRows(merged, detailItems)
-	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(column, "", nil, start, end))
+	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(column, "", nil, start, end, device...))
 	return sortedAggregatedDataRows(merged), nil
 }
 
-func (s *service) querySummaryRows(dimension, labelColumn, filter string, args []any, start, end int64) ([]aggregatedData, error) {
+func (s *service) querySummaryRows(dimension, labelColumn, filter string, args []any, start, end int64, device ...string) ([]aggregatedData, error) {
+	deviceWhere, deviceArgs := deviceFilter(device, "", nil)
+	if deviceWhere != "" {
+		filter += " AND " + deviceWhere
+		args = append(append([]any{}, args...), deviceArgs...)
+	}
 	query := `
 		SELECT ` + labelColumn + ` AS label,
 		       COALESCE(SUM(upload), 0) AS upload,
@@ -2917,7 +3060,10 @@ func (s *service) querySummaryRows(dimension, labelColumn, filter string, args [
 	return results, rows.Err()
 }
 
-func (s *service) querySummarySecondary(dimension, primary string, start, end int64) ([]aggregatedData, error) {
+func (s *service) querySummarySecondary(dimension, primary string, start, end int64, device ...string) ([]aggregatedData, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+
 	var summaryDimension, labelColumn, filter string
 	var args []any
 	var bufferGroupColumn, bufferFilter string
@@ -2959,26 +3105,23 @@ func (s *service) querySummarySecondary(dimension, primary string, start, end in
 		return nil, fmt.Errorf("unsupported dimension %q", dimension)
 	}
 
-	detailStart, err := s.summaryCoveredEnd()
-	if err != nil {
-		return nil, err
-	}
-	fallbackStart := detailStart
-	if fallbackStart < start {
-		fallbackStart = start
-	}
-	rows, err := s.querySummaryRows(summaryDimension, labelColumn, filter, args, start, end)
+	rows, err := s.querySummaryRows(summaryDimension, labelColumn, filter, args, start, end, device...)
 	if err != nil {
 		return nil, err
 	}
 	merged := make(map[string]*aggregatedData)
 	mergeAggregatedDataRows(merged, rows)
-	detailRows, err := s.queryByFiltersFromAggregates(bufferGroupColumn, bufferFilter, args, fallbackStart, end)
+	fallbackStart, err := s.summaryFallbackStart(start, end, device)
+	if err != nil {
+		return nil, err
+	}
+	detailFilter, detailArgs := deviceFilter(device, bufferFilter+" AND "+uncoveredSummaryDay, args)
+	detailRows, err := s.queryByFiltersFromAggregates(bufferGroupColumn, detailFilter, detailArgs, fallbackStart, end)
 	if err != nil {
 		return nil, err
 	}
 	mergeAggregatedDataRows(merged, detailRows)
-	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(bufferGroupColumn, bufferFilter, args, start, end))
+	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(bufferGroupColumn, bufferFilter, args, start, end, device...))
 	return sortedAggregatedDataRows(merged), nil
 }
 
@@ -2997,46 +3140,34 @@ func summaryDimensionParts(dimension string) (string, string, error) {
 	}
 }
 
-func (s *service) summaryCoveredEnd() (int64, error) {
-	var lastBucketEnd sql.NullInt64
-	if err := s.db.QueryRow(`SELECT MAX(bucket_end) FROM traffic_summary`).Scan(&lastBucketEnd); err != nil {
-		return 0, err
-	}
-	if !lastBucketEnd.Valid {
-		return 0, nil
-	}
-	return lastBucketEnd.Int64, nil
-}
-
-func (s *service) querySummaryProxyStats(dimension, parentLabel, host string, start, end int64) ([]aggregatedData, error) {
+func (s *service) querySummaryProxyStats(dimension, parentLabel, host string, start, end int64, device ...string) ([]aggregatedData, error) {
 	switch dimension {
 	case "sourceIP":
-		return s.querySummaryRows("source_ip", "label", " AND label = ? AND secondary_label = ?", []any{parentLabel, host}, start, end)
+		return s.querySummaryRows("source_ip", "label", " AND label = ? AND secondary_label = ?", []any{parentLabel, host}, start, end, device...)
 	case "outbound":
-		return s.querySummaryRows("outbound", "label", " AND label = ? AND secondary_label = ?", []any{parentLabel, host}, start, end)
+		return s.querySummaryRows("outbound", "label", " AND label = ? AND secondary_label = ?", []any{parentLabel, host}, start, end, device...)
 	default:
 		return nil, fmt.Errorf("unsupported dimension %q", dimension)
 	}
 }
 
-func (s *service) queryTrendSummary(start, end, bucket int64) ([]trendPoint, error) {
-	detailStart, err := s.summaryCoveredEnd()
-	if err != nil {
-		return nil, err
-	}
-	fallbackStart := detailStart
-	if fallbackStart < start {
-		fallbackStart = start
+func (s *service) queryTrendSummary(start, end, bucket int64, device ...string) ([]trendPoint, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+
+	deviceWhere, deviceArgs := deviceFilter(device, "", nil)
+	if deviceWhere != "" {
+		deviceWhere = " AND " + deviceWhere
 	}
 	rows, err := s.db.Query(`
 		SELECT ((bucket_start / ?) * ?) AS bucket_start,
 		       COALESCE(SUM(upload), 0) AS upload,
 		       COALESCE(SUM(download), 0) AS download
 		FROM traffic_summary
-		WHERE dimension = 'total' AND bucket_end > ? AND bucket_start <= ?
+		WHERE dimension = 'total' AND bucket_end > ? AND bucket_start <= ?`+deviceWhere+`
 		GROUP BY bucket_start
 		ORDER BY bucket_start ASC
-	`, bucket, bucket, start, end)
+	`, append([]any{bucket, bucket, start, end}, deviceArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -3054,12 +3185,17 @@ func (s *service) queryTrendSummary(start, end, bucket int64) ([]trendPoint, err
 		return nil, err
 	}
 
-	detailTrend, err := s.queryTrendFromAggregates(fallbackStart, end, bucket)
+	fallbackStart, err := s.summaryFallbackStart(start, end, device)
+	if err != nil {
+		return nil, err
+	}
+	detailFilter, detailArgs := deviceFilter(device, uncoveredSummaryDay, nil)
+	detailTrend, err := s.queryTrendFromAggregates(fallbackStart, end, bucket, detailFilter, detailArgs)
 	if err != nil {
 		return nil, err
 	}
 	mergeTrendPoints(buckets, detailTrend)
-	mergeTrendPoints(buckets, s.queryTrendFromBuffer(start, end, bucket))
+	mergeTrendPoints(buckets, s.queryTrendFromBuffer(start, end, bucket, device...))
 
 	points := make([]trendPoint, 0, (end-start)/bucket+1)
 	for t := start; t <= end; t += bucket {
@@ -3073,7 +3209,10 @@ func (s *service) queryTrendSummary(start, end, bucket int64) ([]trendPoint, err
 	return points, nil
 }
 
-func (s *service) queryConnectionDetails(dimension, primary, secondary string, start, end int64) ([]connectionDetail, error) {
+func (s *service) queryConnectionDetails(dimension, primary, secondary string, start, end int64, device ...string) ([]connectionDetail, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+
 	filter, args, err := detailFilter(dimension, primary, secondary)
 	if err != nil {
 		return nil, err
@@ -3093,6 +3232,7 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 		}
 	}
 
+	sqlFilter, sqlArgs := deviceFilter(device, filter, args)
 	rows, err := s.db.Query(`
 		SELECT destination_ip,
 		       source_ip,
@@ -3104,10 +3244,10 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 		       COALESCE(SUM(upload + download), 0) AS total,
 		       COALESCE(SUM(count), 0) AS count
 		FROM traffic_aggregated
-		WHERE bucket_end > ? AND bucket_start <= ?
-		  AND `+filter+`
+		WHERE bucket_end > ? AND bucket_start BETWEEN ? AND ?
+		  AND `+sqlFilter+`
 		GROUP BY destination_ip, source_ip, process, outbound, chains
-	`, append([]any{start, end}, args...)...)
+	`, append([]any{start, start - minuteMS + 1, end}, sqlArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -3139,19 +3279,23 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 		return nil, err
 	}
 
-	mergeConnectionDetailRows(merged, s.queryConnectionDetailsFromBuffer(filter, args, start, end))
+	mergeConnectionDetailRows(merged, s.queryConnectionDetailsFromBuffer(filter, args, start, end, device...))
 	return sortedConnectionDetailRows(merged), nil
 }
 
-func (s *service) queryTrend(start, end, bucket int64) ([]trendPoint, error) {
+func (s *service) queryTrend(start, end, bucket int64, device ...string) ([]trendPoint, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+
 	buckets := make(map[int64]trendPoint)
 
-	items, err := s.queryTrendFromAggregates(start, end, bucket)
+	filter, args := deviceFilter(device, "", nil)
+	items, err := s.queryTrendFromAggregates(start, end, bucket, filter, args)
 	if err != nil {
 		return nil, err
 	}
 	mergeTrendPoints(buckets, items)
-	mergeTrendPoints(buckets, s.queryTrendFromBuffer(start, end, bucket))
+	mergeTrendPoints(buckets, s.queryTrendFromBuffer(start, end, bucket, device...))
 
 	points := make([]trendPoint, 0, (end-start)/bucket+1)
 	for t := start; t <= end; t += bucket {
@@ -3178,10 +3322,13 @@ func (s *service) queryByFiltersFromRaw(groupColumn, extraFilter string, extraAr
 }
 
 func (s *service) queryByFiltersFromAggregates(groupColumn, extraFilter string, extraArgs []any, start, endExclusive int64) ([]aggregatedData, error) {
+	if start < 0 || start > endExclusive {
+		return []aggregatedData{}, nil
+	}
 	return s.queryByFiltersFromTable(
 		"traffic_aggregated",
-		"bucket_end > ? AND bucket_start <= ?",
-		[]any{start, endExclusive},
+		"bucket_end > ? AND bucket_start BETWEEN ? AND ?",
+		[]any{start, start - minuteMS + 1, endExclusive},
 		groupColumn,
 		extraFilter,
 		extraArgs,
@@ -3189,7 +3336,10 @@ func (s *service) queryByFiltersFromAggregates(groupColumn, extraFilter string, 
 	)
 }
 
-func (s *service) queryByFiltersFromBuffer(groupColumn, extraFilter string, extraArgs []any, start, end int64) []aggregatedData {
+func (s *service) queryByFiltersFromBuffer(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) []aggregatedData {
+	if !s.includesLocalDevice(device) {
+		return nil
+	}
 	items := s.snapshotAggregateEntries(func(entry *aggregatedEntry) bool {
 		return aggregateEntryOverlapsRange(*entry, start, end)
 	})
@@ -3224,8 +3374,13 @@ func (s *service) queryByFiltersFromTable(table, timeFilter string, timeArgs []a
 	// every row and makes query time proportional to the whole table. Forcing the
 	// bucket index bounds the scan to the requested time range (e.g. ~35x faster
 	// for a 7-day view on a 1M+ row table).
-	if table == "traffic_aggregated" && extraFilter == "" {
-		fromClause += " INDEXED BY idx_traffic_aggregated_bucket"
+	if table == "traffic_aggregated" {
+		switch extraFilter {
+		case "":
+			fromClause += " INDEXED BY idx_traffic_aggregated_bucket"
+		case "device_id = ?":
+			fromClause += " INDEXED BY idx_traffic_aggregated_device_bucket"
+		}
 	}
 	base := `
 		SELECT ` + groupColumn + ` AS label,
@@ -3289,16 +3444,22 @@ func (s *service) queryTrendFromRaw(start, end, bucket int64) ([]trendPoint, err
 	return results, rows.Err()
 }
 
-func (s *service) queryTrendFromAggregates(start, endExclusive, bucket int64) ([]trendPoint, error) {
+func (s *service) queryTrendFromAggregates(start, endExclusive, bucket int64, filter string, args []any) ([]trendPoint, error) {
+	if start < 0 || start > endExclusive {
+		return []trendPoint{}, nil
+	}
+	if filter != "" {
+		filter = " AND " + filter
+	}
 	rows, err := s.db.Query(`
 		SELECT ((bucket_start / ?) * ?) AS bucket_start,
 		       COALESCE(SUM(upload), 0) AS upload,
 		       COALESCE(SUM(download), 0) AS download
 		FROM traffic_aggregated
-		WHERE bucket_end > ? AND bucket_start <= ?
+		WHERE bucket_end > ? AND bucket_start BETWEEN ? AND ?`+filter+`
 		GROUP BY bucket_start
 		ORDER BY bucket_start ASC
-	`, bucket, bucket, start, endExclusive)
+	`, append([]any{bucket, bucket, start, start - minuteMS + 1, endExclusive}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -3315,7 +3476,10 @@ func (s *service) queryTrendFromAggregates(start, endExclusive, bucket int64) ([
 	return results, rows.Err()
 }
 
-func (s *service) queryTrendFromBuffer(start, end, bucket int64) []trendPoint {
+func (s *service) queryTrendFromBuffer(start, end, bucket int64, device ...string) []trendPoint {
+	if !s.includesLocalDevice(device) {
+		return nil
+	}
 	items := s.snapshotAggregateEntries(func(entry *aggregatedEntry) bool {
 		return aggregateEntryOverlapsRange(*entry, start, end)
 	})
@@ -3340,7 +3504,10 @@ func (s *service) queryTrendFromBuffer(start, end, bucket int64) []trendPoint {
 	return results
 }
 
-func (s *service) queryConnectionDetailsFromBuffer(filter string, args []any, start, end int64) []connectionDetail {
+func (s *service) queryConnectionDetailsFromBuffer(filter string, args []any, start, end int64, device ...string) []connectionDetail {
+	if !s.includesLocalDevice(device) {
+		return nil
+	}
 	items := s.snapshotAggregateEntries(func(entry *aggregatedEntry) bool {
 		return aggregateEntryOverlapsRange(*entry, start, end)
 	})
