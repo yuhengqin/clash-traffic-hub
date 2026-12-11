@@ -1,7 +1,6 @@
-version: '3.8'
-
 services:
   traffic-monitor:
+    image: clash-traffic-hub:local
     build: .
     container_name: traffic-monitor
     restart: unless-stopped

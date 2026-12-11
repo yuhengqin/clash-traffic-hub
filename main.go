@@ -28,6 +28,7 @@ import (
 var webAssets embed.FS
 
 const (
+	productName            = "Clash Traffic Hub"
 	defaultListenAddr      = "127.0.0.1:18080"
 	defaultPollInterval    = 5 * time.Second
 	aggregateFlushInterval = 10 * time.Minute
@@ -363,7 +364,7 @@ func (a *application) start() {
 	}
 
 	go func() {
-		log.Printf("traffic monitor listening on %s", a.cfg.ListenAddr)
+		log.Printf("%s listening on %s", productName, a.cfg.ListenAddr)
 		if err := a.server.Serve(a.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			select {
 			case a.serverErr <- fmt.Errorf("http server: %w", err):

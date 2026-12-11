@@ -1,4 +1,4 @@
-name: Traffic Monitor Release
+name: Clash Traffic Hub Release
 
 on:
   release:
@@ -11,7 +11,7 @@ permissions:
 
 env:
   APP_DIR: .
-  IMAGE_NAME: zhf883680/clash-traffic-monitor
+  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   test-linux:
@@ -86,9 +86,6 @@ jobs:
             ext: ".exe"
             ldflags: "-s -w -H=windowsgui"
           - target: docker
-            platform: linux/amd64
-          - target: docker
-            platform: linux/arm64
 
     steps:
       - uses: actions/checkout@v4
@@ -113,21 +110,31 @@ jobs:
         if: matrix.target == 'docker'
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to Docker Hub
+      - name: Check Docker Hub configuration
         if: matrix.target == 'docker'
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          if [[ -n "$DOCKER_USERNAME" && -n "$DOCKER_PASSWORD" ]]; then
+            echo "PUBLISH_DOCKER=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Login to Docker Hub
+        if: matrix.target == 'docker' && env.PUBLISH_DOCKER == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Build and push Docker image
-        if: matrix.target == 'docker' && matrix.platform == 'linux/amd64'
+      - name: Build Docker image and publish when configured
+        if: matrix.target == 'docker'
         uses: docker/build-push-action@v6
         with:
           context: ${{ env.APP_DIR }}
           file: ${{ env.APP_DIR }}/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ env.PUBLISH_DOCKER == 'true' }}
           tags: |
             ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
             ${{ env.IMAGE_NAME }}:latest

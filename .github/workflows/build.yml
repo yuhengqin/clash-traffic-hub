@@ -1,4 +1,4 @@
-name: Manual Build
+name: Clash Traffic Hub Build
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ permissions:
 
 env:
   APP_DIR: .
-  IMAGE_NAME: zhf883680/clash-traffic-monitor
+  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   test-linux:
@@ -200,6 +200,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Login to Docker Hub
+        if: inputs.push_docker
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}

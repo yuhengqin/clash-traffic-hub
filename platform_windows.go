@@ -747,7 +747,7 @@ func (s *traySupervisor) run(stop <-chan struct{}) {
 			log.Printf("log writer failure: %v", err)
 			if !logFaultReported {
 				logFaultReported = true
-				showMessageBox("Traffic Monitor 日志写入遇到磁盘故障，最近的日志可能丢失。")
+				showMessageBox(productName + " 无法写入日志，最近的日志可能丢失。请检查磁盘空间和文件夹权限。")
 			}
 		case <-s.interruptCh:
 			s.quitRequested.Store(true)
@@ -833,7 +833,7 @@ func runPlatform() error {
 		windows.CloseHandle(mutexHandle)
 		log.Printf("another instance is running in this session; opening its dashboard")
 		if openErr := openDashboardFromMetadata(metaPath, secondInstanceWait, shellOpenURL); openErr != nil {
-			showErrorMessageBox(fmt.Sprintf("Traffic Monitor 已经在运行，但打开统计页失败：\n\n%v", openErr))
+			showErrorMessageBox(fmt.Sprintf("%s 正在运行，但无法打开统计页。请从系统托盘重试。\n\n%v", productName, openErr))
 			return openErr
 		}
 		return nil
@@ -854,7 +854,7 @@ func runPlatform() error {
 	}
 	windowsLog = logWriter
 	log.SetOutput(logWriter)
-	log.Printf("traffic monitor starting (pid %d, session %d)", os.Getpid(), sessionID)
+	log.Printf("%s starting (pid %d, session %d)", productName, os.Getpid(), sessionID)
 
 	dbPath, err := windowsDatabasePath()
 	if err != nil {
@@ -944,9 +944,9 @@ func runPlatform() error {
 	onReady := func() {
 		systray.SetIcon(trayIconBytes)
 		systray.SetTitle("")
-		systray.SetTooltip("Traffic Monitor")
+		systray.SetTooltip(productName)
 		openItem := systray.AddMenuItem("打开统计页", "在默认浏览器中打开统计页")
-		autoStartItem := systray.AddMenuItemCheckbox("开机自动启动", "登录 Windows 时自动启动 Traffic Monitor", initialAutoStart)
+		autoStartItem := systray.AddMenuItemCheckbox("开机自动启动", "登录 Windows 时自动启动 "+productName, initialAutoStart)
 		systray.AddSeparator()
 		quitItem := systray.AddMenuItem("退出", "停止采集并将数据落盘后退出")
 		menuCh <- trayMenu{
@@ -993,21 +993,21 @@ func runPlatform() error {
 	if err := logWriter.stickyError(); err != nil {
 		runErr = errors.Join(runErr, fmt.Errorf("log writer: %w", err))
 	}
-	log.Printf("traffic monitor exiting")
+	log.Printf("%s exiting", productName)
 	windowsLog.Close()
 	return runErr
 }
 
 func reportPlatformFatal(err error) {
 	log.Printf("fatal: %v", err)
-	showErrorMessageBox(fmt.Sprintf("Traffic Monitor failed to start:\n\n%v\n\nSee traffic-monitor.log in the data folder next to the program for details.", err))
+	showErrorMessageBox(fmt.Sprintf("%s 无法启动。请查看程序旁 data 文件夹中的 traffic-monitor.log。\n\n%v", productName, err))
 	if windowsLog != nil {
 		windowsLog.Close()
 	}
 }
 
 func showErrorMessageBox(text string) {
-	title, err := windows.UTF16PtrFromString("Traffic Monitor")
+	title, err := windows.UTF16PtrFromString(productName)
 	if err != nil {
 		return
 	}

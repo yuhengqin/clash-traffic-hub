@@ -1,272 +1,172 @@
-# Traffic Monitor
+<div align="center">
+  <img src="web/favicon.svg" width="72" height="72" alt="" />
+  <h1>Clash Traffic Hub</h1>
+  <p><strong>在一个看板里，查清每台设备的 Clash / Mihomo 流量用在了哪里。</strong></p>
+  <p>
+    <a href="https://github.com/yuhengqin/clash-traffic-hub/releases/latest"><img alt="下载最新版本" src="https://img.shields.io/github/v/release/yuhengqin/clash-traffic-hub?label=release&amp;style=flat-square" /></a>
+    <a href="https://github.com/yuhengqin/clash-traffic-hub/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/yuhengqin/clash-traffic-hub?style=flat-square" /></a>
+    <a href="./LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-16855b?style=flat-square" /></a>
+  </p>
+  <p>
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#多设备汇总">多设备汇总</a> ·
+    <a href="./README.docker.md">Docker 部署</a> ·
+    <a href="#常用配置">常用配置</a> ·
+    <a href="./RELEASE_NOTES.md">更新日志</a>
+  </p>
+</div>
 
-`Traffic Monitor` 是一个独立运行的 Clash 流量监控服务。
+Clash Traffic Hub 是一个轻量、自托管的流量分析工具。单机运行只需一个程序，内置 Web 看板，数据保存在本机 SQLite。多台设备可以各自采集，把统计结果发到同一个局域网看板，断网后自动补传。
 
-它会定时读取 Clash 的 `/connections` 数据，把流量增量先聚合到内存，再按分钟桶批量写入 SQLite。内置看板可以按设备、应用、主机、代理和规则查看流量统计与连接明细。
+![多设备看板示例，左侧按设备排行，中间列出所选设备访问的主机，右侧显示应用和代理链路](./readmeImg/image.png)
 
-<p align="center">
-  轻量、直接、适合单机和 OpenWrt 场景的 Clash / Mihomo 流量监控服务
-</p>
+*截图使用模拟数据。*
 
-<p align="center">
-  <a href="https://github.com/zhf883680/clash-traffic-monitor/stargazers">
-    <img src="https://img.shields.io/github/stars/zhf883680/clash-traffic-monitor?style=flat-square&color=yellow" alt="Stars" />
-  </a>
-  <a href="https://hub.docker.com/r/zhf883680/clash-traffic-monitor">
-    <img src="https://img.shields.io/docker/pulls/zhf883680/clash-traffic-monitor?style=flat-square&color=2496ED&logo=docker" alt="Docker Pulls" />
-  </a>
-  <a href="https://hub.docker.com/r/zhf883680/clash-traffic-monitor">
-    <img src="https://img.shields.io/docker/v/zhf883680/clash-traffic-monitor?style=flat-square&label=Docker&color=2496ED" alt="Docker Version" />
-  </a>
-  <a href="https://hub.docker.com/r/zhf883680/clash-traffic-monitor">
-    <img src="https://img.shields.io/docker/image-size/zhf883680/clash-traffic-monitor/latest?style=flat-square&logo=docker" alt="Image Size" />
-  </a>
-</p>
+## 可以查什么
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Go-1.21-00ADD8?style=flat-square&logo=go" alt="Go 1.21" />
-  <img src="https://img.shields.io/badge/SQLite-embedded-003B57?style=flat-square&logo=sqlite" alt="SQLite embedded" />
-  <img src="https://img.shields.io/badge/OpenWrt-friendly-00B5E2?style=flat-square" alt="OpenWrt Friendly" />
-</p>
-
-<p align="center">
-  <a href="#页面预览">页面预览</a> ·
-  <a href="#功能特性">功能特性</a> ·
-  <a href="#项目现状">项目现状</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#常用配置">常用配置</a> ·
-  <a href="#项目定位">项目定位</a>
-</p>
-
-## 页面预览
-
-![Traffic Monitor 页面预览](./readmeImg/image.png)
-
-## 功能特性
-
-- 设备排行按采集器 ID 区分机器，显示流量占比。多台设备使用相同的本机地址时，连接明细仍分别列出。
-- 点击排行中的一项，走势、总流量、上传和下载会一起切换到该项。点击「查看全部」可恢复当前数据来源的总量。排行和二级列表可搜索，超过 50 条的列表和明细可翻页。
-- 可以直观看到连接是否走代理，辅助你调整 Mihomo / Clash 规则。
-- 新增“规则”维度：直接复用 Mihomo 每个连接命中的 Clash 规则（如 `geosite:telegram`、`geoip:CN`），把裸 IP 归到规则分组下，避免只看到 `91.108.56.108` 这类难以识别的地址。
-- 支持按 1 分钟窗口检测异常大流量域名，并自动把选定策略组切换到预设节点。
-- 支持在大流量结束后按静默时间自动恢复到原始节点，并记录恢复结果。
-- 「今天」「昨天」分别查询一个自然日，「7 天」等范围包含今天。按浏览器本地时间显示，结束时间包含所选的最后一分钟。切换「细节」和「汇总」保留所选时段。汇总不展示连接明细，应用维度只支持细节。
-- 支持过滤直连流量：开启后命中 `DIRECT` 的连接不再计入统计，避免直连流量干扰代理与规则维度的观察。
-- 使用分钟级聚合落盘到 SQLite，磁盘占用更可控，查询也更直接。
-- 提供内置 Web 页面，无需额外部署前端服务或数据库。
-- 支持本地二进制直接运行，也支持 Docker 部署，适合单机和 OpenWrt 场景。
-- Windows 版本提供系统托盘与开机自动启动；Linux、macOS 与 Docker 保持无界面的服务形态。
-
-## 项目现状
-
-这个项目目前已经基本完成了我最初的目标：
-
-- 观察哪些域名的流量偏大
-- 判断流量是否走了代理，并据此调整规则,自动切换节点
-- 查看节点维度的流量
-- 查看 IP 维度的流量
-
-对我来说，它已经够用了。
-
-如果后续还有新的需求，更建议直接 fork 之后按自己的场景继续扩展；也可以结合下面这两个项目，再配合 AI 辅助开发，补上你真正需要的功能。
-
-参考项目：
-
-- [foru17/neko-master](https://github.com/foru17/neko-master)
-- [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd)
+- **哪台设备用量最大？** 在「全部设备」查看排行和流量占比。点击设备，上传、下载、总量和走势会一起切换。点「查看全部」返回。
+- **哪个应用在下载？** 在「细节」中切到「应用」，选择应用和目标主机，查看连接使用的节点和代理链。应用名称取决于 Mihomo 提供的进程信息。
+- **哪些流量走了代理？** 按主机、代理或规则查看用量。开启「过滤 DIRECT 直连流量」后，新匹配的直连流量不再计入，已有记录不变。
+- **流量从什么时候开始增长？** 选择日期范围，在「细节」和「汇总」之间切换。汇总适合看长期变化，应用排行和连接明细仅在细节模式提供。
 
 ## 快速开始
 
-### 本地运行
+先在需要采集的设备上运行 Clash / Mihomo，确认能访问它的外部控制器（External Controller）。如果只想集中接收其他设备的统计，可以直接[部署 Hub](#多设备汇总)。
 
-推荐直接从 [Releases](https://github.com/zhf883680/clash-traffic-monitor/releases/latest) 下载对应平台的二进制文件运行。
+### 1. 下载并启动
 
-#### Windows
+从 [Releases](https://github.com/yuhengqin/clash-traffic-hub/releases/latest) 下载与你的系统匹配的文件。程序文件名沿用 `traffic-monitor`，方便原地升级。
 
-下载文件：`traffic-monitor-windows-amd64.exe`
+| 系统 | 下载文件 | 默认看板地址 |
+| --- | --- | --- |
+| Windows x64 | `traffic-monitor-windows-amd64.exe` | [127.0.0.1:18081](http://127.0.0.1:18081/) |
+| macOS Apple Silicon | `traffic-monitor-macos-arm64` | [127.0.0.1:18080](http://127.0.0.1:18080/) |
+| Linux x86-64 | `traffic-monitor-linux-amd64` | [127.0.0.1:18080](http://127.0.0.1:18080/) |
+| Linux ARM64 | `traffic-monitor-linux-arm64` | [127.0.0.1:18080](http://127.0.0.1:18080/) |
+| Linux ARM64（musl，如部分 OpenWrt 设备） | `traffic-monitor-linux-arm64-musl` | [127.0.0.1:18080](http://127.0.0.1:18080/) |
 
-```powershell
-.\traffic-monitor-windows-amd64.exe
-```
+**Windows** 双击运行，右键系统托盘中的 Clash Traffic Hub，选择「打开统计页」。可在托盘启用当前用户的「开机自动启动」。移动程序后需重新勾选。同一登录会话内再次运行会打开已有看板。
 
-Windows 版本是托盘程序：双击后没有控制台窗口，只在通知区域出现一个图标，右键托盘图标可以使用：
-
-- `打开统计页`：用默认浏览器打开实际监听地址对应的页面。
-- `开机自动启动`：写入当前用户的注册表 `HKCU\...\Run`，不需要管理员权限；程序移动位置后需要重新勾选一次。
-- `退出`：停止采集、把内存中的聚合数据落盘后退出。
-
-Windows 使用约定：
-
-- 数据库和日志固定放在 exe 旁边的 `data` 目录（`traffic_monitor.db`、`traffic-monitor.log`，日志按 5 MiB 轮转并保留一份备份），与启动时的工作目录无关。旧版本放在工作目录下的数据库会在首次运行时自动迁移到新位置，旧文件保留作备份。
-- 同一个登录会话内只运行一个实例；重复双击不会报端口错误，只会打开已运行实例的统计页。
-- 通过托盘退出会完成刷盘；用任务管理器强制结束仍可能丢失最近最多 10 分钟未刷盘的数据。
-
-#### Linux
-
-下载文件：
-
-- `traffic-monitor-linux-amd64`
-- `traffic-monitor-linux-arm64`
-
-```bash
-chmod +x ./traffic-monitor-linux-amd64
-./traffic-monitor-linux-amd64
-```
-
-```bash
-chmod +x ./traffic-monitor-linux-arm64
-./traffic-monitor-linux-arm64
-```
-
-#### macOS
-
-下载文件：`traffic-monitor-macos-arm64`
+**macOS / Linux** 在准备长期存放数据的目录运行。以 macOS 为例，Linux 请将两行中的文件名换成上表对应的文件。
 
 ```bash
 chmod +x ./traffic-monitor-macos-arm64
 ./traffic-monitor-macos-arm64
 ```
 
-如果你是从源码本地编译，也可以直接这样运行：
+<details>
+<summary>从源码构建</summary>
+
+需要 Go 1.21 或更高版本和 C 编译器。SQLite 使用 CGO，看板随 Go 程序一起构建。
 
 ```bash
-go build -o traffic-monitor .
+git clone https://github.com/yuhengqin/clash-traffic-hub.git
+cd clash-traffic-hub
+go test ./...
+CGO_ENABLED=1 go build -o traffic-monitor .
 ./traffic-monitor
 ```
 
-启动后访问：
+以上命令适用于 macOS 和 Linux。Windows 托盘版使用 `go build -ldflags="-H=windowsgui" -o traffic-monitor-windows-amd64.exe .`。
 
-```text
-http://localhost:8080/
-```
+</details>
 
-如果本地还没有保存过 Mihomo 配置，首次打开页面会提示填写：
+### 2. 连接 Mihomo
 
-- `Mihomo URL`
-- `Secret`（如果 Mihomo 没有设置密钥，可以留空）
+用本机浏览器打开上表中的地址。首次启动时填写 **Mihomo URL**（例如 `http://127.0.0.1:9090`）和 **Secret**。控制器没有设置密钥时可留空。这里要填控制器地址，代理端口不能用于采集。
 
-保存后会立即生效，并持久化到本地 SQLite。后续也可以在页面右上角继续修改这两个值。
-
-页面右上角「设置」里还可以调整：
-
-- `域名分组`：把子域名归并到主域名展示。
-- `过滤 DIRECT 直连流量`：开启后链路上出现 `DIRECT` 的连接不再写入统计，趋势、总量和各维度都不再包含直连流量，历史数据不受影响。
-- `日志保留天数`：本地聚合数据的保留时长。
-
-### Docker 运行
-
-```bash
-mkdir -p data
-
-docker run -d \
-  --name traffic-monitor \
-  --restart unless-stopped \
-  -p 8080:8080 \
-  -e MIHOMO_URL=http://host.docker.internal:9090 \
-  -e MIHOMO_SECRET=your-secret \
-  -v "$(pwd)/data:/data" \
-  zhf883680/clash-traffic-monitor:latest
-```
-
-如果 Mihomo 没有设置密钥，可以把 `MIHOMO_SECRET` 留空。
-
-升级兼容说明：
-
-- 旧版 Docker 用户升级后，如果启动参数里仍然传了 `MIHOMO_URL` / `MIHOMO_SECRET`，新版本会继续直接使用这些值，不会影响启动。
-- 启动时只要环境变量里有值，就会以环境变量为准，并自动保存到数据库。
-- 如果后续移除了环境变量，但保留了 `/data` 挂载目录，服务会回退使用数据库里上次保存的值。
-
-## 常用配置
-
-| 变量名 | 默认值 | 说明 |
-| --- | --- | --- |
-| `MIHOMO_URL` | 空 | 启动时优先使用的 Mihomo Controller 地址；未设置时可在页面首次打开后填写 |
-| `MIHOMO_SECRET` | 空 | Mihomo Bearer Token |
-| `TRAFFIC_MONITOR_LISTEN` | `:8080` | 服务监听地址 |
+保存后让应用产生一些网络流量，再点「刷新」。程序每 5 秒读取一次 `/connections`，以第一次读取作为起点，统计之后的流量增量。采集开始前已经消耗的流量不会计入。
 
 ## 多设备汇总
 
-在负责汇总的设备上配置 Hub。下面用 `192.168.0.105` 作为示例，请换成 Hub 的局域网地址。
+选一台常开的设备运行 **Hub**，其余设备运行同一个程序作为 **Agent**。每台 Agent 只连接自己的 Mihomo，每分钟汇总一次，再向 Hub 发送已结束的分钟记录。Hub 也可以采集本机流量。
 
-```dotenv
-TRAFFIC_MONITOR_DEVICE_ID=lenovo
-TRAFFIC_MONITOR_HUB_MODE=true
-TRAFFIC_MONITOR_LISTEN=:18080
-TRAFFIC_MONITOR_LAN_HOST=192.168.0.105
+> **只在受信任的私网中使用 Hub。** 局域网内能访问 Hub 的设备可以查看流量明细和提交统计。上报内容包含应用、主机、IP 和代理链路等信息。不要把端口转发到公网。
+
+### 1. 启动 Hub
+
+以下命令适用于 macOS / Linux，假设程序已命名为 `traffic-monitor`。将示例地址 `192.168.1.10` 换成 Hub 的实际局域网 IP。也可以使用 [Docker 部署 Hub](./README.docker.md)。
+
+```bash
+TRAFFIC_MONITOR_DEVICE_ID=hub \
+TRAFFIC_MONITOR_HUB_MODE=true \
+TRAFFIC_MONITOR_LISTEN=:18080 \
+TRAFFIC_MONITOR_LAN_HOST=192.168.1.10 \
+./traffic-monitor
 ```
 
-在需要上报的设备上继续运行各自的采集器，并配置设备 ID 和 Hub 地址。
+在同一局域网打开 `http://192.168.1.10:18080/`。如果 Hub 只负责汇总，首次运行无需配置 Mihomo。需要采集本机流量时，可在启动时传入 `MIHOMO_URL` 和 `MIHOMO_SECRET`。
 
-```dotenv
-TRAFFIC_MONITOR_DEVICE_ID=mac
-TRAFFIC_MONITOR_UPLOAD_URL=http://192.168.0.105:18080
-TRAFFIC_MONITOR_UPLOAD_INTERVAL=60s
+### 2. 让其他设备上报
+
+每台设备使用独立的数据目录和固定、唯一的设备 ID。已经运行的程序请先正常退出，再带上以下环境变量重新启动。不要让两个实例共用同一个数据库。
+
+**macOS / Linux**
+
+```bash
+TRAFFIC_MONITOR_DEVICE_ID=mac \
+TRAFFIC_MONITOR_UPLOAD_URL=http://192.168.1.10:18080 \
+./traffic-monitor
 ```
 
-- 为每个实例设定唯一且固定的 ID。默认 ID 为 `local`，只能使用小写字母、数字、下划线和短横线，`all` 留作看板筛选。首次升级到多设备版本前先设好 ID，迁移会把数据库里的旧记录归到该 ID。
-- 推送间隔默认为 `60s`，最短为 `10s`。断网期间，待上报的分钟数据留在本机 SQLite，恢复连接后按批补传。Hub 会更新收到补报的历史天汇总。
-- 局域网内打开 `http://192.168.0.105:18080/`，可查看全部设备或选择单台设备。页面可见时每 30 秒更新一次。超过 5 分钟未收到设备联系时显示「上报延迟」，已有流量仍可查询。鼠标指向设备状态可查看最近上传流量的时间。
-- 局域网看板隐藏本机设置和自动切换按钮。请在对应设备的本机看板中操作。
-- 上报接口依赖受信任的私有网络。将 `TRAFFIC_MONITOR_LAN_HOST` 设为访问 Hub 所用的主机名或 IP。留空时可直接用私有 IP 访问。
+**Windows PowerShell**
 
-## 自动切换
+```powershell
+$env:TRAFFIC_MONITOR_DEVICE_ID = "windows"
+$env:TRAFFIC_MONITOR_UPLOAD_URL = "http://192.168.1.10:18080"
+.\traffic-monitor-windows-amd64.exe
+```
 
-页面内新增了“自动切换”配置区，用来处理“某个域名通过某个策略组时，在 1 分钟内流量突然特别大”的场景。
+这些命令只为本次运行或当前终端会话设置变量。需要随系统启动时继续上报，请把设备 ID 和 Hub 地址写入对应用户或服务的启动环境。Windows 托盘的自启动项只保存程序路径。
 
-- 触发条件不是“任意域名一超阈值就全局触发”，而是“某个域名命中的策略组，在 1 分钟窗口内累计流量超过阈值”。
-- 只有当这次流量实际命中的策略组，也在自动切换配置里启用时，才会触发切换。
-- 触发后会先切换这次命中的策略组；如果它的目标本身也是一个已启用的策略组，则会继续递归切换，直到目标不是已启用策略组为止。
-- 如果递归过程中遇到的目标是一个策略组，但这个组没有在自动切换里启用，则会停在这个组上，并将本次切换视为成功。
-- 不需要维护域名列表，也不会修改你原有的 Mihomo 规则判断逻辑。
-- 只展示并控制 Mihomo 的 `select` 和 `fallback` 策略组。
-- 你可以勾选多个策略组，并为每个策略组单独指定一个目标节点。
-- 支持配置冷却时间，避免频繁重复切换。
-- 可选开启“自动恢复原节点”。
-  - 每次成功自动切换时，会记录当时该策略组原本选中的节点。
-  - 如果后续持续一段“静默恢复时间”都没有新的大流量触发，就会尝试恢复到最初记录的原节点。
-  - 静默恢复时间按分钟桶计算，新的大流量触发会刷新等待时间。
-  - 如果你在 Mihomo 里手动把策略组改到别的节点，待恢复任务会自动取消，避免覆盖人工操作。
-  - 如果原始节点已经不在当前策略组选项里，系统会记录一次恢复失败事件，并清理对应恢复任务。
+### 3. 确认设备已连接
 
-## 存储策略
+在各台 Agent 的本机看板完成 Mihomo 设置。打开 Hub 的「数据来源」选择「全部设备」或单台设备。已连接的设备会显示最近联系时间。刚产生的流量要等当前分钟结束并完成上报后才会出现在 Hub。
 
-- 只把分钟级聚合数据写入 `traffic_aggregated`，不再持久化逐条原始连接日志。
-- 普通模式的分钟聚合数据默认保留 30 天。Agent 未获 Hub 确认的记录会保留到上报成功。Hub 的分钟聚合与天级汇总一同按整天保留，以便晚到数据仍能参与重算。
-- 本地直接运行时（Linux/macOS），默认数据库文件是 `./data/traffic_monitor.db`；Windows 下固定为 exe 旁边的 `data\traffic_monitor.db`。
-- Docker 容器内运行时，默认数据库文件是 `/data/traffic_monitor.db`。
-- 采集增量先进入内存缓冲，每 10 分钟批量刷盘一次。启用推送时，每次上报前也会刷盘已结束的分钟桶。
-- 正常运行时，页面查询会把已落盘聚合数据和当前内存缓冲一起合并，所以最近几分钟也能查到。
-- 如果服务异常退出，最近最多 10 分钟、尚未刷盘的数据可能丢失。
-- 后台会把完整的 UTC 日汇总写入 `traffic_summary`，保留设备、主机、代理、规则及二级维度。查询汇总时，首尾不足一个 UTC 日的部分从分钟记录计算，走势按本地时间重新分组。
-- 如果早期分钟记录已过期，细节只显示尚存的记录。汇总会保留完整 UTC 日的总量，并提示有多少流量无法精确绘入走势。查询只覆盖已过期日期的一部分时，页面会提示调整时间范围。
-- `traffic_summary` 的保留天数为“日志保留天数” × 4；数据库清理时会同步执行 WAL checkpoint，避免 WAL 文件长期膨胀。除每小时清理外，运行期每 5 分钟还会做一次轻量 WAL checkpoint，把高流量场景下 WAL 文件的峰值控制在较小范围。
-- 原始连接日志表只保留写入负担最小的索引，每小时清空。看板读取分钟聚合、日汇总和内存缓冲。
-- 聚合表的时间范围查询强制走 bucket 索引，查询耗时只跟所选时间范围有关，不会随表总行数（日志量）线性膨胀。
-- 升级后首次清理会自动执行一次 WAL checkpoint 和 VACUUM，用于回收旧版本遗留的主库与 WAL 空间。
+- 看板处于可见状态时每 30 秒刷新。超过 5 分钟未联系的设备显示「上报延迟」，历史统计仍可查询。
+- Hub 暂时不可达时，Agent 把未确认的记录保存在本机，恢复连接后分批补传。重复上报同一条记录不会重复累计。
+- 修改 Mihomo 连接、直连过滤或自动切换时，请在对应设备上用 `127.0.0.1` 打开本机看板，选择本机作为数据来源。
 
-## 项目定位
+## 常用配置
 
-如果你已经看过 [foru17/neko-master](https://github.com/foru17/neko-master)，那你看到的是一个先做出来、而且已经非常完善的产品。它的定位更完整，覆盖了更丰富的网络流量可视化和部署能力。
+直接运行二进制时，程序读取启动环境，**不会自动加载 `.env`**。Docker Compose 使用项目目录下的 `.env`。
 
-这个项目没有打算和它做“功能越多越好”的正面竞争，而是走另一条路线：更轻、更直给、更适合单机或 OpenWrt 场景。
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `MIHOMO_URL` | 未设置 | 控制器基础地址，不带 `/connections` |
+| `MIHOMO_SECRET` | 未设置 | 控制器密钥 |
+| `TRAFFIC_MONITOR_LISTEN` | `127.0.0.1:18080`，Windows 为 `127.0.0.1:18081` | 看板监听地址 |
+| `TRAFFIC_MONITOR_DEVICE_ID` | `local` | 使用小写字母、数字、下划线和短横线。`all` 保留给全部设备 |
+| `TRAFFIC_MONITOR_HUB_MODE` | `false` | 设为 `true` 启用集中接收和局域网看板 |
+| `TRAFFIC_MONITOR_LAN_HOST` | 未设置 | 访问 Hub 的主机名或 IP，不带协议和端口。留空可通过私网 IP 访问 |
+| `TRAFFIC_MONITOR_UPLOAD_URL` | 未设置 | Agent 上报的 Hub 根地址，包含协议和端口 |
+| `TRAFFIC_MONITOR_UPLOAD_INTERVAL` | `60s` | 上报间隔，最短 `10s` |
 
-- 更轻量：Go 单二进制 + SQLite，本地就能跑起来，不需要额外的 Node.js 运行时或独立数据库。
-- 更省心：前端资源直接内嵌在程序里，部署时就是一个服务或一个容器，升级和迁移都更简单。
-- 更聚焦：核心目标就是盯住  Clash 的 `/connections` 流量，把设备、主机、出口节点和明细钻取做好。
-- 更适合小设备：更贴近旁路由、软路由、OpenWrt 这类“资源有限但想快速看流量”的使用场景。
-- 更容易二次定制：代码结构短、依赖少，想自己加维度、调样式、改展示逻辑会更直接。
-- 更省磁盘 IO：按分钟持久化聚合数据，使用批量刷盘减少磁盘写入。
+非空的 Mihomo 环境变量会覆盖并保存对应设置。移除变量或留空后，程序沿用数据库中已保存的值。请妥善保管 `.env` 和数据目录。
 
-## 备注
+## 自动切换节点
 
-因为这个项目主要监控运行在 OpenWrt 路由器环境的 Clash，当前默认移除了进程维度相关展示。
+在本机看板打开「自动切换」，选择策略组和目标节点，设置每分钟流量阈值及冷却时间。只有某个域名在一分钟内超过阈值，且该连接经过启用的策略组时，程序才会切换对应组。
 
-如果你需要进程模块，可以在此基础上自行 fork 后补充。
+- 支持 `select` 和 `fallback` 策略组。如果目标也是已启用的策略组，程序会继续按配置切换。
+- 开启自动恢复后，达到设定的静默时间会尝试恢复原节点。再次触发会重新计时，手动切换节点则取消待恢复任务。
+- 在「最近触发记录」查看触发域名、用量和执行结果。自动切换不会改写 Mihomo 规则。
 
-## 致谢
+## 数据保留与升级
 
-- 页面接口参考了 [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd)。
-- [LinuxDO](https://linux.do) - the community where it all began
-## Star History
+| 运行方式 | SQLite 数据库位置 |
+| --- | --- |
+| macOS / Linux | 启动目录下的 `./data/traffic_monitor.db` |
+| Windows | 程序旁的 `data\traffic_monitor.db`，日志也在该目录 |
+| Docker | 容器内 `/data/traffic_monitor.db`，请持久化挂载 `/data` |
 
-[![Star History Chart](https://api.star-history.com/svg?repos=zhf883680/clash-traffic-monitor&type=Date)](https://star-history.com/#zhf883680/clash-traffic-monitor&Date)
+- **升级**时先正常退出旧程序，备份数据目录，再在原位置替换程序。沿用原设备 ID 和启动配置。从尚未区分设备的旧版首次升级时，先设置设备 ID，旧记录会归入该设备。
+- **写入**以分钟为单位聚合。默认每 10 分钟写入一次，Agent 每次上报前还会写入已结束的分钟记录。强制终止进程可能丢失最近尚未写入的数据。
+- **保留**天数在「设置」中调整，默认 30 天。日汇总保留时长为该值的 4 倍。Hub 为了接收补传，会按日汇总的保留范围整天保留分钟记录。Agent 在上报得到确认前会保留对应记录。
+- **查询**按浏览器当地时间显示。「7 天」包含今天，自定义范围包含结束时间所在的整分钟。早期分钟记录过期后，完整日汇总仍可用于统计，无法精确绘制的部分会在看板中提示。
+
+## 来源与许可
+
+本项目基于 [zhf883680/clash-traffic-monitor](https://github.com/zhf883680/clash-traffic-monitor) 开发，保留原作者的 [MIT 许可与版权声明](./LICENSE)。本分支增加了多设备独立采集、集中汇总和断网补传，并支持按应用分析流量。
+
+感谢 [metacubexd](https://github.com/MetaCubeX/metacubexd)、[Neko Master](https://github.com/foru17/neko-master) 和 [Linux DO](https://linux.do) 社区。
