@@ -9,10 +9,9 @@
   </p>
   <p>
     <a href="#快速开始">快速开始</a> ·
-    <a href="#多设备汇总">多设备汇总</a> ·
-    <a href="./README.docker.md">Docker 部署</a> ·
-    <a href="#常用配置">常用配置</a> ·
-    <a href="./RELEASE_NOTES.md">更新日志</a>
+    <a href="#多设备汇总">多设备</a> ·
+    <a href="./README.docker.md">Docker</a> ·
+    <a href="#常用配置">配置</a>
   </p>
 </div>
 
@@ -35,7 +34,7 @@ Clash Traffic Hub 是一个轻量、自托管的流量分析工具。单机运�
 
 ### 1. 下载并启动
 
-从 [Releases](https://github.com/yuhengqin/clash-traffic-hub/releases/latest) 下载与你的系统匹配的文件。程序文件名沿用 `traffic-monitor`，方便原地升级。
+从 [Releases](https://github.com/yuhengqin/clash-traffic-hub/releases/latest) 下载与你的系统匹配的文件。程序文件名沿用 `traffic-monitor`，方便原地升级。版本变化见[更新日志](./RELEASE_NOTES.md)。
 
 | 系统 | 下载文件 | 默认看板地址 |
 | --- | --- | --- |
