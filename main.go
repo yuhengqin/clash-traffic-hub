@@ -135,12 +135,16 @@ type aggregatedData struct {
 }
 
 type trendPoint struct {
-	Timestamp int64 `json:"timestamp"`
-	Upload    int64 `json:"upload"`
-	Download  int64 `json:"download"`
+	Archived         bool  `json:"archived,omitempty"`
+	ArchivedUpload   int64 `json:"archivedUpload,omitempty"`
+	ArchivedDownload int64 `json:"archivedDownload,omitempty"`
+	Timestamp        int64 `json:"timestamp"`
+	Upload           int64 `json:"upload"`
+	Download         int64 `json:"download"`
 }
 
 type connectionDetail struct {
+	DeviceID      string   `json:"deviceId"`
 	DestinationIP string   `json:"destinationIP"`
 	SourceIP      string   `json:"sourceIP"`
 	Process       string   `json:"process"`
@@ -2650,6 +2654,9 @@ func (s *service) handleSubstats(w http.ResponseWriter, r *http.Request) {
 
 	var data []aggregatedData
 	if r.URL.Query().Get("summary") == "1" {
+		if dimension == "host" && s.currentDomainGroupingEnabled() {
+			dimension = "subdomain"
+		}
 		data, err = s.querySummarySecondary(dimension, label, start, end, device)
 	} else {
 		data, err = s.querySubstats(dimension, label, start, end, device)
@@ -2716,7 +2723,13 @@ func (s *service) handleDevicesByHost(w http.ResponseWriter, r *http.Request) {
 
 	hostFilter, hostArgs := s.hostFilterArgs(host)
 	var data []aggregatedData
-	if r.URL.Query().Get("summary") == "1" {
+	if r.URL.Query().Get("group") == "device" {
+		if r.URL.Query().Get("summary") == "1" {
+			data, err = s.querySummarySecondary("hostDevice", host, start, end, device)
+		} else {
+			data, err = s.queryByFilters("device_id", hostFilter, hostArgs, start, end, device)
+		}
+	} else if r.URL.Query().Get("summary") == "1" {
 		data, err = s.querySummarySecondary("host", host, start, end, device)
 	} else {
 		data, err = s.queryByFilters("source_ip", hostFilter, hostArgs, start, end, device)
@@ -2776,20 +2789,31 @@ func (s *service) handleTrend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	bucket := parseInt64(r.URL.Query().Get("bucket"), 60000)
-	if bucket <= 0 {
+	q := r.URL.Query()
+	bucket, err := strconv.ParseInt(defaultString(q.Get("bucket"), "60000"), 10, 64)
+	if err != nil || bucket <= 0 {
 		writeError(w, http.StatusBadRequest, errors.New("bucket must be positive"))
 		return
 	}
 
-	var data []trendPoint
-	if r.URL.Query().Get("summary") == "1" {
-		data, err = s.queryTrendSummary(start, end, bucket, device)
-	} else {
-		data, err = s.queryTrend(start, end, bucket, device)
+	offset, err := strconv.ParseInt(defaultString(q.Get("utcOffset"), "0"), 10, 32)
+	if err != nil || offset < -14*60 || offset > 14*60 || bucket > 365*summaryBucketSize || (end-start)/bucket > 2_200_000 {
+		writeError(w, http.StatusBadRequest, errors.New("时间间隔或时区无效，请缩小查询范围"))
+		return
 	}
+	scope, err := s.trendScope(q.Get("dimension"), q.Get("label"), q.Get("summary") == "1")
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	scope.offset = offset * minuteMS
+	data, err := s.queryTrend(start, end, bucket, scope, device)
+	if err != nil {
+		if errors.Is(err, errPartialArchive) {
+			writeError(w, http.StatusBadRequest, err)
+		} else {
+			writeError(w, http.StatusInternalServerError, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, data)
@@ -2991,37 +3015,69 @@ func (s *service) querySummaryAggregate(dimension string, start, end int64, raw 
 	return data, nil
 }
 
+// A breakdown uses the same labels and predicates for stored days, minutes
+// outside the rollups, and live traffic still in the collector buffer.
+type breakdown struct {
+	dimension, dailyColumn, minuteColumn string
+	dailyFilter, minuteFilter            string
+	args                                 []any
+}
+
 func (s *service) querySummaryByDimension(dimension string, start, end int64, device ...string) ([]aggregatedData, error) {
-	s.trafficMu.RLock()
-	defer s.trafficMu.RUnlock()
-
-	summaryDimension, labelColumn, err := summaryDimensionParts(dimension)
+	d, label, err := summaryDimensionParts(dimension)
 	if err != nil {
 		return nil, err
 	}
-
-	rows, err := s.querySummaryRows(summaryDimension, labelColumn, "", nil, start, end, device...)
-	if err != nil {
-		return nil, err
-	}
-	merged := make(map[string]*aggregatedData)
-	mergeAggregatedDataRows(merged, rows)
-
 	column, err := dimensionColumn(dimension)
 	if err != nil {
 		return nil, err
 	}
-	fallbackStart, err := s.summaryFallbackStart(start, end, device)
+	return s.summaryBreakdown(breakdown{dimension: d, dailyColumn: label, minuteColumn: column}, start, end, device)
+}
+
+func (s *service) summaryBreakdown(q breakdown, start, end int64, device []string) ([]aggregatedData, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+	w, err := s.summaryWindow(start, end, device)
 	if err != nil {
 		return nil, err
 	}
-	filter, args := deviceFilter(device, uncoveredSummaryDay, nil)
-	detailItems, err := s.queryByFiltersFromAggregates(column, filter, args, fallbackStart, end)
-	if err != nil {
-		return nil, err
+	merged := make(map[string]*aggregatedData)
+	readMinutes := func(lo, hi int64, filter string) error {
+		where, args := deviceFilter(device, filter, q.args)
+		items, err := s.queryByFiltersFromAggregates(q.minuteColumn, where, args, lo, hi)
+		if err != nil {
+			return err
+		}
+		mergeAggregatedDataRows(merged, items)
+		return nil
 	}
-	mergeAggregatedDataRows(merged, detailItems)
-	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(column, "", nil, start, end, device...))
+	if w.first < w.through {
+		rows, err := s.querySummaryRows(q.dimension, q.dailyColumn, q.dailyFilter, q.args, w.first, w.through-1, device...)
+		if err != nil {
+			return nil, err
+		}
+		mergeAggregatedDataRows(merged, rows)
+		lo, err := s.summaryFallbackStart(w.first, w.through-1, device)
+		if err != nil {
+			return nil, err
+		}
+		if lo >= 0 {
+			filter := uncoveredSummaryDay
+			if q.minuteFilter != "" {
+				filter = q.minuteFilter + " AND " + filter
+			}
+			if err := readMinutes(lo, w.through-1, filter); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, edge := range w.edges {
+		if err := readMinutes(edge[0], edge[1], q.minuteFilter); err != nil {
+			return nil, err
+		}
+	}
+	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(q.minuteColumn, q.minuteFilter, q.args, start, end, device...))
 	return sortedAggregatedDataRows(merged), nil
 }
 
@@ -3061,72 +3117,33 @@ func (s *service) querySummaryRows(dimension, labelColumn, filter string, args [
 }
 
 func (s *service) querySummarySecondary(dimension, primary string, start, end int64, device ...string) ([]aggregatedData, error) {
-	s.trafficMu.RLock()
-	defer s.trafficMu.RUnlock()
-
-	var summaryDimension, labelColumn, filter string
-	var args []any
-	var bufferGroupColumn, bufferFilter string
-
+	q := breakdown{dimension: "source_ip", dailyColumn: "secondary_label", minuteColumn: "host", args: []any{primary}}
 	switch dimension {
-	case "sourceIP":
-		summaryDimension = "source_ip"
-		labelColumn = "secondary_label"
-		filter = " AND label = ?"
-		args = []any{primary}
-		bufferGroupColumn = "host"
-		bufferFilter = "source_ip = ?"
-	case "host":
-		summaryDimension = "source_ip"
-		labelColumn = "label"
-		hostFilter, hostArgs := s.hostFilterArgs(primary)
-		filter = " AND (secondary_label = ? OR secondary_label LIKE ?)"
-		if !s.currentDomainGroupingEnabled() {
-			filter = " AND secondary_label = ?"
+	case "device":
+		q.dailyFilter, q.minuteFilter = " AND device_id = ?", "device_id = ?"
+	case "host", "hostDevice", "subdomain":
+		q.minuteFilter, q.args = s.hostFilterArgs(primary)
+		q.dailyFilter = " AND " + strings.ReplaceAll(q.minuteFilter, "host", "secondary_label")
+		if dimension == "host" {
+			q.dailyColumn, q.minuteColumn = "label", "source_ip"
 		}
-		args = hostArgs
-		bufferGroupColumn = "source_ip"
-		bufferFilter = hostFilter
-	case "outbound":
-		summaryDimension = "outbound"
-		labelColumn = "secondary_label"
-		filter = " AND label = ?"
-		args = []any{primary}
-		bufferGroupColumn = "host"
-		bufferFilter = "outbound = ?"
-	case "rule":
-		summaryDimension = "rule"
-		labelColumn = "secondary_label"
-		filter = " AND label = ?"
-		args = []any{primary}
-		bufferGroupColumn = "host"
-		bufferFilter = "rule_group = ?"
+		if dimension == "hostDevice" {
+			q.dailyColumn, q.minuteColumn = "device_id", "device_id"
+		}
+	case "sourceIP", "outbound", "rule":
+		q.dimension, _, _ = summaryDimensionParts(dimension)
+		column, _ := dimensionColumn(dimension)
+		q.dailyFilter, q.minuteFilter = " AND label = ?", column+" = ?"
 	default:
 		return nil, fmt.Errorf("unsupported dimension %q", dimension)
 	}
-
-	rows, err := s.querySummaryRows(summaryDimension, labelColumn, filter, args, start, end, device...)
-	if err != nil {
-		return nil, err
-	}
-	merged := make(map[string]*aggregatedData)
-	mergeAggregatedDataRows(merged, rows)
-	fallbackStart, err := s.summaryFallbackStart(start, end, device)
-	if err != nil {
-		return nil, err
-	}
-	detailFilter, detailArgs := deviceFilter(device, bufferFilter+" AND "+uncoveredSummaryDay, args)
-	detailRows, err := s.queryByFiltersFromAggregates(bufferGroupColumn, detailFilter, detailArgs, fallbackStart, end)
-	if err != nil {
-		return nil, err
-	}
-	mergeAggregatedDataRows(merged, detailRows)
-	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(bufferGroupColumn, bufferFilter, args, start, end, device...))
-	return sortedAggregatedDataRows(merged), nil
+	return s.summaryBreakdown(q, start, end, device)
 }
 
 func summaryDimensionParts(dimension string) (string, string, error) {
 	switch dimension {
+	case "device":
+		return "total", "device_id", nil
 	case "sourceIP":
 		return "source_ip", "label", nil
 	case "host":
@@ -3141,72 +3158,13 @@ func summaryDimensionParts(dimension string) (string, string, error) {
 }
 
 func (s *service) querySummaryProxyStats(dimension, parentLabel, host string, start, end int64, device ...string) ([]aggregatedData, error) {
-	switch dimension {
-	case "sourceIP":
-		return s.querySummaryRows("source_ip", "label", " AND label = ? AND secondary_label = ?", []any{parentLabel, host}, start, end, device...)
-	case "outbound":
-		return s.querySummaryRows("outbound", "label", " AND label = ? AND secondary_label = ?", []any{parentLabel, host}, start, end, device...)
-	default:
+	if dimension != "sourceIP" && dimension != "outbound" {
 		return nil, fmt.Errorf("unsupported dimension %q", dimension)
 	}
-}
-
-func (s *service) queryTrendSummary(start, end, bucket int64, device ...string) ([]trendPoint, error) {
-	s.trafficMu.RLock()
-	defer s.trafficMu.RUnlock()
-
-	deviceWhere, deviceArgs := deviceFilter(device, "", nil)
-	if deviceWhere != "" {
-		deviceWhere = " AND " + deviceWhere
-	}
-	rows, err := s.db.Query(`
-		SELECT ((bucket_start / ?) * ?) AS bucket_start,
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download
-		FROM traffic_summary
-		WHERE dimension = 'total' AND bucket_end > ? AND bucket_start <= ?`+deviceWhere+`
-		GROUP BY bucket_start
-		ORDER BY bucket_start ASC
-	`, append([]any{bucket, bucket, start, end}, deviceArgs...)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	buckets := make(map[int64]trendPoint)
-	for rows.Next() {
-		var point trendPoint
-		if err := rows.Scan(&point.Timestamp, &point.Upload, &point.Download); err != nil {
-			return nil, err
-		}
-		mergeTrendPoints(buckets, []trendPoint{point})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	fallbackStart, err := s.summaryFallbackStart(start, end, device)
-	if err != nil {
-		return nil, err
-	}
-	detailFilter, detailArgs := deviceFilter(device, uncoveredSummaryDay, nil)
-	detailTrend, err := s.queryTrendFromAggregates(fallbackStart, end, bucket, detailFilter, detailArgs)
-	if err != nil {
-		return nil, err
-	}
-	mergeTrendPoints(buckets, detailTrend)
-	mergeTrendPoints(buckets, s.queryTrendFromBuffer(start, end, bucket, device...))
-
-	points := make([]trendPoint, 0, (end-start)/bucket+1)
-	for t := start; t <= end; t += bucket {
-		key := (t / bucket) * bucket
-		if point, ok := buckets[key]; ok {
-			points = append(points, point)
-			continue
-		}
-		points = append(points, trendPoint{Timestamp: key})
-	}
-	return points, nil
+	d, _, _ := summaryDimensionParts(dimension)
+	column, _ := dimensionColumn(dimension)
+	return s.summaryBreakdown(breakdown{dimension: d, dailyColumn: "label", minuteColumn: column,
+		dailyFilter: " AND label = ? AND secondary_label = ?", minuteFilter: column + " = ? AND host = ?", args: []any{parentLabel, host}}, start, end, device)
 }
 
 func (s *service) queryConnectionDetails(dimension, primary, secondary string, start, end int64, device ...string) ([]connectionDetail, error) {
@@ -3234,7 +3192,7 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 
 	sqlFilter, sqlArgs := deviceFilter(device, filter, args)
 	rows, err := s.db.Query(`
-		SELECT destination_ip,
+		SELECT device_id, destination_ip,
 		       source_ip,
 		       process,
 		       outbound,
@@ -3246,7 +3204,7 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 		FROM traffic_aggregated
 		WHERE bucket_end > ? AND bucket_start BETWEEN ? AND ?
 		  AND `+sqlFilter+`
-		GROUP BY destination_ip, source_ip, process, outbound, chains
+		GROUP BY device_id, destination_ip, source_ip, process, outbound, chains
 	`, append([]any{start, start - minuteMS + 1, end}, sqlArgs...)...)
 	if err != nil {
 		return nil, err
@@ -3260,7 +3218,7 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 			chainsRaw string
 		)
 		if err := rows.Scan(
-			&item.DestinationIP,
+			&item.DeviceID, &item.DestinationIP,
 			&item.SourceIP,
 			&item.Process,
 			&item.Outbound,
@@ -3283,28 +3241,164 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 	return sortedConnectionDetailRows(merged), nil
 }
 
-func (s *service) queryTrend(start, end, bucket int64, device ...string) ([]trendPoint, error) {
+type trendFilter struct {
+	summary                                   bool
+	offset                                    int64
+	deviceID                                  string
+	minuteFilter, dailyDimension, dailyFilter string
+	args                                      []any
+}
+
+func (s *service) trendScope(dimension, label string, summary bool) (trendFilter, error) {
+	q := trendFilter{summary: summary, dailyDimension: "total"}
+	if dimension == "" && label == "" {
+		return q, nil
+	}
+	if dimension == "" || label == "" {
+		return q, errors.New("请选择要查看的分组")
+	}
+	column, err := dimensionColumn(dimension)
+	if err != nil {
+		return q, err
+	}
+	q.minuteFilter, q.args = column+" = ?", []any{label}
+	if dimension == "device" {
+		q.deviceID = label
+	}
+	if column == "host" {
+		q.minuteFilter, q.args = s.hostFilterArgs(label)
+	}
+	if summary {
+		d, field, err := summaryDimensionParts(dimension)
+		if err != nil {
+			return q, err
+		}
+		q.dailyDimension, q.dailyFilter = d, strings.ReplaceAll(q.minuteFilter, column, field)
+	}
+	return q, nil
+}
+
+type trendDay struct {
+	device string
+	start  int64
+}
+
+func (s *service) queryTrend(start, end, bucket int64, scope trendFilter, device ...string) ([]trendPoint, error) {
 	s.trafficMu.RLock()
 	defer s.trafficMu.RUnlock()
-
-	buckets := make(map[int64]trendPoint)
-
-	filter, args := deviceFilter(device, "", nil)
-	items, err := s.queryTrendFromAggregates(start, end, bucket, filter, args)
+	// Align to the dashboard's civil clock. A partial first bucket is labelled
+	// with the requested start, and a partial last bucket still gets a point.
+	first := start - ((start%bucket + scope.offset%bucket + bucket) % bucket)
+	points := make([]trendPoint, (end-first)/bucket+1)
+	for i := range points {
+		points[i].Timestamp = maxInt64(start, first+int64(i)*bucket)
+	}
+	add := func(at, up, down int64) {
+		p := &points[(maxInt64(start, at)-first)/bucket]
+		p.Upload += up
+		p.Download += down
+	}
+	// Rebucket minutes instead of moving UTC rollups to local midnight.
+	// Historical totals whose minutes expired are reconciled per device/day.
+	var w summaryWindow
+	var err error
+	dayKeys, groupBy := "'', 0", "slot"
+	coverageDevice := device
+	if scope.deviceID != "" && specificDevice(device) == "" {
+		coverageDevice = []string{scope.deviceID}
+	}
+	if scope.summary {
+		w, err = s.summaryWindow(start, end, coverageDevice)
+		if err != nil {
+			return nil, err
+		}
+		dayKeys = "device_id, (bucket_start/86400000)*86400000 AS utc_day"
+		groupBy = "device_id, utc_day, slot"
+	} else {
+		points[0].Archived, err = s.hasArchivedMinutes(start, end, coverageDevice)
+		if err != nil {
+			return nil, err
+		}
+	}
+	filter, args := deviceFilter(device, scope.minuteFilter, scope.args)
+	if filter != "" {
+		filter = " AND " + filter
+	}
+	rows, err := s.db.Query(`
+		SELECT `+dayKeys+`,
+			(MAX(bucket_start, ?) - ?) / ? AS slot, SUM(upload), SUM(download)
+		FROM traffic_aggregated
+		WHERE bucket_end > ? AND bucket_start BETWEEN ? AND ?`+filter+`
+		GROUP BY `+groupBy, append([]any{start, first, bucket, start, start - minuteMS + 1, end}, args...)...)
 	if err != nil {
 		return nil, err
 	}
-	mergeTrendPoints(buckets, items)
-	mergeTrendPoints(buckets, s.queryTrendFromBuffer(start, end, bucket, device...))
-
-	points := make([]trendPoint, 0, (end-start)/bucket+1)
-	for t := start; t <= end; t += bucket {
-		key := (t / bucket) * bucket
-		if point, ok := buckets[key]; ok {
-			points = append(points, point)
-			continue
+	defer rows.Close()
+	minutes := make(map[trendDay]trendPoint)
+	for rows.Next() {
+		var key trendDay
+		var slot, up, down int64
+		if err := rows.Scan(&key.device, &key.start, &slot, &up, &down); err != nil {
+			return nil, err
 		}
-		points = append(points, trendPoint{Timestamp: key})
+		add(first+slot*bucket, up, down)
+		if scope.summary {
+			total := minutes[key]
+			total.Upload += up
+			total.Download += down
+			minutes[key] = total
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if scope.summary && w.first < w.through {
+		filter, args = deviceFilter(device, scope.dailyFilter, scope.args)
+		if filter != "" {
+			filter = " AND " + filter
+		}
+		days, err := s.db.Query(`
+			SELECT device_id,bucket_start,SUM(upload),SUM(download) FROM traffic_summary
+			WHERE dimension=? AND bucket_start>=? AND bucket_start<?`+filter+`
+			GROUP BY device_id,bucket_start`, append([]any{scope.dailyDimension, w.first, w.through}, args...)...)
+		if err != nil {
+			return nil, err
+		}
+		defer days.Close()
+		for days.Next() {
+			var key trendDay
+			var up, down int64
+			if err := days.Scan(&key.device, &key.start, &up, &down); err != nil {
+				return nil, err
+			}
+			up -= minutes[key].Upload
+			down -= minutes[key].Download
+			if up < 0 || down < 0 {
+				return nil, errors.New("历史汇总与分钟记录不一致，无法显示准确走势")
+			}
+			if up != 0 || down != 0 {
+				// Keep complete UTC days in the total, but separate the portion
+				// that cannot be assigned to an exact slot on the local chart.
+				add(key.start, up, down)
+				slot := (key.start - first) / bucket
+				p := &points[slot]
+				if bucket < summaryBucketSize || first+(slot+1)*bucket < key.start+summaryBucketSize {
+					p.Archived = true
+					p.ArchivedUpload += up
+					p.ArchivedDownload += down
+				}
+			}
+		}
+		if err := days.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if s.includesLocalDevice(device) {
+		for _, entry := range s.aggregateBuffer {
+			if aggregateEntryOverlapsRange(*entry, start, end) && matchesAggregateEntryFilters(*entry, scope.minuteFilter, scope.args) {
+				add(entry.BucketStart, entry.Upload, entry.Download)
+			}
+		}
 	}
 	return points, nil
 }
@@ -3444,66 +3538,6 @@ func (s *service) queryTrendFromRaw(start, end, bucket int64) ([]trendPoint, err
 	return results, rows.Err()
 }
 
-func (s *service) queryTrendFromAggregates(start, endExclusive, bucket int64, filter string, args []any) ([]trendPoint, error) {
-	if start < 0 || start > endExclusive {
-		return []trendPoint{}, nil
-	}
-	if filter != "" {
-		filter = " AND " + filter
-	}
-	rows, err := s.db.Query(`
-		SELECT ((bucket_start / ?) * ?) AS bucket_start,
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download
-		FROM traffic_aggregated
-		WHERE bucket_end > ? AND bucket_start BETWEEN ? AND ?`+filter+`
-		GROUP BY bucket_start
-		ORDER BY bucket_start ASC
-	`, append([]any{bucket, bucket, start, start - minuteMS + 1, endExclusive}, args...)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	results := make([]trendPoint, 0)
-	for rows.Next() {
-		var point trendPoint
-		if err := rows.Scan(&point.Timestamp, &point.Upload, &point.Download); err != nil {
-			return nil, err
-		}
-		results = append(results, point)
-	}
-	return results, rows.Err()
-}
-
-func (s *service) queryTrendFromBuffer(start, end, bucket int64, device ...string) []trendPoint {
-	if !s.includesLocalDevice(device) {
-		return nil
-	}
-	items := s.snapshotAggregateEntries(func(entry *aggregatedEntry) bool {
-		return aggregateEntryOverlapsRange(*entry, start, end)
-	})
-
-	merged := make(map[int64]trendPoint)
-	for _, entry := range items {
-		key := (entry.BucketStart / bucket) * bucket
-		point := merged[key]
-		point.Timestamp = key
-		point.Upload += entry.Upload
-		point.Download += entry.Download
-		merged[key] = point
-	}
-
-	results := make([]trendPoint, 0, len(merged))
-	for _, item := range merged {
-		results = append(results, item)
-	}
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Timestamp < results[j].Timestamp
-	})
-	return results
-}
-
 func (s *service) queryConnectionDetailsFromBuffer(filter string, args []any, start, end int64, device ...string) []connectionDetail {
 	if !s.includesLocalDevice(device) {
 		return nil
@@ -3518,6 +3552,7 @@ func (s *service) queryConnectionDetailsFromBuffer(filter string, args []any, st
 			continue
 		}
 		item := connectionDetail{
+			DeviceID:      entry.DeviceID,
 			DestinationIP: entry.DestinationIP,
 			SourceIP:      entry.SourceIP,
 			Process:       entry.Process,
@@ -3597,6 +3632,8 @@ func matchesLikePattern(value, pattern string) bool {
 
 func aggregateEntryFieldValue(entry aggregatedEntry, column string) string {
 	switch column {
+	case "device_id":
+		return entry.DeviceID
 	case "source_ip":
 		return entry.SourceIP
 	case "host":
@@ -3683,6 +3720,9 @@ func sortedConnectionDetailRows(items map[string]*connectionDetail) []connection
 	}
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].Total == results[j].Total {
+			if results[i].DeviceID != results[j].DeviceID {
+				return results[i].DeviceID < results[j].DeviceID
+			}
 			if results[i].DestinationIP == results[j].DestinationIP {
 				if results[i].SourceIP == results[j].SourceIP {
 					return results[i].Process < results[j].Process
@@ -3698,22 +3738,12 @@ func sortedConnectionDetailRows(items map[string]*connectionDetail) []connection
 
 func connectionDetailKey(item connectionDetail) string {
 	return strings.Join([]string{
-		item.DestinationIP,
+		item.DeviceID, item.DestinationIP,
 		item.SourceIP,
 		item.Process,
 		item.Outbound,
 		strings.Join(item.Chains, "\x1f"),
 	}, "\x00")
-}
-
-func mergeTrendPoints(target map[int64]trendPoint, items []trendPoint) {
-	for _, item := range items {
-		existing := target[item.Timestamp]
-		existing.Timestamp = item.Timestamp
-		existing.Upload += item.Upload
-		existing.Download += item.Download
-		target[item.Timestamp] = existing
-	}
 }
 
 func minInt64(a, b int64) int64 {
@@ -3744,6 +3774,8 @@ func parseTimeRange(r *http.Request) (int64, int64, error) {
 
 func dimensionColumn(dimension string) (string, error) {
 	switch dimension {
+	case "device":
+		return "device_id", nil
 	case "sourceIP":
 		return "source_ip", nil
 	case "host":
@@ -3761,6 +3793,8 @@ func dimensionColumn(dimension string) (string, error) {
 
 func detailFilter(dimension, primary, secondary string) (string, []any, error) {
 	switch dimension {
+	case "device":
+		return "device_id = ? AND host = ?", []any{primary, secondary}, nil
 	case "sourceIP":
 		return "source_ip = ? AND host = ?", []any{primary, secondary}, nil
 	case "host":

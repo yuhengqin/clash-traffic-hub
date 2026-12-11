@@ -587,3 +587,157 @@ func TestLoadConfigCompiledDefaultsAndEnvOverride(t *testing.T) {
 		t.Fatalf("got UploadURL %q, want %q", cfg.UploadURL, "http://192.168.0.200:18080")
 	}
 }
+
+func TestDashboardCalendarTotalsAndDeviceIdentity(t *testing.T) {
+	day := time.Date(2026, 12, 11, 0, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	start := day.UnixMilli()
+	hub := newSyncTestService(t, "lenovo", true, day.Add(72*time.Hour))
+	h := hub.routes()
+	for _, id := range []string{"mac", "windows"} {
+		buckets := []syncBucket{}
+		for _, v := range []struct{ minute, upload int64 }{{-1, 100}, {0, 1}, {479, 2}, {480, 4}, {1439, 8}, {1440, 200}} {
+			b := syncTestBucket(start+v.minute*minuteMS, v.upload)
+			b.SourceIP = "127.0.0.1"
+			b.RuleGroup = "match"
+			if v.minute == 480 {
+				b.Outbound = "other"
+			}
+			buckets = append(buckets, b)
+		}
+		readSyncResponse[ingestResult](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", ingestPayload{DeviceID: id, Buckets: buckets}))
+	}
+	if err := hub.addToAggregateBuffer([]trafficLog{{Host: "example.com", SourceIP: "127.0.0.1", DestinationIP: "1.1.1.1", Process: "curl", Outbound: "proxy", RuleGroup: "match", Upload: 5, Download: 10}}, start); err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		return syncTestRequest(t, h, "GET", "/api/traffic/"+path+fmt.Sprintf("&start=%d&end=%d", start, start+summaryBucketSize-minuteMS), nil)
+	}
+	for _, summary := range []string{"", "&summary=1"} {
+		t.Run("time"+summary, func(t *testing.T) {
+			a := readSyncResponse[[]aggregatedData](t, get("aggregate?dimension=outbound"+summary))
+			if len(a) != 2 || a[0].Label != "proxy" || a[0].Upload != 27 || a[1].Upload != 8 {
+				t.Errorf("proxy totals: %+v", a)
+			}
+			totals := readSyncResponse[[]trendPoint](t, get("trend?bucket=86400000&utcOffset=480"+summary))
+			if len(totals) != 1 || totals[0].Timestamp != start || totals[0].Upload != 35 {
+				t.Errorf("calendar trend: %+v", totals)
+			}
+			for scope, want := range map[string]int64{"outbound&label=proxy": 27, "device&label=windows": 15, "host&label=example.com": 35, "rule&label=match": 35} {
+				points := readSyncResponse[[]trendPoint](t, get("trend?bucket=3600000&dimension="+scope+summary))
+				var upload int64
+				for _, p := range points {
+					upload += p.Upload
+				}
+				if len(points) != 24 || upload != want {
+					t.Errorf("scope %s upload=%d, want %d", scope, upload, want)
+				}
+			}
+		})
+		t.Run("device"+summary, func(t *testing.T) {
+			a := readSyncResponse[[]aggregatedData](t, get("aggregate?dimension=device"+summary))
+			if len(a) != 3 || a[0].Label != "mac" || a[1].Label != "windows" || a[2].Label != "lenovo" || a[2].Upload != 5 {
+				t.Fatalf("devices: %+v", a)
+			}
+			byHost := readSyncResponse[[]aggregatedData](t, get("devices-by-host?group=device&host=example.com"+summary))
+			if len(byHost) != 3 || byHost[0].Label != "mac" || byHost[1].Label != "windows" || byHost[2].Label != "lenovo" {
+				t.Errorf("devices sharing a source IP: %+v", byHost)
+			}
+			for _, id := range []string{"mac", "lenovo"} {
+				b := readSyncResponse[[]aggregatedData](t, get("substats?dimension=device&label="+id+summary))
+				if len(b) != 1 || b[0].Label != "example.com" || (id == "mac" && b[0].Upload != 15) || (id == "lenovo" && b[0].Upload != 5) {
+					t.Errorf("hosts %s: %+v", id, b)
+				}
+			}
+			b := readSyncResponse[[]aggregatedData](t, get("substats?dimension=device&device=mac&label=windows"+summary))
+			if len(b) != 0 {
+				t.Errorf("cross-device data leaked: %+v", b)
+			}
+		})
+	}
+	details := readSyncResponse[[]map[string]any](t, get("details?dimension=outbound&primary=proxy&secondary=example.com"))
+	seen := map[any]bool{}
+	for _, d := range details {
+		seen[d["deviceId"]] = true
+	}
+	if len(details) != 3 || !seen["lenovo"] || !seen["mac"] || !seen["windows"] {
+		t.Errorf("merged identities: %+v", details)
+	}
+	only := readSyncResponse[[]map[string]any](t, get("details?dimension=device&primary=mac&secondary=example.com"))
+	if len(only) != 2 || only[0]["deviceId"] != "mac" {
+		t.Errorf("mac details: %+v", only)
+	}
+}
+
+func TestDashboardSummaryEdgesAndFilteredTrend(t *testing.T) {
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC).UnixMilli()
+	s := newSyncTestService(t, "lenovo", true, time.UnixMilli(start+6*summaryBucketSize))
+	h := s.routes()
+	buckets := []syncBucket{}
+	for i := int64(-1); i <= 7; i++ {
+		b := syncTestBucket(start+i*summaryBucketSize/2, 1)
+		b.Host = "a.example.com"
+		buckets = append(buckets, b)
+	}
+	readSyncResponse[ingestResult](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", ingestPayload{DeviceID: "mac", Buckets: buckets}))
+	if err := s.updateDomainGroupingEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	for _, summary := range []string{"", "&summary=1"} {
+		for _, label := range []string{"aggregate?dimension=device", "substats?dimension=device&label=mac", "substats?dimension=outbound&label=proxy", "substats?dimension=host&label=example.com"} {
+			path := fmt.Sprintf("/api/traffic/%s&start=%d&end=%d%s", label, start, start+3*summaryBucketSize-1, summary)
+			rows := readSyncResponse[[]aggregatedData](t, syncTestRequest(t, h, "GET", path, nil))
+			if len(rows) != 1 || rows[0].Upload != 6 || (label == "substats?dimension=host&label=example.com" && rows[0].Label != "a.example.com") {
+				t.Errorf("%s: %+v", path, rows)
+			}
+		}
+		path := fmt.Sprintf("/api/traffic/trend?dimension=host&label=example.com&bucket=86400000&start=%d&end=%d%s", start, start+3*summaryBucketSize-1, summary)
+		points := readSyncResponse[[]trendPoint](t, syncTestRequest(t, h, "GET", path, nil))
+		if len(points) != 4 || points[0].Timestamp != start || points[0].Upload != 1 || points[1].Upload != 2 || points[2].Upload != 2 || points[3].Upload != 1 {
+			t.Errorf("partial-day trend: %+v", points)
+		}
+	}
+	for _, q := range []string{"dimension=outbound", "label=other", "dimension=bad&label=x", "utcOffset=bad", "utcOffset=1500", "bucket=bad", "bucket=-1"} {
+		if rec := syncTestRequest(t, h, "GET", "/api/traffic/trend?start=100&end=101&"+q, nil); rec.Code != 400 {
+			t.Errorf("%s: got %d", q, rec.Code)
+		}
+	}
+}
+
+func TestDashboardDoesNotInventMinutesForExpiredTraffic(t *testing.T) {
+	day := time.Date(2026, 11, 7, 0, 0, 0, 0, time.UTC).UnixMilli()
+	s := newSyncTestService(t, "lenovo", true, time.UnixMilli(day+40*summaryBucketSize))
+	h := s.routes()
+	readSyncResponse[ingestResult](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", ingestPayload{
+		DeviceID: "mac", Buckets: []syncBucket{syncTestBucket(day, 13), syncTestBucket(day+minuteMS, 3)},
+	}))
+	if _, err := s.db.Exec(`DELETE FROM traffic_aggregated WHERE device_id='mac' AND bucket_start=?`, day); err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string, start, end int64) *httptest.ResponseRecorder {
+		return syncTestRequest(t, h, "GET", fmt.Sprintf("/api/traffic/%s&start=%d&end=%d", path, start, end-1), nil)
+	}
+	end := day + summaryBucketSize
+	for _, path := range []string{"aggregate?dimension=device", "trend?bucket=86400000", "substats?dimension=device&label=mac"} {
+		if rec := get(path+"&summary=1", day+minuteMS, end); rec.Code != 400 {
+			t.Errorf("cannot split an archived day: %s got %d", path, rec.Code)
+		}
+		if rec := get(path+"&summary=1&device=lenovo", day+minuteMS, end); rec.Code != 200 {
+			t.Errorf("unrelated device was blocked: %s got %d", path, rec.Code)
+		}
+	}
+	detail := readSyncResponse[[]trendPoint](t, get("trend?bucket=86400000", day, end))
+	if len(detail) != 1 || !detail[0].Archived || detail[0].Upload != 3 {
+		t.Errorf("expected retained minutes with notice: %+v", detail)
+	}
+	for _, path := range []string{"trend?bucket=86400000&utcOffset=480", "trend?bucket=3600000&dimension=outbound&label=proxy"} {
+		points := readSyncResponse[[]trendPoint](t, get(path+"&summary=1", day, end))
+		p := points[0]
+		if !p.Archived || p.Upload != 16 || p.Download != 32 || p.ArchivedUpload != 13 || p.ArchivedDownload != 26 {
+			t.Errorf("rollup-only portion must be identifiable: %+v", p)
+		}
+	}
+	daily := readSyncResponse[[]trendPoint](t, get("trend?bucket=86400000&summary=1", day, end))
+	if len(daily) != 1 || daily[0].Upload != 16 || daily[0].Archived {
+		t.Errorf("expected exact UTC rollup: %+v", daily)
+	}
+}

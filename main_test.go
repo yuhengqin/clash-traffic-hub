@@ -56,7 +56,7 @@ func TestQueryTrendFillsEmptyBuckets(t *testing.T) {
 		{BucketStart: 120_000, BucketEnd: 180_000, SourceIP: "192.168.1.2", Host: "b.com", Process: "chrome", Outbound: "NodeA", Chains: `["NodeA"]`, Upload: 50, Download: 20, Count: 1},
 	})
 
-	got, err := svc.queryTrend(0, 180_000, 60_000)
+	got, err := svc.queryTrend(0, 180_000, 60_000, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrend: %v", err)
 	}
@@ -747,7 +747,7 @@ func TestQuerySummaryAggregateSecondaryAndTrend(t *testing.T) {
 		t.Fatalf("unexpected device secondary summary: %+v", devices)
 	}
 
-	trend, err := svc.queryTrendSummary(start, end, day)
+	trend, err := svc.queryTrend(start, end, day, trendFilter{summary: true, dailyDimension: "total"})
 	if err != nil {
 		t.Fatalf("queryTrendSummary: %v", err)
 	}
@@ -806,7 +806,7 @@ func TestQuerySummaryIncludesCurrentDayDetailFallback(t *testing.T) {
 		t.Fatalf("expected both summary and current day hosts, got %+v", hosts)
 	}
 
-	trend, err := svc.queryTrendSummary(dayStart-day, now, day)
+	trend, err := svc.queryTrend(dayStart-day, now, day, trendFilter{summary: true, dailyDimension: "total"})
 	if err != nil {
 		t.Fatalf("queryTrendSummary: %v", err)
 	}
@@ -3002,7 +3002,7 @@ func TestQueryTrendRebucketsAggregatedMinuteData(t *testing.T) {
 		{BucketStart: 240_000, BucketEnd: 300_000, SourceIP: "192.168.1.2", Host: "a.com", Process: "chrome", Outbound: "NodeA", Chains: `["DIRECT"]`, Upload: 70, Download: 80, Count: 1},
 	})
 
-	got, err := svc.queryTrend(0, 600_000, 300_000)
+	got, err := svc.queryTrend(0, 600_000, 300_000, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrend: %v", err)
 	}
@@ -3039,7 +3039,7 @@ func TestQueryTrendIncludesBufferedData(t *testing.T) {
 		Count:         1,
 	}
 
-	got, err := svc.queryTrend(0, 120_000, 60_000)
+	got, err := svc.queryTrend(0, 120_000, 60_000, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrend: %v", err)
 	}
@@ -3229,7 +3229,7 @@ func TestHandleConnectionDetailsIncludesBufferedData(t *testing.T) {
 	}
 }
 
-func TestEmbeddedIndexDisablesPeriodicAutoRefresh(t *testing.T) {
+func TestEmbeddedDashboardRefreshAndControls(t *testing.T) {
 	content, err := webAssets.ReadFile("web/index.html")
 	if err != nil {
 		t.Fatalf("read embedded index.html: %v", err)
@@ -3273,8 +3273,19 @@ func TestEmbeddedIndexDisablesPeriodicAutoRefresh(t *testing.T) {
 	if !strings.Contains(script, `elements.start.addEventListener("change", () => {`) || !strings.Contains(script, `loadData()`) {
 		t.Fatalf("expected manual time edits to request fresh data")
 	}
-	if strings.Contains(script, "setInterval(loadData, 30000)") {
-		t.Fatalf("expected periodic auto refresh to be removed")
+	for _, marker := range []string{
+		"window.setInterval(refreshVisible, REFRESH_MS)", "document.hidden || state.pending",
+		"document.addEventListener(\"visibilitychange\"", "applyDeviceCatalog(catalog)",
+		"dimension: elements.dimension.value, label: focus", "utcOffset:", "state.pages[key]",
+	} {
+		if !strings.Contains(script, marker) {
+			t.Errorf("missing dashboard behavior %q", marker)
+		}
+	}
+	for _, id := range []string{"primarySearch", "detailSearch", "primaryPager", "secondaryPager", "detailPager", "clearScope", "deviceStatus", "lastRefresh"} {
+		if !strings.Contains(html, `id="`+id+`"`) {
+			t.Errorf("missing dashboard control %q", id)
+		}
 	}
 	if !strings.Contains(script, "await loadSettings()") {
 		t.Fatalf("expected initial page boot to load saved mihomo settings before fetching data")
@@ -3313,7 +3324,7 @@ func TestEmbeddedIndexDisablesPeriodicAutoRefresh(t *testing.T) {
 			t.Fatalf("expected embedded app.js to contain %q", want)
 		}
 	}
-	for _, label := range []string{"1 天", "7 天", "15 天", "30 天", "自定义"} {
+	for _, label := range []string{"今天", "昨天", "3 天", "7 天", "15 天", "30 天", "自定义"} {
 		if !strings.Contains(html, label) {
 			t.Fatalf("expected range option %q to exist", label)
 		}
@@ -3437,10 +3448,9 @@ func TestEmbeddedSummaryModeMarkers(t *testing.T) {
 			t.Fatalf("expected embedded app.js to contain %q", want)
 		}
 	}
-	// Detail/summary mode switches rewrite the range select; the start/end
-	// pickers must be refreshed so they match the range actually queried.
+	// Switching modes keeps the selected calendar range.
 	syncRangeOptions := extractJSFunction(script, "syncRangeOptions")
-	if !strings.Contains(syncRangeOptions, "updateCustomInputs()") {
+	if !strings.Contains(syncRangeOptions, "updateCustomInputs()") || strings.Contains(syncRangeOptions, "elements.range.value =") {
 		t.Fatalf("expected syncRangeOptions() to refresh custom time inputs after changing the range")
 	}
 	if !strings.Contains(styles, "body.summary-mode") {
@@ -3598,7 +3608,8 @@ func TestEmbeddedStylesConstrainDashboardHeight(t *testing.T) {
 		"grid-template-columns: minmax(0, 1fr) auto;",
 		"overflow-wrap: anywhere;",
 		"-webkit-line-clamp: 2;",
-		"width: 180px;",
+		".secondary-table {",
+		"table-layout: fixed;",
 		".ranking-title .mono",
 		"flex: 1 1 auto;",
 		".ranking-total",

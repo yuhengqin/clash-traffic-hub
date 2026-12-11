@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -272,4 +273,53 @@ func specificDevice(device []string) string {
 func (s *service) includesLocalDevice(devices []string) bool {
 	device := specificDevice(devices)
 	return device == "" || device == localDeviceID(s.deviceID)
+}
+
+// Only whole UTC days can be read from traffic_summary. Resolve the two
+// edges from the same minute buckets as the detail view.
+type summaryWindow struct {
+	first, through int64      // complete UTC days, inclusive start and exclusive end
+	edges          [][2]int64 // inclusive minute ranges
+}
+
+var errPartialArchive = errors.New("所选时段的部分早期记录只保留了整日汇总，无法精确拆分。请扩大时间范围以包含完整的 UTC 日期，或选择较近的日期。")
+
+// Retention can expire only part of a day. A single remaining minute
+// does not imply the whole day's detail is still available.
+func (s *service) hasArchivedMinutes(start, end int64, device []string) (bool, error) {
+	id := specificDevice(device)
+	var incomplete bool
+	err := s.db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1 FROM traffic_summary d
+			WHERE d.dimension='total' AND d.bucket_start BETWEEN ? AND ? AND (?='' OR d.device_id=?)
+			  AND d.upload+d.download > COALESCE((
+				SELECT SUM(a.upload+a.download) FROM traffic_aggregated a
+				WHERE a.device_id=d.device_id AND a.bucket_start>=d.bucket_start AND a.bucket_start<d.bucket_end
+			  ),0)
+		)`, start/summaryBucketSize*summaryBucketSize, end, id, id).Scan(&incomplete)
+	return incomplete, err
+}
+
+func (s *service) summaryWindow(start, end int64, device []string) (summaryWindow, error) {
+	const day = summaryBucketSize
+	lo, hi := start/minuteMS*minuteMS, end/minuteMS*minuteMS+minuteMS
+	first, through := (lo+day-1)/day*day, hi/day*day
+	w := summaryWindow{first: first, through: through}
+	if lo < first {
+		w.edges = append(w.edges, [2]int64{lo, minInt64(hi, first) - 1})
+	}
+	if through < hi && through >= first {
+		w.edges = append(w.edges, [2]int64{through, hi - 1})
+	}
+	for _, edge := range w.edges {
+		incomplete, err := s.hasArchivedMinutes(edge[0], edge[1], device)
+		if err != nil {
+			return w, err
+		}
+		if incomplete {
+			return w, errPartialArchive
+		}
+	}
+	return w, nil
 }

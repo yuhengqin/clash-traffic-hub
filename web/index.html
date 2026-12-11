@@ -16,15 +16,15 @@
               <h1><img src="/favicon.svg" alt="Traffic Monitor" /></h1>
               <p>单屏流量监控面板，聚合统计、趋势和钻取明细集中展示。</p>
             </div>
-            <div class="dimension-tabs" role="tablist" aria-label="聚合维度">
-              <button class="dimension-tab active" type="button" data-dimension="sourceIP">设备</button>
+            <div class="dimension-tabs" role="group" aria-label="聚合维度">
+              <button class="dimension-tab active" type="button" data-dimension="device">设备</button>
               <button class="dimension-tab" type="button" data-dimension="process">应用</button>
               <button class="dimension-tab" type="button" data-dimension="host">主机</button>
               <button class="dimension-tab" type="button" data-dimension="outbound">代理</button>
               <button class="dimension-tab" type="button" data-dimension="rule">规则</button>
             </div>
             <select id="dimension" class="hidden-select" aria-hidden="true" tabindex="-1">
-              <option value="sourceIP">设备</option>
+              <option value="device">设备</option>
               <option value="process">应用</option>
               <option value="host">目标主机</option>
               <option value="outbound">出口节点</option>
@@ -32,6 +32,10 @@
             </select>
           </div>
 
+          <section id="runtimeSummary" class="runtime-summary" aria-label="同步状态">
+            <div id="deviceStatus" class="device-status"></div>
+            <span id="lastRefresh">等待更新</span>
+          </section>
           <div class="toolbar">
             <div class="toolbar-field">
               <label for="dataSource">数据来源</label>
@@ -49,7 +53,7 @@
                 <label for="range">范围</label>
                 <select id="range">
                   <option value="0">今天</option>
-                  <option value="86400000">1 天</option>
+                  <option value="86400000">昨天</option>
                   <option value="259200000">3 天</option>
                   <option value="604800000" selected>7 天</option>
                   <option value="1296000000">15 天</option>
@@ -66,43 +70,14 @@
                 <input id="end" type="datetime-local" />
               </div>
             </div>
-            <button id="settingsBtn" class="toolbar-action ghost" type="button">设置</button>
-            <button id="autoSwitchBtn" class="toolbar-action ghost" type="button">自动切换</button>
+            <button id="settingsBtn" class="toolbar-action ghost hidden" type="button">设置</button>
+            <button id="autoSwitchBtn" class="toolbar-action ghost hidden" type="button">自动切换</button>
             <button id="refreshBtn" class="toolbar-action primary" type="button">刷新</button>
           </div>
         </div>
       </section>
 
       <section id="statusBanner" class="panel status-banner hidden" role="status" aria-live="polite"></section>
-
-      <section id="runtimeSummary" class="panel runtime-summary" data-region="status">
-        <div class="summary-intro">
-          <div>
-            <div class="summary-eyebrow">Runtime Snapshot</div>
-            <h2 class="summary-title">当前看板上下文</h2>
-          </div>
-          <p id="selectionPath" class="selection-path">当前还没有选中任何分组</p>
-        </div>
-        <div class="summary-grid">
-          <article class="summary-chip">
-            <span class="summary-key">连接状态</span>
-            <strong id="runtimeConnectionState" class="summary-value">待配置</strong>
-          </article>
-          <article class="summary-chip">
-            <span class="summary-key">当前维度</span>
-            <strong id="runtimeDimension" class="summary-value">设备</strong>
-          </article>
-          <article class="summary-chip">
-            <span class="summary-key">时间范围</span>
-            <strong id="runtimeRangeLabel" class="summary-value">最近 7 天</strong>
-          </article>
-          <article class="summary-chip">
-            <span class="summary-key">自动切换</span>
-            <strong id="runtimeAutoSwitchState" class="summary-value">未开启</strong>
-            <span id="runtimeAutoSwitchMeta" class="summary-note">尚未启用自动切换预案</span>
-          </article>
-        </div>
-      </section>
 
       <div id="settingsModal" class="modal-shell hidden" aria-hidden="true">
         <div class="modal-backdrop" data-modal-close="settings"></div>
@@ -305,9 +280,10 @@
         <section id="overviewSection" class="overview-grid" data-region="overview">
           <section class="panel trend-panel">
             <div class="panel-head trend-panel-head">
-              <div>
-                <h2 class="panel-title">流量走势</h2>
-              </div>
+              <h2 class="panel-title">流量走势</h2>
+              <span id="selectionPath" class="selection-path"></span>
+              <button id="clearScope" class="text-action hidden" type="button">查看全部</button>
+              <span id="archiveNotice" class="archive-notice hidden"></span>
             </div>
             <div class="trend-chart-shell">
               <canvas id="trendCanvas" aria-label="流量趋势图"></canvas>
@@ -321,28 +297,28 @@
                 <div id="countLabel" class="card-label">设备</div>
                 <div class="card-badge count">#</div>
               </div>
-              <div id="countValue" class="card-value">0</div>
+              <div id="countValue" class="card-value">—</div>
             </div>
             <div class="panel card card-total">
               <div class="card-top">
                 <div class="card-label">总流量</div>
                 <div class="card-badge total">Σ</div>
               </div>
-              <div id="totalValue" class="card-value">0 B</div>
+              <div id="totalValue" class="card-value">—</div>
             </div>
             <div class="panel card card-upload">
               <div class="card-top">
                 <div class="card-label">上传</div>
                 <div class="card-badge up">↑</div>
               </div>
-              <div id="uploadValue" class="card-value">0 B</div>
+              <div id="uploadValue" class="card-value">—</div>
             </div>
             <div class="panel card card-download">
               <div class="card-top">
                 <div class="card-label">下载</div>
                 <div class="card-badge down">↓</div>
               </div>
-              <div id="downloadValue" class="card-value">0 B</div>
+              <div id="downloadValue" class="card-value">—</div>
             </div>
           </section>
         </section>
@@ -350,14 +326,14 @@
         <section id="drilldownSection" class="dashboard" data-region="drilldown">
           <section class="panel ranking-panel">
             <div class="panel-head">
-              <div>
-                <h2 id="primaryTitle" class="panel-title">设备排行</h2>
-              </div>
+              <h2 id="primaryTitle" class="panel-title">设备排行</h2>
+              <input id="primarySearch" class="detail-search" type="search" aria-label="搜索排行" placeholder="搜索排行" />
             </div>
 
             <div id="tableBody" class="ranking-list">
               <div class="empty">加载中...</div>
             </div>
+            <div id="primaryPager" class="pager hidden" aria-label="排行分页"></div>
           </section>
 
           <section class="panel secondary-panel">
@@ -365,7 +341,7 @@
               <div>
                 <h2 id="secondaryTitle" class="panel-title">访问主机</h2>
               </div>
-              <input id="detailSearch" class="detail-search" type="search" placeholder="搜索二级列表" />
+              <input id="detailSearch" class="detail-search" type="search" aria-label="搜索二级列表" placeholder="搜索主机" />
             </div>
 
             <div class="detail-table-shell">
@@ -389,6 +365,7 @@
               </div>
             </div>
             <div id="secondaryChart" class="secondary-chart hidden" aria-live="polite"></div>
+            <div id="secondaryPager" class="pager hidden" aria-label="二级列表分页"></div>
           </section>
 
           <section class="panel detail-panel">
@@ -401,11 +378,12 @@
             <div id="detailCards" class="detail-cards-shell">
               <div class="detail-empty">选择中间分组后查看链路明细</div>
             </div>
+            <div id="detailPager" class="pager hidden" aria-label="连接明细分页"></div>
           </section>
         </section>
 
         <footer class="panel site-footer">
-          <div class="footer-text">开源协议：MIT · 版本：v2.6.0</div>
+          <div class="footer-text">开源协议：MIT · 版本：v2.7.0</div>
           <div class="footer-links">
             <a
               class="footer-link"

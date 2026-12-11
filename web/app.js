@@ -7,7 +7,7 @@ const drilldownConfig = {
     buildDetailTitle: (primary, secondary) =>
       primary && secondary ? `${primary} / ${secondary} 的连接明细` : "连接明细",
   },
-  sourceIP: {
+  device: {
     countLabel: "设备",
     primaryTitle: "设备排行",
     secondaryColumn: "访问主机",
@@ -45,7 +45,9 @@ const DIMENSION_STORAGE_KEY = "traffic-monitor:selected-dimension"
 const RANGE_STORAGE_KEY = "traffic-monitor:selected-range"
 const MODE_STORAGE_KEY = "traffic-monitor:display-mode"
 const SOURCE_STORAGE_KEY = "traffic-monitor:data-source"
-const MAX_LIST_ROWS = 50
+const PAGE_SIZE = 50
+const REFRESH_MS = 30000
+const STALE_MS = 5 * 60000
 const autoSwitchStatusLabels = {
   switched: "已切换目标节点",
   skipped: "无需切换",
@@ -66,11 +68,14 @@ const elements = {
   statusBanner: document.getElementById("statusBanner"),
   runtimeSummary: document.getElementById("runtimeSummary"),
   selectionPath: document.getElementById("selectionPath"),
-  runtimeConnectionState: document.getElementById("runtimeConnectionState"),
-  runtimeDimension: document.getElementById("runtimeDimension"),
-  runtimeRangeLabel: document.getElementById("runtimeRangeLabel"),
-  runtimeAutoSwitchState: document.getElementById("runtimeAutoSwitchState"),
-  runtimeAutoSwitchMeta: document.getElementById("runtimeAutoSwitchMeta"),
+  deviceStatus: document.getElementById("deviceStatus"),
+  lastRefresh: document.getElementById("lastRefresh"),
+  clearScope: document.getElementById("clearScope"),
+  archiveNotice: document.getElementById("archiveNotice"),
+  primarySearch: document.getElementById("primarySearch"),
+  primaryPager: document.getElementById("primaryPager"),
+  secondaryPager: document.getElementById("secondaryPager"),
+  detailPager: document.getElementById("detailPager"),
   settingsModal: document.getElementById("settingsModal"),
   settingsPanel: document.getElementById("settingsPanel"),
   settingsTitle: document.getElementById("settingsTitle"),
@@ -133,8 +138,13 @@ const state = {
   secondaryRows: [],
   detailRows: [],
   selectedPrimary: null,
+  focus: null,
+  chartFocus: null,
+  pages: { primary: 0, secondary: 0, detail: 0 },
+  pending: false,
+  lastRefresh: null,
+  secondarySeq: 0,
   selectedSecondary: null,
-  detailSearchQuery: "",
   loadSeq: 0,
   detailSeq: 0,
   mihomoSettings: {
@@ -222,12 +232,6 @@ function persistSelectedMode(value) {
   }
 }
 
-function nowLocalInputValue(offsetMs) {
-  const date = new Date(Date.now() + offsetMs)
-  const pad = (value) => String(value).padStart(2, "0")
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
 function formatDateTime(timestamp) {
   if (!Number.isFinite(timestamp)) return "--"
   const date = new Date(timestamp)
@@ -242,8 +246,9 @@ function formatTrendAxisTick(timestamp, spanMs) {
   const monthDay = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
   const hourMinute = `${pad(date.getHours())}:${pad(date.getMinutes())}`
 
-  if (spanMs <= 86400000) return hourMinute
-  if (spanMs <= 604800000) return `${monthDay} ${hourMinute}`
+  if (spanMs === 0) return `${monthDay} ${hourMinute}`
+  if (spanMs < 86400000) return hourMinute
+  if (spanMs < 604800000) return `${monthDay} ${hourMinute}`
   return monthDay
 }
 
@@ -278,45 +283,25 @@ function updateTrendAxisLabels(points) {
 }
 
 function updateCustomInputs() {
-  const rangeMs = Number(elements.range.value)
-  if (rangeMs === -1) return
-
-  const daysBack = rangeMs === 0 ? 0 : Math.round(rangeMs / 86400000)
-  const now = new Date()
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack, 0, 0, 0)
-  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 0)
-  const pad = (v) => String(v).padStart(2, "0")
-  const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-  elements.start.value = fmt(start)
-  elements.end.value = fmt(end)
+  const range = Number(elements.range.value)
+  if (range === -1) return
+  const today = new Date()
+  today.setHours(0, 0, 0, 0)
+  const days = range === 0 ? 1 : range / 86400000
+  const last = new Date(today)
+  if (range === 86400000) last.setDate(last.getDate() - 1)
+  const first = new Date(last)
+  first.setDate(first.getDate() - days + 1)
+  last.setHours(23, 59)
+  elements.start.value = formatDateTime(first.getTime()).replace(" ", "T")
+  elements.end.value = formatDateTime(last.getTime()).replace(" ", "T")
 }
 
 function getTimeRange() {
-  if (Number(elements.range.value) === -1) {
-    return {
-      start: new Date(elements.start.value).getTime(),
-      end: new Date(elements.end.value).getTime(),
-    }
+  return {
+    start: new Date(elements.start.value).getTime(),
+    end: new Date(elements.end.value).getTime() + 59999,
   }
-
-  const rangeMs = Number(elements.range.value)
-  const daysBack = rangeMs === 0 ? 0 : Math.round(rangeMs / 86400000)
-  const now = new Date()
-  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack, 0, 0, 0, 0)
-  return { start: start.getTime(), end: end.getTime() }
-}
-
-function currentRangeLabel() {
-  if (Number(elements.range.value) === -1) {
-    const { start, end } = getTimeRange()
-    return `${formatDateTime(start)} - ${formatDateTime(end)}`
-  }
-
-  const option = elements.range.options[elements.range.selectedIndex]
-  const label = option?.textContent?.trim() || "7 天"
-  if (label === "今天") return "今天"
-  return `最近 ${label}`
 }
 
 function syncModeUI() {
@@ -326,6 +311,7 @@ function syncModeUI() {
     tab.disabled = tab.dataset.mode === "summary" && elements.dimension.value === "process"
     tab.title = tab.disabled ? "应用维度仅支持细节模式" : ""
     tab.classList.toggle("active", tab.dataset.mode === state.mode)
+    tab.setAttribute("aria-pressed", String(tab.dataset.mode === state.mode))
   })
   if (elements.secondaryChart) {
     elements.secondaryChart.classList.toggle("hidden", state.mode !== "summary")
@@ -341,14 +327,11 @@ function syncRangeOptions() {
     summaryOption.dataset.summaryRange = "1"
     elements.range.add(summaryOption)
   }
-  summaryOption.value = String(state.summaryRangeDays * 86400000)
+  const value = String(state.summaryRangeDays * 86400000)
+  const duplicate = Array.from(elements.range.options).some((option) => option !== summaryOption && option.value === value)
+  summaryOption.value = value
   summaryOption.textContent = `${state.summaryRangeDays} 天`
-  summaryOption.disabled = state.mode !== "summary"
-  if (state.mode === "summary") {
-    summaryOption.selected = true
-  } else if (summaryOption.selected) {
-    elements.range.value = "604800000"
-  }
+  summaryOption.hidden = duplicate || (state.mode !== "summary" && !summaryOption.selected)
   updateCustomInputs()
 }
 
@@ -356,7 +339,6 @@ function applyMode(mode) {
   if (mode !== "detail" && mode !== "summary") return
   state.mode = mode
   syncModeUI()
-  resetDetailPanels()
 }
 
 function bucketSize(start, end) {
@@ -366,7 +348,7 @@ function bucketSize(start, end) {
   else if (range <= 86400000) size = 300000
   else if (range <= 604800000) size = 3600000
   else size = 86400000
-  return state.mode === "summary" ? Math.max(86400000, size) : size
+  return size
 }
 
 function formatBytes(bytes) {
@@ -429,6 +411,7 @@ function setStatus(text, isError = false) {
 function syncDimensionTabs() {
   elements.dimensionTabs.forEach((button) => {
     button.classList.toggle("active", button.dataset.dimension === elements.dimension.value)
+    button.setAttribute("aria-pressed", String(button.dataset.dimension === elements.dimension.value))
   })
 }
 
@@ -453,79 +436,93 @@ function requiresMihomoSetup() {
   return !state.hubMode && canUseLocalControls() && !state.mihomoSettings.url
 }
 
-function syncSourceControls() {
-  const disabled = !canUseLocalControls()
-  const reason = disabled ? "请在对应设备的本机看板中修改" : ""
-  elements.settingsBtn.disabled = disabled
-  elements.autoSwitchBtn.disabled = disabled
-  elements.settingsBtn.title = reason
-  elements.autoSwitchBtn.title = reason
+function deviceName(id) {
+  const device = state.devices.find((item) => item.deviceId === id)
+  const name = device?.displayName || id
+  if (name !== id) return name
+  const names = { mac: "Mac", windows: "Windows", lenovo: "Lenovo", local: "本机" }
+  return Object.hasOwn(names, id) ? names[id] : id
 }
 
-async function loadDeviceSources() {
-  const catalog = await fetchJSON("/api/devices").catch(() => null)
-  if (catalog && Array.isArray(catalog.devices) && catalog.localDeviceId) {
-    state.devices = catalog.devices
-    state.hubMode = Boolean(catalog.hubMode)
-    state.localDeviceId = catalog.localDeviceId
+function primaryName(label) {
+  return elements.dimension.value === "device" ? deviceName(label) : label
+}
 
-    const options = isMultiDeviceMode()
-      ? [new Option("全部设备", "all"), ...state.devices.map((device) =>
-        new Option(device.isLocal ? `${device.deviceId}（本机）` : device.deviceId, device.deviceId))]
-      : [new Option("本机", state.localDeviceId)]
-    if (!isMultiDeviceMode() && state.localDeviceId !== "lenovo") {
-      options.push(new Option("Lenovo", "lenovo"))
+function secondaryName(label) {
+  return elements.dimension.value === "host" && !state.domainGroupingEnabled ? deviceName(label) : label
+}
+
+function syncSourceControls() {
+  const disabled = !canUseLocalControls()
+  for (const button of [elements.settingsBtn, elements.autoSwitchBtn]) {
+    button.disabled = disabled
+    button.classList.toggle("hidden", disabled)
+  }
+}
+
+function applyDeviceCatalog(catalog, initial = false) {
+  if (!catalog?.localDeviceId || !Array.isArray(catalog.devices)) throw new Error("无法读取设备列表，请刷新重试")
+  state.devices = catalog.devices
+  state.hubMode = Boolean(catalog.hubMode)
+  state.localDeviceId = catalog.localDeviceId
+  const options = isMultiDeviceMode()
+    ? [new Option("全部设备", "all"), ...state.devices.map((device) =>
+        new Option(deviceName(device.deviceId), device.deviceId))]
+    : [new Option("本机", state.localDeviceId)]
+  if (!isMultiDeviceMode() && state.localDeviceId !== "lenovo") options.push(new Option("Lenovo", "lenovo"))
+  const available = options.map((option) => option.value)
+  if (initial) {
+    let savedSource
+    try {
+      savedSource = window.localStorage.getItem(SOURCE_STORAGE_KEY)
+    } catch (error) {
+      console.warn("无法读取上次选择的设备", error)
     }
+    const requested = new URLSearchParams(window.location.search).get("device")
+    state.source = [requested, savedSource].find((id) => available.includes(id)) ||
+      (state.hubMode ? "all" : state.localDeviceId)
+  }
+  if (!available.includes(state.source)) throw new Error("所选设备暂不可用，请重新选择设备")
+  const previous = elements.dataSource.options
+  if (previous.length !== options.length || options.some((o, i) => previous[i].value !== o.value || previous[i].text !== o.text)) {
     elements.dataSource.replaceChildren(...options)
   }
-
-  let savedSource
-  try {
-    savedSource = window.localStorage.getItem(SOURCE_STORAGE_KEY)
-  } catch {
-    // The selector remains usable when storage is unavailable.
-  }
-  const requestedSource = new URLSearchParams(window.location.search).get("device")
-  const available = Array.from(elements.dataSource.options, (option) => option.value)
-  state.source = [requestedSource, savedSource].find((value) => available.includes(value)) ||
-    (state.hubMode ? "all" : state.localDeviceId)
   elements.dataSource.value = state.source
   syncSourceControls()
+  syncContextSummary()
+}
+
+function shortTime(timestamp) {
+  return formatDateTime(timestamp).slice(5)
 }
 
 function syncContextSummary() {
-  const config = drilldownConfig[elements.dimension.value] || drilldownConfig.sourceIP
+  const now = state.devices.find((d) => d.isLocal)?.lastSeenAt || Date.now()
   if (usesLegacyRemote()) {
-    elements.runtimeConnectionState.textContent = "Lenovo（只读）"
-  } else if (state.source === "all") {
-    elements.runtimeConnectionState.textContent = `中心汇总（全部 ${state.devices.length} 台设备）`
-  } else if (state.source !== state.localDeviceId) {
-    const device = state.devices.find((item) => item.deviceId === state.source)
-    elements.runtimeConnectionState.textContent = device?.lastUploadAt || device?.lastBucketEnd
-      ? `已上报（${state.source}）` : `等待上报（${state.source}）`
+    elements.deviceStatus.textContent = "Lenovo · 只读"
   } else {
-    elements.runtimeConnectionState.textContent = state.mihomoSettings.url ? "本机已配置" : "本机待配置"
+    elements.deviceStatus.innerHTML = state.devices.filter((d) =>
+      state.source === "all" || state.source === d.deviceId).map((d) => {
+      const stale = !d.isLocal && (!d.lastSeenAt || now - d.lastSeenAt > STALE_MS)
+      const text = d.isLocal ? (state.hubMode ? "中心在线" : "服务在线")
+        : !d.lastSeenAt ? "等待上报" : stale ? "上报延迟" : "在线"
+      const time = d.isLocal ? d.lastBucketEnd : d.lastSeenAt
+      const stamp = time ? shortTime(time) : ""
+      const title = d.isLocal ? "最近流量记录" : "最近联系"
+      const upload = !d.isLocal && d.lastUploadAt ? ` · 最近上传流量 ${formatDateTime(d.lastUploadAt)}` : ""
+      return `<span class="device-item${stale ? " stale" : ""}" title="${title} ${stamp || "暂无"}${upload}">
+        <b>${escapeHTML(deviceName(d.deviceId))}</b> ${text} ${stamp ? `<time>${stamp}</time>` : ""}
+      </span>`
+    }).join("")
   }
-
-  elements.runtimeDimension.textContent = config.primaryTitle
-  elements.runtimeRangeLabel.textContent = currentRangeLabel()
-  const localControls = canUseLocalControls()
-  elements.runtimeAutoSwitchState.textContent = localControls
-    ? (state.autoSwitch.enabled ? "已开启" : "未开启") : (usesLegacyRemote() ? "不可用" : "各端本机控制")
-  elements.runtimeAutoSwitchMeta.textContent = localControls
-    ? buildAutoSwitchSummary() : (usesLegacyRemote() ? "服务器数据仅供查看" : "请在对应设备上修改")
-
-  if (!state.selectedPrimary) {
-    elements.selectionPath.textContent = `当前维度为${config.countLabel}，等待选择主分组。`
-    return
-  }
-
-  if (!state.selectedSecondary) {
-    elements.selectionPath.textContent = `${config.countLabel} / ${state.selectedPrimary}`
-    return
-  }
-
-  elements.selectionPath.textContent = `${config.countLabel} / ${state.selectedPrimary} / ${state.selectedSecondary}`
+  if (canUseLocalControls()) elements.autoSwitchBtn.title = buildAutoSwitchSummary()
+  const config = drilldownConfig[elements.dimension.value]
+  const scope = state.focus ? primaryName(state.focus) : `全部${config.countLabel}`
+  const source = state.source === "all" ? "全部设备" : deviceName(state.source)
+  elements.selectionPath.textContent = elements.dimension.value === "device"
+    ? (state.focus ? primaryName(state.focus) : source) : `${source} · ${scope}`
+  elements.selectionPath.title = elements.selectionPath.textContent
+  elements.clearScope.classList.toggle("hidden", !state.focus)
 }
 
 function buildAutoSwitchSummary() {
@@ -549,16 +546,20 @@ function buildAutoSwitchSummary() {
 }
 
 function updateViewHints() {
-  const config = drilldownConfig[elements.dimension.value] || drilldownConfig.sourceIP
+  const config = drilldownConfig[elements.dimension.value] || drilldownConfig.device
   const groupedHostMode = elements.dimension.value === "host" && state.domainGroupingEnabled
 
+  const primary = state.selectedPrimary ? primaryName(state.selectedPrimary) : null
+  const secondary = state.selectedSecondary ? secondaryName(state.selectedSecondary) : null
   const secondaryColumn = groupedHostMode ? "子域名" : config.secondaryColumn
   const secondaryTitle = groupedHostMode
-    ? (state.selectedPrimary ? `${state.selectedPrimary} 的子域名` : "子域名")
-    : config.buildSecondaryTitle(state.selectedPrimary)
-  const detailTitle = config.buildDetailTitle(state.selectedPrimary, state.selectedSecondary)
+    ? (primary ? `${primary} 的子域名` : "子域名")
+    : config.buildSecondaryTitle(primary)
+  const detailTitle = config.buildDetailTitle(primary, secondary)
+  elements.primarySearch.placeholder = `搜索${config.countLabel}`
+  elements.detailSearch.placeholder = `搜索${secondaryColumn}`
 
-  elements.countLabel.textContent = config.countLabel
+  elements.countLabel.textContent = state.focus ? `全部${config.countLabel}` : config.countLabel
   elements.primaryTitle.textContent = config.primaryTitle
   elements.secondaryHeader.textContent = secondaryColumn
   elements.secondaryTitle.textContent = secondaryTitle
@@ -582,6 +583,7 @@ async function fetchJSON(path, params) {
   const legacyRemote = path.startsWith("/api/traffic/") && usesLegacyRemote()
   if (legacyRemote) {
     headers["X-Traffic-Source"] = "lenovo"
+    url.searchParams.set("device", "lenovo")
   } else if (path.startsWith("/api/traffic/") && (isMultiDeviceMode() || state.source !== "local")) {
     url.searchParams.set("device", state.source)
   }
@@ -924,6 +926,7 @@ async function saveSettings(event) {
     state.domainGroupingEnabled = groupingPayload.enabled
     state.filterDirectTraffic = directFilterPayload.enabled
     state.retentionDays = retentionDays
+    syncRangeOptions()
     state.settingsRequired = requiresMihomoSetup()
     state.settingsOpen = false
     syncSettingsForm()
@@ -976,193 +979,159 @@ async function saveAutoSwitchSettings(event) {
   }
 }
 
-function renderCards(rows) {
-  const upload = rows.reduce((sum, row) => sum + row.upload, 0)
-  const download = rows.reduce((sum, row) => sum + row.download, 0)
-  elements.countValue.textContent = String(rows.length)
-  elements.uploadValue.textContent = formatBytes(upload)
-  elements.downloadValue.textContent = formatBytes(download)
-  elements.totalValue.textContent = formatBytes(upload + download)
+function renderCards(points) {
+  elements.countValue.textContent = points.length || state.primaryRows.length ? state.primaryRows.length : "—"
+  const upload = points.reduce((sum, point) => sum + point.upload, 0)
+  const download = points.reduce((sum, point) => sum + point.download, 0)
+  elements.uploadValue.textContent = points.length ? formatBytes(upload) : "—"
+  elements.downloadValue.textContent = points.length ? formatBytes(download) : "—"
+  elements.totalValue.textContent = points.length ? formatBytes(upload + download) : "—"
+  const archived = points.filter((p) => p.archived)
+  elements.archiveNotice.classList.toggle("hidden", !archived.length)
+  if (archived.length) {
+    const bytes = archived.reduce((sum, p) => sum + (p.archivedUpload ?? 0) + (p.archivedDownload ?? 0), 0)
+    elements.archiveNotice.textContent = bytes
+      ? `另有 ${formatBytes(bytes)} 仅保留日汇总，已计入合计，未绘入走势`
+      : "部分早期明细已过期，完整总量请看汇总"
+  }
 }
 
-function renderPrimaryTable(rows) {
+// Refreshing a visible list should not interrupt keyboard navigation.
+function replaceList(container, html, key) {
+  const active = document.activeElement
+  const value = container.contains(active) ? active.dataset[key] : undefined
+  container.innerHTML = html
+  if (value !== undefined) {
+    const item = Array.from(container.children).find((child) => child.dataset[key] === value)
+    item?.focus({ preventScroll: true })
+  }
+}
+
+function pageOf(key, rows) {
+  const pager = elements[`${key}Pager`]
+  const last = Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1)
+  const page = state.pages[key] = Math.min(last, Math.max(0, state.pages[key]))
+  const start = page * PAGE_SIZE
+  const end = Math.min(start + PAGE_SIZE, rows.length)
+  pager.classList.toggle("hidden", !last)
+  replaceList(pager, last ? `
+    <button type="button" data-step="-1" ${page === 0 ? "disabled" : ""}>上一页</button>
+    <span>${start + 1}–${end} / ${rows.length}</span>
+    <button type="button" data-step="1" ${page === last ? "disabled" : ""}>下一页</button>` : "", "step")
+  return rows.slice(start, end)
+}
+
+function matchingRows(rows, query, name) {
+  const text = query.trim().toLowerCase()
+  if (!text) return rows
+  return rows.filter((row) => name(row.label).toLowerCase().includes(text) || row.label.toLowerCase().includes(text))
+}
+
+function rankMetrics(row, total) {
+  const fraction = total ? row.total / total * 100 : 0
+  const share = fraction > 0 && fraction < 0.1 ? "&lt;0.1" : fraction.toFixed(1)
+  return `<span>↑ ${formatBytes(row.upload)}</span><span>↓ ${formatBytes(row.download)}</span><span>${share}%</span>`
+}
+
+function renderPrimaryTable() {
+  const rows = matchingRows(state.primaryRows, elements.primarySearch.value, primaryName)
+  const visible = pageOf("primary", rows)
+  const total = state.primaryRows.reduce((sum, row) => sum + row.total, 0)
+  const base = state.pages.primary * PAGE_SIZE
+  if (!visible.length) {
+    const message = state.primaryRows.length ? "没有匹配的排行，请修改搜索内容" : "当前时间范围内没有数据"
+    elements.tableBody.innerHTML = `<div class="empty">${message}</div>`
+  } else if (state.mode === "summary") {
+    renderPrimaryChart(visible, base, total)
+  } else {
+    replaceList(elements.tableBody, visible.map((row, i) => `
+      <button type="button" aria-pressed="${state.focus === row.label}" class="ranking-item primary-row${state.focus === row.label ? " active" : ""}" data-primary="${escapeHTML(row.label)}">
+        <span class="ranking-main">
+          <span class="ranking-title">
+            <span class="rank">${base + i + 1}</span>
+            <span class="mono">${renderTruncatedText(primaryName(row.label), "host")}</span>
+          </span>
+          <span class="ranking-total mono">${formatBytes(row.total)}</span>
+        </span>
+        <span class="ranking-metrics">${rankMetrics(row, total)}</span>
+      </button>`).join(""), "primary")
+  }
+  return visible
+}
+
+function chartRow(row, rank, total, primary) {
+  const selected = primary && state.focus === row.label
+  const tag = primary ? "button" : "div"
+  const attrs = primary ? `type="button" aria-pressed="${selected}" data-primary="${escapeHTML(row.label)}"` : ""
+  const label = primary ? primaryName(row.label) : secondaryName(row.label)
+  const width = total ? row.total / total * 100 : 0
+  return `<${tag} class="secondary-chart-row${primary ? " primary-chart-row" : ""}${selected ? " active" : ""}" ${attrs}>
+    <span class="secondary-chart-rank">${rank}</span>
+    <span class="secondary-chart-label mono">${renderTruncatedText(label, "host")}</span>
+    <span class="secondary-chart-bar" aria-hidden="true"><i style="width:${width}%"></i></span>
+    <span class="secondary-chart-value mono">${formatBytes(row.total)}</span>
+    <span class="secondary-chart-meta">${rankMetrics(row, total)}</span>
+  </${tag}>`
+}
+
+function renderPrimaryChart(rows, base, total) {
+  replaceList(elements.tableBody, rows.map((row, i) => chartRow(row, base + i + 1, total, true)).join(""), "primary")
+}
+
+function renderSecondaryTable() {
+  const rows = matchingRows(state.secondaryRows, elements.detailSearch.value, secondaryName)
+  const visible = pageOf("secondary", rows)
+  const base = state.pages.secondary * PAGE_SIZE
+  const message = state.secondaryRows.length ? "没有匹配结果，请修改搜索内容"
+    : state.selectedPrimary ? "该分组没有数据" : "请先选择排行中的一项"
   if (state.mode === "summary") {
-    renderPrimaryChart(rows)
-    return
+    renderSecondaryChart(visible, base, message)
+  } else {
+    replaceList(elements.secondaryBody, visible.length ? visible.map((row, i) => `
+      <tr class="secondary-row${state.selectedSecondary === row.label ? " active" : ""}" tabindex="0" data-secondary="${escapeHTML(row.label)}">
+        <td><span class="rank">${base + i + 1}</span></td>
+        <td><div class="mono">${renderTruncatedText(secondaryName(row.label), "host")}</div></td>
+        <td>${formatBytes(row.upload)}</td>
+        <td>${formatBytes(row.download)}</td>
+        <td class="mono">${formatBytes(row.total)}</td>
+      </tr>`).join("") : `<tr><td colspan="5" class="empty">${message}</td></tr>`, "secondary")
   }
-
-  if (!rows.length) {
-    elements.tableBody.innerHTML = '<div class="empty">当前时间范围内没有数据</div>'
-    return
-  }
-
-  const visibleRows = rows.slice(0, MAX_LIST_ROWS)
-  const truncated = rows.length > MAX_LIST_ROWS
-  const limitNote = truncated
-    ? `<div class="list-limit-note">仅显示前 ${MAX_LIST_ROWS} 条</div>`
-    : ""
-  elements.tableBody.innerHTML = visibleRows
-    .map((row, index) => {
-      const active = state.selectedPrimary === row.label ? " active" : ""
-      return `
-        <div class="ranking-item primary-row${active}" tabindex="0" data-primary="${escapeHTML(row.label)}">
-          <div class="ranking-main">
-            <div class="ranking-title">
-              <span class="rank">${index + 1}</span>
-              <div class="mono">${renderTruncatedText(row.label, "host", "-")}</div>
-            </div>
-            <div class="ranking-total mono">${formatBytes(row.total)}</div>
-          </div>
-          <div class="ranking-metrics">
-            <span>↑ ${formatBytes(row.upload)}</span>
-            <span>↓ ${formatBytes(row.download)}</span>
-          </div>
-        </div>
-      `
-    })
-    .join("") + limitNote
+  return visible
 }
 
-function renderPrimaryChart(rows) {
-  if (!rows.length) {
-    elements.tableBody.innerHTML = '<div class="empty">当前时间范围内没有数据</div>'
-    return
-  }
-
-  const maxTotal = Math.max(...rows.map((row) => row.total), 1)
-  const visibleRows = rows.slice(0, MAX_LIST_ROWS)
-  const truncated = rows.length > MAX_LIST_ROWS
-  const limitNote = truncated
-    ? `<div class="list-limit-note">仅显示前 ${MAX_LIST_ROWS} 条</div>`
-    : ""
-  elements.tableBody.innerHTML = visibleRows
-    .map((row, index) => {
-      const width = Math.max(2, Math.round((row.total / maxTotal) * 100))
-      const active = state.selectedPrimary === row.label ? " active" : ""
-      return `
-        <div class="secondary-chart-row primary-chart-row${active}" tabindex="0" data-primary="${escapeHTML(row.label)}">
-          <span class="secondary-chart-rank">${index + 1}</span>
-          <span class="secondary-chart-label mono">${renderTruncatedText(row.label, "host", "-")}</span>
-          <span class="secondary-chart-bar" aria-hidden="true"><i style="width:${width}%"></i></span>
-          <span class="secondary-chart-value mono">${formatBytes(row.total)}</span>
-          <span class="secondary-chart-meta">↑ ${formatBytes(row.upload)} · ↓ ${formatBytes(row.download)}</span>
-        </div>
-      `
-    })
-    .join("") + limitNote
+function renderSecondaryChart(rows, base, message) {
+  const total = state.secondaryRows.reduce((sum, row) => sum + row.total, 0)
+  elements.secondaryChart.innerHTML = rows.length
+    ? rows.map((row, i) => chartRow(row, base + i + 1, total, false)).join("")
+    : `<div class="detail-empty">${message}</div>`
 }
 
-function renderSecondaryTable(rows) {
-  const filteredRows = rows.filter((row) =>
-    row.label.toLowerCase().includes(state.detailSearchQuery.toLowerCase()),
-  )
-
-  if (state.mode === "summary") {
-    renderSecondaryChart(filteredRows)
-    return
-  }
-
-  if (!filteredRows.length) {
-    const emptyText = state.selectedPrimary ? "当前分组下没有二级数据" : "选择左侧分组后加载"
-    elements.secondaryBody.innerHTML = `<tr><td colspan="5" class="empty">${emptyText}</td></tr>`
-    return
-  }
-
-  const visibleRows = filteredRows.slice(0, MAX_LIST_ROWS)
-  const truncated = filteredRows.length > MAX_LIST_ROWS
-  const limitNote = truncated
-    ? `<tr><td colspan="5" class="list-limit-note">仅显示前 ${MAX_LIST_ROWS} 条</td></tr>`
-    : ""
-  elements.secondaryBody.innerHTML = visibleRows
-    .map((row, index) => {
-      const active = state.selectedSecondary === row.label ? " active" : ""
-      return `
-        <tr class="secondary-row${active}" tabindex="0" data-secondary="${escapeHTML(row.label)}">
-          <td><span class="rank">${index + 1}</span></td>
-          <td><div class="mono">${renderTruncatedText(row.label, "host", "-")}</div></td>
-          <td>${formatBytes(row.upload)}</td>
-          <td>${formatBytes(row.download)}</td>
-          <td class="mono">${formatBytes(row.total)}</td>
-        </tr>
-      `
-    })
-    .join("") + limitNote
-}
-
-function renderSecondaryChart(rows) {
+function renderDetails(message) {
+  const rows = pageOf("detail", state.detailRows)
   if (!rows.length) {
-    elements.secondaryChart.innerHTML =
-      '<div class="detail-empty">当前分组下没有二级数据</div>'
+    const empty = state.selectedSecondary ? "该选择没有连接明细" : "选择中间列表中的一项查看连接明细"
+    elements.detailCards.innerHTML = `<div class="detail-empty">${message || empty}</div>`
     return
   }
-
-  const maxTotal = Math.max(...rows.map((row) => row.total), 1)
-  const visibleRows = rows.slice(0, MAX_LIST_ROWS)
-  const truncated = rows.length > MAX_LIST_ROWS
-  const limitNote = truncated
-    ? `<div class="list-limit-note">仅显示前 ${MAX_LIST_ROWS} 条</div>`
-    : ""
-  elements.secondaryChart.innerHTML = visibleRows
-    .map((row, index) => {
-      const width = Math.max(2, Math.round((row.total / maxTotal) * 100))
-      return `
-        <div class="secondary-chart-row">
-          <span class="secondary-chart-rank">${index + 1}</span>
-          <span class="secondary-chart-label mono">${renderTruncatedText(row.label, "host", "-")}</span>
-          <span class="secondary-chart-bar" aria-hidden="true"><i style="width:${width}%"></i></span>
-          <span class="secondary-chart-value mono">${formatBytes(row.total)}</span>
-          <span class="secondary-chart-meta">↑ ${formatBytes(row.upload)} · ↓ ${formatBytes(row.download)}</span>
-        </div>
-      `
-    })
-    .join("") + limitNote
-}
-
-function renderDetails(rows) {
-  if (!state.selectedPrimary || !state.selectedSecondary) {
-    elements.detailCards.innerHTML = '<div class="detail-empty">选择中间分组后查看链路明细</div>'
-    return
-  }
-
-  if (!rows.length) {
-    elements.detailCards.innerHTML = '<div class="detail-empty">当前选择下没有链路明细</div>'
-    return
-  }
-
-  const visibleCards = rows.slice(0, MAX_LIST_ROWS)
-  const truncated = rows.length > MAX_LIST_ROWS
-  const limitNote = truncated
-    ? `<div class="list-limit-note">仅显示前 ${MAX_LIST_ROWS} 条</div>`
-    : ""
-  const cards = visibleCards
-    .map((row) => {
-      const chips = (row.chains || [])
-        .map((item) => `<span class="chip route">${escapeHTML(item)}</span>`)
-        .join("")
-
-      return `
-        <article class="detail-card">
-          <div class="detail-card-head">
-            <div class="detail-card-title mono">
-              ${renderTruncatedText(row.destinationIP || row.outbound || "Unknown", "card-title")}
-            </div>
-            <div class="detail-card-total">${formatBytes(row.total)}</div>
-          </div>
-          <div class="detail-card-meta">
-            <span title="${escapeHTML(row.sourceIP || "Inner")}">${escapeHTML(row.sourceIP || "Inner")}</span>
-            <span title="${escapeHTML(row.outbound || "DIRECT")}">${escapeHTML(row.outbound || "DIRECT")}</span>
-          </div>
-          <div class="detail-card-meta">
-            <span>↑ ${formatBytes(row.upload)}</span>
-            <span>↓ ${formatBytes(row.download)}</span>
-          </div>
-          <div class="chips">${chips || '<span class="chip route">DIRECT</span>'}</div>
-        </article>
-      `
-    })
-    .join("")
-
-  elements.detailCards.innerHTML = `<div class="detail-card-grid">${cards}</div>${limitNote}`
+  const cards = rows.map((row) => {
+    const chips = (row.chains || []).map((item) => `<span class="chip route">${escapeHTML(item)}</span>`).join("")
+    return `<article class="detail-card">
+      <div class="detail-card-head">
+        <div class="detail-card-title mono">${renderTruncatedText(row.destinationIP || row.outbound, "card-title", "未知地址")}</div>
+        <div class="detail-card-total">${formatBytes(row.total)}</div>
+      </div>
+      <div class="detail-card-meta">
+        <b>${escapeHTML(row.deviceId ? deviceName(row.deviceId) : "设备未知")}</b>
+        <span>${escapeHTML(row.sourceIP || "内部连接")}</span>
+        <span>${escapeHTML(row.process || "应用未知")}</span>
+      </div>
+      <div class="detail-card-meta">
+        <span>↑ ${formatBytes(row.upload)}</span><span>↓ ${formatBytes(row.download)}</span>
+      </div>
+      <div class="chips">${chips || `<span class="chip route">${escapeHTML(row.outbound || "出口未知")}</span>`}</div>
+    </article>`
+  }).join("")
+  elements.detailCards.innerHTML = `<div class="detail-card-grid">${cards}</div>`
 }
 
 function hideTrendTooltip() {
@@ -1243,12 +1212,17 @@ function drawTrendSeries(ctx, points, color, lineWidth) {
 }
 
 function renderTrend(points) {
+  if (state.lastTrendPoints !== points) {
+    state.trendHoverIndex = -1
+    elements.trendTooltip.classList.add("hidden")
+    elements.trendTooltip.setAttribute("aria-hidden", "true")
+  }
   state.lastTrendPoints = points
   const canvas = elements.trendCanvas
   const dpr = window.devicePixelRatio || 1
   const rect = canvas.getBoundingClientRect()
   const width = Math.max(320, Math.floor(rect.width || 860))
-  const height = Math.max(220, Math.floor(rect.height || 260))
+  const height = Math.max(80, Math.floor(rect.height || 260))
   canvas.width = width * dpr
   canvas.height = height * dpr
 
@@ -1294,7 +1268,7 @@ function renderTrend(points) {
   ctx.setLineDash([4, 6])
   ctx.strokeStyle = "rgba(167, 181, 198, 0.28)"
   tickIndexes.forEach((index) => {
-    const x = left + ((right - left) * index) / Math.max(points.length - 1, 1)
+    const x = points.length === 1 ? (left + right) / 2 : left + ((right - left) * index) / (points.length - 1)
     ctx.beginPath()
     ctx.moveTo(x, top)
     ctx.lineTo(x, bottom)
@@ -1303,7 +1277,7 @@ function renderTrend(points) {
   ctx.restore()
 
   const totalLinePoints = points.map((point, index) => {
-    const x = left + ((right - left) * index) / Math.max(points.length - 1, 1)
+    const x = points.length === 1 ? (left + right) / 2 : left + ((right - left) * index) / (points.length - 1)
     const totalY = bottom - ((bottom - top) * (point.upload + point.download)) / max
     const uploadY = bottom - ((bottom - top) * point.upload) / max
     const downloadY = bottom - ((bottom - top) * point.download) / max
@@ -1318,6 +1292,15 @@ function renderTrend(points) {
   })
   const uploadLinePoints = state.trendPlotPoints.map(({ x, uploadY }) => [x, uploadY])
   const downloadLinePoints = state.trendPlotPoints.map(({ x, downloadY }) => [x, downloadY])
+
+  if (points.length === 1) {
+    const [x, y] = totalLinePoints[0]
+    ctx.fillStyle = "#5f46ff"
+    ctx.beginPath()
+    ctx.arc(x, y, 4, 0, Math.PI * 2)
+    ctx.fill()
+    return
+  }
 
   const areaGradient = ctx.createLinearGradient(0, top, 0, bottom)
   areaGradient.addColorStop(0, "rgba(95, 70, 255, 0.18)")
@@ -1366,86 +1349,146 @@ function renderTrend(points) {
   }
 }
 
-async function loadSecondaryRows(primaryLabel) {
-  const sourceAtStart = state.source
-  const loadAtStart = state.loadSeq
-  const { start, end } = getTimeRange()
-  const dimension = elements.dimension.value
-
-  if (!primaryLabel) {
-    state.secondaryRows = []
-    state.detailRows = []
-    renderSecondaryTable([])
-    renderDetails([])
-    updateViewHints()
-    return
-  }
-
-  let path = "/api/traffic/substats"
-  let params
-  const summary = state.mode === "summary" ? "1" : ""
-  let subdomainMode = false
-  if (dimension === "host") {
-    if (state.domainGroupingEnabled) {
-      subdomainMode = true
-      params = { dimension: "host", label: primaryLabel, start, end, summary }
-    } else {
-      path = "/api/traffic/devices-by-host"
-      params = { host: primaryLabel, start, end, summary }
-    }
-  } else {
-    params = { dimension, label: primaryLabel, start, end, summary }
-  }
-
-  const rows = await fetchJSON(path, params)
-  if (sourceAtStart !== state.source || loadAtStart !== state.loadSeq) return
-  state.secondaryRows = rows
-  state.selectedSecondary = subdomainMode ? null : (rows[0]?.label || null)
-  renderSecondaryTable(rows)
-  updateViewHints()
-
-  if (state.selectedSecondary && state.mode !== "summary") {
-    await loadDetails(primaryLabel, state.selectedSecondary)
-  } else {
-    state.detailRows = []
-    renderDetails([])
-    updateViewHints()
-  }
-}
-
-async function loadDetails(primaryLabel, secondaryLabel) {
-  const { start, end } = getTimeRange()
-  const seq = ++state.detailSeq
-
-  const rows = await fetchJSON("/api/traffic/details", {
-    dimension: elements.dimension.value,
-    primary: primaryLabel,
-    secondary: secondaryLabel,
-    start,
-    end,
-  })
-
-  if (seq !== state.detailSeq) return
-
-  state.detailRows = rows
-  renderSecondaryTable(state.secondaryRows)
-  renderDetails(rows)
-  updateViewHints()
-}
-
-function resetDetailPanels() {
-  state.selectedPrimary = null
+function resetDetails() {
+  state.detailSeq++
   state.selectedSecondary = null
-  state.secondaryRows = []
   state.detailRows = []
-  state.detailSearchQuery = ""
-  if (elements.detailSearch) elements.detailSearch.value = ""
-  renderSecondaryTable([])
-  renderDetails([])
+  state.pages.detail = 0
+  elements.detailCards.scrollTop = 0
+  renderDetails()
+}
+
+function resetChildren() {
+  state.secondarySeq++
+  state.selectedPrimary = null
+  state.secondaryRows = []
+  state.pages.secondary = 0
+  elements.detailSearch.value = ""
+  elements.secondaryBody.closest(".detail-table-wrap").scrollTop = 0
+  elements.secondaryChart.scrollTop = 0
+  resetDetails()
+  renderSecondaryTable()
   updateViewHints()
 }
 
-async function loadData() {
+function resetSelection() {
+  state.focus = null
+  elements.primarySearch.value = ""
+  elements.tableBody.scrollTop = 0
+  state.pages.primary = 0
+  resetChildren()
+}
+
+async function selectSecondary(label, refresh = false) {
+  if (!refresh || state.selectedSecondary !== label) resetDetails()
+  state.selectedSecondary = label
+  renderSecondaryTable()
+  updateViewHints()
+  if (!label || state.mode === "summary") return
+  const seq = ++state.detailSeq
+  const dimension = elements.dimension.value
+  const byDevice = dimension === "host" && !state.domainGroupingEnabled
+  if (!state.detailRows.length) renderDetails("正在读取连接明细…")
+  try {
+    const rows = await fetchJSON("/api/traffic/details", {
+      ...getTimeRange(),
+      dimension: byDevice ? "device" : dimension,
+      primary: byDevice ? label : state.selectedPrimary,
+      secondary: byDevice ? state.selectedPrimary : label,
+    })
+    if (seq !== state.detailSeq) return
+    state.detailRows = rows
+    renderDetails()
+  } catch (error) {
+    if (seq !== state.detailSeq) return
+    state.detailRows = []
+    renderDetails("连接明细读取失败，请刷新重试")
+    throw error
+  }
+}
+
+async function syncSecondary(refresh = false) {
+  const visible = renderSecondaryTable()
+  const previous = visible.find((row) => row.label === state.selectedSecondary)
+  const label = state.mode === "summary" ? null : (previous || visible[0])?.label || null
+  if (!refresh && previous && label) return
+  await selectSecondary(label, refresh)
+}
+
+function getChildren(label, range) {
+  if (!label) return []
+  const dimension = elements.dimension.value
+  if (dimension === "host" && !state.domainGroupingEnabled) {
+    return fetchJSON("/api/traffic/devices-by-host", { ...range, host: label, group: "device" })
+  }
+  return fetchJSON("/api/traffic/substats", { ...range, dimension, label })
+}
+
+async function showPrimary(refresh = false) {
+  if (refresh && state.focus) {
+    const matches = matchingRows(state.primaryRows, elements.primarySearch.value, primaryName)
+    const index = matches.findIndex((row) => row.label === state.focus)
+    if (index >= 0) state.pages.primary = Math.floor(index / PAGE_SIZE)
+  }
+  const visible = renderPrimaryTable()
+  if (state.focus && !visible.some((row) => row.label === state.focus)) {
+    state.focus = null
+    renderPrimaryTable()
+  }
+  // Preview the first result while the chart is still showing all groups.
+  const primary = state.focus || visible[0]?.label || null
+  const changed = state.selectedPrimary !== primary
+  if (changed) resetChildren()
+  state.selectedPrimary = primary
+  updateViewHints()
+  const seq = ++state.secondarySeq
+  const { start, end } = getTimeRange()
+  const summary = state.mode === "summary" ? "1" : ""
+  const range = { start, end, summary }
+  const focus = state.focus
+  const scope = focus ? { dimension: elements.dimension.value, label: focus } : {}
+  const reload = refresh || state.pending
+  const updateTrend = reload || state.chartFocus !== focus || !state.lastTrendPoints.length
+  if (updateTrend && state.chartFocus !== focus) {
+    renderCards([])
+    renderTrend([])
+  }
+  if (changed && primary) {
+    elements.secondaryBody.innerHTML = '<tr><td colspan="5" class="empty">正在读取…</td></tr>'
+    elements.secondaryChart.textContent = "正在读取…"
+  }
+  try {
+    const [points, rows] = await Promise.all([
+      updateTrend ? fetchJSON("/api/traffic/trend", {
+        ...range, ...scope, bucket: bucketSize(start, end), utcOffset: -new Date(start).getTimezoneOffset(),
+      }) : state.lastTrendPoints,
+      changed || reload || !state.secondaryRows.length ? getChildren(primary, range) : state.secondaryRows,
+    ])
+    if (seq !== state.secondarySeq) return
+    state.chartFocus = focus
+    state.secondaryRows = rows
+    if (updateTrend) {
+      renderCards(points)
+      renderTrend(points.map((point) => point.archived ? {
+        ...point,
+        upload: point.upload - (point.archivedUpload ?? 0),
+        download: point.download - (point.archivedDownload ?? 0),
+      } : point))
+    }
+  } catch (error) {
+    if (seq !== state.secondarySeq) return
+    resetChildren()
+    throw error
+  }
+  await syncSecondary(reload && !changed)
+}
+
+function showLoadError(error) {
+  const message = error.message?.includes("早期记录") ? error.message : "数据更新失败，请检查连接后刷新"
+  setStatus(message, true)
+}
+
+async function loadData({ silent = false, initial = false } = {}) {
   if (requiresMihomoSetup()) {
     state.settingsRequired = true
     state.settingsOpen = true
@@ -1453,59 +1496,68 @@ async function loadData() {
     setStatus("请先填写 Mihomo URL 和 Secret", true)
     return
   }
-
-  const { start, end } = getTimeRange()
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end <= 0 || end < start) {
-    setStatus("时间范围无效", true)
-    return
-  }
-
   const seq = ++state.loadSeq
-  setStatus("加载中...")
-  elements.refreshBtn.disabled = true
-  const summary = state.mode === "summary" ? "1" : ""
-
-  try {
-    resetDetailPanels()
-
-    const [rows, trend] = await Promise.all([
-      fetchJSON("/api/traffic/aggregate", {
-        dimension: elements.dimension.value,
-        start,
-        end,
-        summary,
-      }),
-      fetchJSON("/api/traffic/trend", {
-        start,
-        end,
-        bucket: bucketSize(start, end),
-        summary,
-      }),
-    ])
-
-    if (seq !== state.loadSeq) return
-
-    state.primaryRows = rows
-    state.selectedPrimary = rows[0]?.label || null
-
-    renderCards(rows)
-    renderPrimaryTable(rows)
-    renderTrend(trend)
-    updateViewHints()
-
-    if (state.selectedPrimary) {
-      await loadSecondaryRows(state.selectedPrimary)
-      if (seq !== state.loadSeq) return
-      renderPrimaryTable(state.primaryRows)
-    }
-
-    if (seq === state.loadSeq) setStatus("")
-  } catch (error) {
-    console.error(error)
-    if (seq === state.loadSeq) setStatus(error.message || "加载失败", true)
-  } finally {
-    if (seq === state.loadSeq) elements.refreshBtn.disabled = false
+  state.secondarySeq++
+  state.detailSeq++
+  updateCustomInputs()
+  const { start, end } = getTimeRange()
+  if (!silent) {
+    state.primaryRows = []
+    renderCards([])
+    renderTrend([])
+    elements.tableBody.innerHTML = '<div class="empty">正在读取…</div>'
+    elements.primaryPager.classList.add("hidden")
+    state.secondaryRows = []
+    state.detailRows = []
+    renderSecondaryTable()
+    renderDetails("正在读取…")
+    elements.lastRefresh.textContent = "更新中…"
   }
+  state.pending = true
+  elements.refreshBtn.disabled = true
+  try {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end < start) {
+      setStatus("请选择有效的起止时间，结束时间不能早于开始时间", true)
+      elements.tableBody.innerHTML = '<div class="empty">时间范围无效</div>'
+      elements.lastRefresh.textContent = "等待选择时间"
+      resetChildren()
+      return
+    }
+    const summary = state.mode === "summary" ? "1" : ""
+    const [rows, catalog] = await Promise.all([
+      fetchJSON("/api/traffic/aggregate", { dimension: elements.dimension.value, start, end, summary }),
+      initial ? null : fetchJSON("/api/devices"),
+    ])
+    if (seq !== state.loadSeq) return
+    if (catalog) applyDeviceCatalog(catalog)
+    state.primaryRows = rows
+    await showPrimary(true)
+    if (seq !== state.loadSeq) return
+    state.lastRefresh = Date.now()
+    elements.lastRefresh.textContent = `更新于 ${new Date(state.lastRefresh).toTimeString().slice(0, 8)}`
+    elements.lastRefresh.title = "页面可见时每 30 秒刷新"
+    setStatus("")
+  } catch (error) {
+    if (seq !== state.loadSeq) return
+    if (!silent) {
+      elements.tableBody.innerHTML = '<div class="empty">数据读取失败</div>'
+      resetChildren()
+    }
+    elements.lastRefresh.textContent = state.lastRefresh && silent
+      ? `更新失败 · 上次 ${shortTime(state.lastRefresh)}` : "更新失败"
+    showLoadError(error)
+  } finally {
+    if (seq === state.loadSeq) {
+      state.pending = false
+      elements.refreshBtn.disabled = false
+    }
+  }
+}
+
+function refreshVisible() {
+  if (document.hidden || state.pending || state.settingsOpen || state.autoSwitchOpen) return
+  if (document.activeElement?.matches("input[type=datetime-local]") && elements.range.value !== "-1") return
+  loadData({ silent: true })
 }
 
 elements.dataSource.addEventListener("change", () => {
@@ -1520,14 +1572,7 @@ elements.dataSource.addEventListener("change", () => {
     url.searchParams.set("device", state.source)
     window.history.replaceState(null, "", url)
   }
-  state.loadSeq++
-  state.detailSeq++
-  state.primaryRows = []
-  state.selectedPrimary = null
-  renderCards([])
-  renderPrimaryTable([])
-  renderTrend([])
-  resetDetailPanels()
+  resetSelection()
   syncSourceControls()
   state.settingsRequired = requiresMihomoSetup()
   state.settingsOpen = state.settingsRequired
@@ -1545,6 +1590,7 @@ elements.modeTabs.forEach((tab) => {
   tab.addEventListener("click", () => {
     const mode = tab.dataset.mode
     if (mode === state.mode) return
+    resetDetails()
     applyMode(mode)
     persistSelectedMode(mode)
     loadData()
@@ -1553,7 +1599,7 @@ elements.modeTabs.forEach((tab) => {
 
 elements.range.addEventListener("change", () => {
   if (Number(elements.range.value) !== -1) updateCustomInputs()
-  persistSelectedRange(elements.range.value)
+  if (elements.range.value !== "-1") persistSelectedRange(elements.range.value)
   syncContextSummary()
   loadData()
 })
@@ -1574,6 +1620,7 @@ elements.dimensionTabs.forEach((button) => {
   button.addEventListener("click", () => {
     const nextDimension = button.dataset.dimension
     if (!nextDimension || nextDimension === elements.dimension.value) return
+    resetSelection()
     elements.dimension.value = nextDimension
     syncModeUI()
     persistSelectedDimension(nextDimension)
@@ -1612,10 +1659,34 @@ elements.autoSwitchRefreshBtn.addEventListener("click", async () => {
   }
 })
 elements.refreshBtn.addEventListener("click", loadData)
-elements.detailSearch.addEventListener("input", (event) => {
-  state.detailSearchQuery = event.target.value || ""
-  renderSecondaryTable(state.secondaryRows)
+elements.clearScope.addEventListener("click", () => {
+  state.focus = null
+  showPrimary().catch(showLoadError)
 })
+
+function changeList(key, page) {
+  state.pages[key] = page
+  if (key === "primary") {
+    elements.tableBody.scrollTop = 0
+    showPrimary().catch(showLoadError)
+  } else if (key === "secondary") {
+    elements.secondaryBody.closest(".detail-table-wrap").scrollTop = 0
+    elements.secondaryChart.scrollTop = 0
+    syncSecondary().catch(showLoadError)
+  } else {
+    elements.detailCards.scrollTop = 0
+    renderDetails()
+  }
+}
+
+elements.primarySearch.addEventListener("input", () => changeList("primary", 0))
+elements.detailSearch.addEventListener("input", () => changeList("secondary", 0))
+for (const key of Object.keys(state.pages)) {
+  elements[`${key}Pager`].addEventListener("click", (event) => {
+    const button = event.target.closest("[data-step]")
+    if (button) changeList(key, state.pages[key] + Number(button.dataset.step))
+  })
+}
 elements.trendCanvas.addEventListener("mousemove", showTrendTooltip)
 elements.trendCanvas.addEventListener("mouseleave", hideTrendTooltip)
 document.addEventListener("keydown", (event) => {
@@ -1629,44 +1700,17 @@ document.addEventListener("keydown", (event) => {
   }
 })
 
-elements.tableBody.addEventListener("click", async (event) => {
+elements.tableBody.addEventListener("click", (event) => {
   const row = event.target.closest("[data-primary]")
   if (!row) return
-  state.selectedPrimary = row.dataset.primary
-  state.selectedSecondary = null
-  state.detailRows = []
-  renderPrimaryTable(state.primaryRows)
-  renderDetails([])
-  updateViewHints()
-  try {
-    await loadSecondaryRows(state.selectedPrimary)
-  } catch (error) {
-    console.error(error)
-    setStatus(error.message || "加载二级明细失败", true)
-  }
+  state.focus = row.dataset.primary
+  showPrimary().catch(showLoadError)
 })
 
-elements.tableBody.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" && event.key !== " ") return
-  const row = event.target.closest("[data-primary]")
-  if (!row) return
-  event.preventDefault()
-  row.click()
-})
-
-elements.secondaryBody.addEventListener("click", async (event) => {
+elements.secondaryBody.addEventListener("click", (event) => {
   const row = event.target.closest("[data-secondary]")
   if (!row || !state.selectedPrimary) return
-  state.selectedSecondary = row.dataset.secondary
-  renderSecondaryTable(state.secondaryRows)
-  renderDetails([])
-  updateViewHints()
-  try {
-    await loadDetails(state.selectedPrimary, state.selectedSecondary)
-  } catch (error) {
-    console.error(error)
-    setStatus(error.message || "加载链路明细失败", true)
-  }
+  selectSecondary(row.dataset.secondary).catch(showLoadError)
 })
 
 elements.secondaryBody.addEventListener("keydown", (event) => {
@@ -1684,53 +1728,32 @@ window.addEventListener("resize", () => {
 })
 
 async function initializeApp() {
-  const storedDimension = loadStoredDimension()
-  if (storedDimension) {
-    elements.dimension.value = storedDimension
-  } else {
-    persistSelectedDimension(elements.dimension.value)
-  }
-
-  const storedRange = loadStoredRange()
-  if (storedRange !== null) {
-    elements.range.value = storedRange
-  } else {
-    persistSelectedRange(elements.range.value)
-  }
-
-  const storedMode = loadStoredMode()
-  if (storedMode) {
-    state.mode = storedMode
-  } else {
-    persistSelectedMode(state.mode)
-  }
-
+  const dimension = loadStoredDimension()
+  if (dimension) elements.dimension.value = dimension
+  state.mode = loadStoredMode() || "detail"
   syncModeUI()
-  updateCustomInputs()
   updateViewHints()
   renderCards([])
-  renderPrimaryTable([])
   renderTrend([])
-  resetDetailPanels()
   syncAutoSwitchUI()
 
   try {
-    await loadDeviceSources()
+    applyDeviceCatalog(await fetchJSON("/api/devices"), true)
     await loadSettings()
-    if (state.settingsRequired) {
-      setStatus("请先填写 Mihomo URL 和 Secret")
-      return
+    const stored = loadStoredRange()
+    if (stored && stored !== "-1" && Array.from(elements.range.options).some((option) => option.value === stored && !option.hidden)) {
+      elements.range.value = stored
     }
-    if (canUseLocalControls()) {
-      refreshAutoSwitchData().catch(console.error)
-    }
-    await loadData()
+    updateCustomInputs()
+    if (canUseLocalControls() && !state.settingsRequired) refreshAutoSwitchData().catch(console.error)
+    await loadData({ initial: true })
+    window.setInterval(refreshVisible, REFRESH_MS)
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && Date.now() - state.lastRefresh >= REFRESH_MS) refreshVisible()
+    })
   } catch (error) {
-    console.error(error)
-    state.settingsRequired = requiresMihomoSetup()
-    state.settingsOpen = state.settingsRequired
-    syncSettingsUI()
-    setStatus(error.message || "加载看板设置失败", true)
+    elements.lastRefresh.textContent = "加载失败"
+    setStatus("无法读取看板设置，请检查连接并重新加载页面", true)
   } finally {
     elements.dataSource.disabled = false
   }
