@@ -50,7 +50,7 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 
 - 改动聚焦当前任务，复用现有包和响应模式。看板保持紧凑，优先用 HTML 和 CSS 解决布局问题。未经明确要求不引入额外生产依赖或更换前端构建工具。
 - 用户可见行为变化时同步更新 README。改动容器配置时一并核对 `.env.example`、`docker-compose.yml`、`Dockerfile` 和 Docker 指南。按用户可见结果组织提交，排除无关改动、凭据、数据库和真实流量记录。
-- 发布流程见 [build.yml](./.github/workflows/build.yml) 和 [release.yml](./.github/workflows/release.yml)。发布时保持 `web/index.html` 页脚与 Git 标签的版本号一致，标签使用 `v` 前缀。部署状态以目标实例为准，个人地址、凭据和机器快照不写入仓库。
+- 发布流程见 [build.yml](./.github/workflows/build.yml) 和 [release.yml](./.github/workflows/release.yml)。发布前同步更新 [看板页脚](./web/index.html) 和 [TestDashboardEntryPoint](./internal/monitor/dashboard_test.go) 中的版本号，确保两处都与带 `v` 前缀的 Git 标签一致。重新构建看板后运行 Go 测试。部署状态以目标实例为准，个人地址、凭据和机器快照不写入仓库。
 
 ### 从 macOS 交叉构建 Windows 托盘版
 
