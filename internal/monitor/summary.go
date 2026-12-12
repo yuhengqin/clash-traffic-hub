@@ -211,19 +211,45 @@ var errPartialArchive = errors.New("所选时段的部分早期记录只保留�
 
 // Retention can expire only part of a day. A single remaining minute
 // does not imply the whole day's detail is still available.
+const archivedMinuteDaysFrom = `
+	FROM traffic_summary d
+	WHERE d.dimension = 'total'
+	  AND d.bucket_start BETWEEN ? AND ?
+	  AND (? = '' OR d.device_id = ?)
+	  AND d.upload + d.download > COALESCE((
+		SELECT SUM(a.upload + a.download)
+		FROM traffic_aggregated a
+		WHERE a.device_id = d.device_id
+		  AND a.bucket_start >= d.bucket_start
+		  AND a.bucket_start < d.bucket_end
+	  ), 0)`
+
 func (s *service) hasArchivedMinutes(start, end int64, device []string) (bool, error) {
 	id := specificDevice(device)
 	var incomplete bool
-	err := s.db.QueryRow(`
-		SELECT EXISTS (
-			SELECT 1 FROM traffic_summary d
-			WHERE d.dimension='total' AND d.bucket_start BETWEEN ? AND ? AND (?='' OR d.device_id=?)
-			  AND d.upload+d.download > COALESCE((
-				SELECT SUM(a.upload+a.download) FROM traffic_aggregated a
-				WHERE a.device_id=d.device_id AND a.bucket_start>=d.bucket_start AND a.bucket_start<d.bucket_end
-			  ),0)
-		)`, start/summaryBucketSize*summaryBucketSize, end, id, id).Scan(&incomplete)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1`+archivedMinuteDaysFrom+`)`,
+		start/summaryBucketSize*summaryBucketSize, end, id, id).Scan(&incomplete)
 	return incomplete, err
+}
+
+func (s *service) archivedMinuteDays(start, end int64, device []string) ([]int64, error) {
+	id := specificDevice(device)
+	rows, err := s.db.Query(`SELECT DISTINCT d.bucket_start`+archivedMinuteDaysFrom+` ORDER BY d.bucket_start ASC`,
+		start/summaryBucketSize*summaryBucketSize, end, id, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var days []int64
+	for rows.Next() {
+		var day int64
+		if err := rows.Scan(&day); err != nil {
+			return nil, err
+		}
+		days = append(days, day)
+	}
+	return days, rows.Err()
 }
 
 func (s *service) summaryWindow(start, end int64, device []string) (summaryWindow, error) {

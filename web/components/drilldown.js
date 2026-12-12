@@ -1,7 +1,7 @@
 import {
   state, setDevice, setDimension, setFocus, clearFilters, getDirectPolicySummary,
   clearSecondarySelection, isMultiDeviceMode, isSecondaryMissing, restoreNavigation,
-  restoreOriginalRange, setInteractiveRegion,
+  restoreOriginalRange, setInteractiveRegion, setMode, useArchiveSummary,
 } from "../core/store.js"
 import {
   byId, copyText, escapeHTML, formatBytes, formatPercent, highlightMatch, patchHTML, selectCopyTarget, toast,
@@ -20,8 +20,9 @@ const mobileLayout = matchMedia("(max-width: 767px)")
 function renderKpis(metrics) {
   const { total, peakPoint, averageBytesPerBucket, countCard, focusShare } = metrics
   const loaded = metrics.plotPoints.length > 0
-  const expired = metrics.detailArchived && metrics.archivedOnly
-  const annotate = note => metrics.detailArchived ? [note, "仅含未过期明细"].filter(Boolean).join(" · ") : note
+  const expired = filters.mode === "detail" && metrics.archivedOnly
+  const annotate = note => filters.mode === "detail" && metrics.hasArchived
+    ? [note, "仅含未过期明细"].filter(Boolean).join(" · ") : note
   const average = averageBytesPerBucket === null ? "" : ` · 均值 ${formatBytes(averageBytesPerBucket)}`
   const peak = peakPoint && !metrics.archivedOnly ? `单桶峰值 ${formatBytes(peakPoint.total)}${average}` : ""
   const totalNote = analysis.focus ? focusShare ?? "" : peak
@@ -91,9 +92,10 @@ function pageOf(key, rows) {
   return page
 }
 
-function emptyText(key, fallback) {
+function emptyText(key, fallback, metrics) {
   if (runtime.errors?.[key]) return "读取失败，请刷新重试"
   if (runtime.loading) return "正在读取…"
+  if (filters.mode === "detail" && metrics?.archivedOnly) return "所选时段的明细已过期，请切换到汇总查看"
   return fallback
 }
 
@@ -105,7 +107,7 @@ function bar(part, total) {
   return `<span class="bar" aria-hidden="true"><i style="width:${total ? part / total * 100 : 0}%"></i></span>`
 }
 
-function renderPrimary() {
+function renderPrimary(metrics) {
   const { dimension, focus, preview } = analysis
   const list = state.lists.primary
   const rule = dimension === "rule"
@@ -139,11 +141,11 @@ function renderPrimary() {
         <span class="share">${rule ? "占已识别规则流量的 " : ""}${escapeHTML(share)}</span>
       </div></div>`
   }).join("")
-  const message = data.ranking.length ? "没有匹配的排行，请修改搜索内容" : emptyText("ranking", "当前范围没有可用排行")
+  const message = data.ranking.length ? "没有匹配的排行，请修改搜索内容" : emptyText("ranking", "当前范围没有可用排行", metrics)
   patchHTML(byId("primaryList"), markup || `<p class="empty">${message}</p>`)
 }
 
-function renderSecondary() {
+function renderSecondary(metrics) {
   const list = state.lists.secondary
   const primary = parentLabel()
   const name = analysis.dimension === "host" ? byDevice() ? "访问设备" : "子域名" : "访问主机"
@@ -178,30 +180,49 @@ function renderSecondary() {
       </div></td>
       <td>${formatBytes(row.upload)}</td><td>${formatBytes(row.download)}</td><td><strong>${formatBytes(row.total)}</strong></td></tr>`
   }).join("")
-  const message = data.secondary.length ? "没有匹配结果，请修改搜索内容" : emptyText("secondary", "当前范围没有关联记录")
+  const message = data.secondary.length ? "没有匹配结果，请修改搜索内容" : emptyText("secondary", "当前范围没有关联记录", metrics)
   if (summary) patchHTML(byId("secondaryChart"), html || `<p class="empty">${message}</p>`)
   else patchHTML(byId("secondaryBody"), html || `<tr><td class="empty" colspan="4">${message}</td></tr>`)
 }
 
-function renderDetails() {
+function renderDetails(metrics) {
   if (filters.mode === "summary") return
   const { dimension, secondary, secondarySelected } = analysis
   const host = byDevice() ? parentLabel() : secondary
   const badge = byId("detailBadge")
-  badge.hidden = !secondary
-  badge.textContent = secondarySelected ? secondaryName(secondary) : "预览"
-  const distribution = latestSecondary()
-  if (!runtime.loading && !runtime.errors.secondary && isSecondaryMissing(analysis, distribution)) {
-    const first = distribution[0]
-    badge.textContent = "当前时段无记录"
+  const ready = !runtime.loading && !runtime.errors.details && !runtime.errors.secondary
+  const summary = '<button data-detail-action="summary">切换到汇总</button>'
+  const clear = '<button data-detail-action="clear">清除当前选择</button>'
+  function showEmpty(title, message, actions) {
+    badge.hidden = false
+    badge.textContent = title
     pageOf("detail", [])
     patchHTML(byId("detailCards"), `<div class="empty stack">
-      <p role="status">所选时间范围内「${escapeHTML(secondaryName(secondary))}」没有连接记录。</p>
-      <button data-detail-action="clear">清除当前选择</button>
-      ${first ? `<button data-detail-action="first" data-label="${escapeHTML(first.label)}">改看首项（${escapeHTML(secondaryName(first.label))}）</button>` : ""}
+      <p role="status">${message}</p>
+      ${actions}
     </div>`)
-    return
   }
+  if (ready && metrics.archivedOnly) {
+    if (dimension === "process") {
+      return showEmpty("明细已过期", "连接明细已过期。应用维度不支持汇总，可改用主机或设备汇总查看。",
+        '<button data-detail-action="summary-host">改用主机汇总</button>')
+    }
+    return showEmpty("明细已过期", "连接明细已过期，请切换到汇总查看。", summary + (secondarySelected ? clear : ""))
+  }
+  const distribution = latestSecondary()
+  if (ready && isSecondaryMissing(analysis, distribution)) {
+    const first = distribution[0]
+    const name = escapeHTML(secondaryName(secondary))
+    const message = metrics.hasArchived
+      ? `所选时间范围内未找到「${name}」的未过期连接明细，部分早期记录可能已过期，可切换到汇总查看。`
+      : `所选时间范围内「${name}」没有连接记录。`
+    const switchMode = metrics.hasArchived && dimension !== "process" ? summary : ""
+    const showFirst = first
+      ? `<button data-detail-action="first" data-label="${escapeHTML(first.label)}">改看首项（${escapeHTML(secondaryName(first.label))}）</button>` : ""
+    return showEmpty(metrics.hasArchived ? "未找到未过期明细" : "当前时段无记录", message, switchMode + clear + showFirst)
+  }
+  badge.hidden = !secondary
+  badge.textContent = secondarySelected ? secondaryName(secondary) : "预览"
   const rows = pageOf("detail", data.details)
   const html = rows.map(row => {
     const process = !row.process || row.process === "Unknown" ? "未知" : row.process
@@ -322,16 +343,17 @@ function navigationState(button) {
 
 /** 绑定分析视图和移动端历史。在数据到达后再恢复被替换行的焦点及滚动位置。 */
 export function mountDrilldown(selectSecondary) {
+  let latestMetrics
   let pendingNavigation = null
   let historyDepth = 0
   let pendingReset = null
   const section = byId("drilldownSection")
   const primary = byId("primaryList")
   const secondary = byId("secondaryTableWrap")
-  bindList("primary", "primaryList", renderPrimary, () => primary)
-  bindList("secondary", "secondaryList", renderSecondary, () =>
+  bindList("primary", "primaryList", () => renderPrimary(latestMetrics), () => primary)
+  bindList("secondary", "secondaryList", () => renderSecondary(latestMetrics), () =>
     filters.mode === "summary" ? byId("secondaryChart") : secondary)
-  bindList("detail", "detailCards", renderDetails, () => byId("detailCards"))
+  bindList("detail", "detailCards", () => renderDetails(latestMetrics), () => byId("detailCards"))
 
   for (const button of document.querySelectorAll("[data-dimension]")) {
     button.addEventListener("click", () => setDimension(button.dataset.dimension))
@@ -346,8 +368,11 @@ export function mountDrilldown(selectSecondary) {
   section.addEventListener("click", async event => {
     const action = event.target.closest("[data-detail-action]")
     if (action) {
-      if (action.dataset.detailAction === "clear") selectSecondary(latestSecondary()[0]?.label, false)
-      else selectSecondary(action.dataset.label)
+      const kind = action.dataset.detailAction
+      if (kind === "summary") setMode("summary")
+      else if (kind === "summary-host") useArchiveSummary("host")
+      else if (kind === "clear") selectSecondary(latestSecondary()[0]?.label, false)
+      else if (kind === "first") selectSecondary(action.dataset.label)
       return
     }
     const copy = event.target.closest(".copy-btn")
@@ -425,6 +450,7 @@ export function mountDrilldown(selectSecondary) {
   })
 
   return function renderDrilldown(metrics, force = false) {
+    latestMetrics = metrics
     if (force) syncNavigation()
     renderKpis(metrics)
     renderScope()
@@ -432,9 +458,9 @@ export function mountDrilldown(selectSecondary) {
       const input = byId(key + "Search")
       if (input.value !== state.lists[key].search) input.value = state.lists[key].search
     }
-    if (force || !runtime.interactiveRegions.has("primaryList")) renderPrimary()
-    if (force || !runtime.interactiveRegions.has("secondaryList")) renderSecondary()
-    if (force || !runtime.interactiveRegions.has("detailCards")) renderDetails()
+    if (force || !runtime.interactiveRegions.has("primaryList")) renderPrimary(metrics)
+    if (force || !runtime.interactiveRegions.has("secondaryList")) renderSecondary(metrics)
+    if (force || !runtime.interactiveRegions.has("detailCards")) renderDetails(metrics)
     if (!pendingNavigation || runtime.loading) return
     const snapshot = pendingNavigation
     pendingNavigation = null

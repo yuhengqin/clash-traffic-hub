@@ -18,7 +18,7 @@ function noticeHTML(metrics) {
   const missingFocus = !runtime.loading && !runtime.error && analysis.focus &&
     !data.ranking.some(row => row.label === analysis.focus)
   const clear = missingFocus ? ' <button data-archive="clear-focus">清除聚焦</button>' : ""
-  if (metrics.detailArchived) {
+  if (filters.mode === "detail" && metrics.hasArchived) {
     const message = metrics.archivedOnly ? "所选时段的明细已过期，无法在细节模式统计用量。"
       : "部分早期明细已过期，当前总量可能不完整。"
     if (analysis.dimension !== "process") {
@@ -145,9 +145,12 @@ export function mountTrendChart() {
     const dots = valid(point) ? visible().map(key => `<circle class="${key}" cx="${cx}" cy="${y(point[key])}"
       r="4" fill="var(--series)" stroke="white" stroke-width="1.5"/>`).join("") : ""
     layer.innerHTML = `${band}<line x1="${cx}" x2="${cx}" y1="${top}" y2="${bottom}" stroke="var(--color-primary)" stroke-dasharray="4 3"/>${dots}`
-    const expired = metrics.detailArchived ? "明细已过期，请切换到汇总查看" : "仅保留日汇总，无法拆分"
-    const note = point.future ? "尚未开始" : point.archivedOnly ? expired
-      : point.inProgress ? "进行中" : point.archived ? "仅显示可定位的流量" : ""
+    const detail = state.filters.mode === "detail"
+    let note = ""
+    if (point.future) note = "尚未开始"
+    else if (point.archivedOnly) note = detail ? "明细已过期，请切换到汇总查看" : "仅保留日汇总，无法拆分"
+    else if (point.archived) note = detail ? "仅含未过期明细" : "仅显示可定位的流量"
+    else if (point.inProgress) note = "进行中"
     const rows = valid(point) ? Object.entries(series).map(([key, name]) =>
       `<div class="row spread"><span>${name}</span><strong>${formatBytes(point[key])}</strong></div>`).join("") : ""
     tooltip.innerHTML = `<time>${formatDateTime(point.timestamp)}</time>${rows}${note ? `<div>${note}</div>` : ""}`

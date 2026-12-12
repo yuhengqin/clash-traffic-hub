@@ -57,6 +57,90 @@ func TestQueryTrendFillsEmptyBuckets(t *testing.T) {
 	}
 }
 
+func TestQueryTrendDetailArchiveCoverage(t *testing.T) {
+	const day, hour = summaryBucketSize, 60 * minuteMS
+	start := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	svc := newTestService(t)
+	_, err := svc.db.Exec(`
+		INSERT INTO traffic_summary
+			(device_id, bucket_start, bucket_end, dimension, label, secondary_label, upload, download, count)
+		VALUES ('mac', ?, ?, 'total', '', '', 10, 20, 1)`, start, start+day)
+	mustOK(t, err)
+	_, err = svc.db.Exec(`
+		INSERT INTO traffic_aggregated
+			(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, upload, download, count)
+		VALUES ('mac', ?, ?, '', 'a.com', '', 'curl', 'DIRECT', '[]', 'match', 2, 3, 1),
+		       ('mac', ?, ?, '', 'a.com', '', 'Chrome', 'DIRECT', '[]', 'match', 4, 5, 1)`,
+		start+day, start+day+minuteMS, start+2*day, start+2*day+minuteMS)
+	mustOK(t, err)
+	mustOK(t, storage.BackfillSummary(svc.db, start+3*day))
+
+	t.Run("retained zero traffic for a filtered process", func(t *testing.T) {
+		scope, err := svc.trendScope("process", "Chrome", false)
+		mustOK(t, err)
+		points, err := svc.queryTrend(start, start+3*day-1, hour, scope, "mac")
+		mustOK(t, err)
+		if len(points) != 72 {
+			t.Fatalf("got %d hourly buckets, want 72", len(points))
+		}
+		for i, p := range points {
+			want := trendPoint{Timestamp: start + int64(i)*hour, Archived: i < 24}
+			if i == 48 {
+				want.Upload, want.Download = 4, 5
+			}
+			if p != want {
+				t.Fatalf("hour %d: got %+v, want %+v", i, p, want)
+			}
+		}
+	})
+
+	t.Run("partial first and last hours on an archived day", func(t *testing.T) {
+		points, err := svc.queryTrend(start+minuteMS, start+day-minuteMS, hour, trendFilter{})
+		mustOK(t, err)
+		if len(points) != 24 {
+			t.Fatalf("got %d hourly buckets, want 24", len(points))
+		}
+		for i, p := range points {
+			if !p.Archived {
+				t.Fatalf("hour %d should be archived: %+v", i, p)
+			}
+		}
+	})
+
+	t.Run("unrelated device", func(t *testing.T) {
+		windows, err := svc.trendScope("device", "windows", false)
+		mustOK(t, err)
+		for device, scope := range map[string]trendFilter{"windows": {}, "all": windows} {
+			points, err := svc.queryTrend(start, start+day-1, hour, scope, device)
+			mustOK(t, err)
+			if len(points) != 24 {
+				t.Fatalf("got %d hourly buckets, want 24", len(points))
+			}
+			for i, p := range points {
+				if p.Archived {
+					t.Fatalf("device=%s: mac archive affected windows at hour %d", device, i)
+				}
+			}
+		}
+	})
+
+	t.Run("UTC+8 days crossing UTC midnight", func(t *testing.T) {
+		// 当地零点比 UTC 零点早 8 小时，中间两个当地日分别覆盖归档日的前 16 小时和后 8 小时。
+		from := start - day - 8*hour
+		points, err := svc.queryTrend(from, from+4*day-1, day, trendFilter{offset: 480 * minuteMS})
+		mustOK(t, err)
+		want := []bool{false, true, true, false}
+		if len(points) != len(want) {
+			t.Fatalf("got %d daily buckets, want %d", len(points), len(want))
+		}
+		for i, p := range points {
+			if p.Timestamp != from+int64(i)*day || p.Archived != want[i] {
+				t.Errorf("local day %d: got %+v, want archived=%t", i, p, want[i])
+			}
+		}
+	})
+}
+
 func TestBackfillSummaryBuildsDailySummaryRows(t *testing.T) {
 	svc := newTestService(t)
 

@@ -424,10 +424,6 @@ function itemCount({ data, analysis, settings }) {
 export function computeDerivedMetrics(current = state, now = Date.now()) {
   const { data, filters, analysis } = current
   const bucketMs = bucketSize(filters.start, filters.endExclusive)
-  // 细节接口用首桶标记整个范围有过期明细，首个有流量的桶之前不能推断为零。
-  const detailArchived = filters.mode === "detail" && data.trend.some(point => point.archived)
-  const firstDetailDataIndex = detailArchived
-    ? data.trend.findIndex(point => point.timestamp <= now && point.upload + point.download > 0) : 0
   // 日汇总余量只标在一个桶上，同一 UTC 日的其他空桶也无法确认是零流量。
   const archivedDays = new Set()
   if (filters.mode === "summary" && bucketMs < DAY) {
@@ -450,9 +446,8 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
     const future = point.timestamp > now
     const endExclusive = Math.min(data.trend[index + 1]?.timestamp ?? filters.endExclusive, point.timestamp + bucketMs)
     const inProgress = !future && now < endExclusive
-    const archivedOnly = detailArchived
-      ? !future && (firstDetailDataIndex === -1 || index < firstDetailDataIndex)
-      : total === 0 && (point.archived || archivedDays.has(Math.floor(point.timestamp / DAY) * DAY))
+    const archivedOnly = !future && total === 0 && (Boolean(point.archived) ||
+      (filters.mode === "summary" && archivedDays.has(Math.floor(point.timestamp / DAY) * DAY)))
     const plot = { ...point, upload: up, download: down, total, endExclusive, future, inProgress, archivedOnly }
     if (!future && !archivedOnly) {
       hasInProgress ||= inProgress
@@ -474,7 +469,7 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
   }
   return {
     total, upload, download, bucketMs, plotPoints, peakPoint, hasArchived, hasInProgress, archivedBytes,
-    detailArchived, archivedOnly: hasArchived && plottedBytes === 0,
+    archivedOnly: hasArchived && samples === 0,
     averageBytesPerBucket: !hasArchived && samples ? plottedBytes / samples : null,
     rankingTotal, focusShare, countCard: itemCount(current),
   }

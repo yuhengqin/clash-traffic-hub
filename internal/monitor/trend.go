@@ -79,9 +79,22 @@ func (s *service) queryTrend(start, end, bucket int64, scope trendFilter, device
 		dayKeys = "device_id, (bucket_start/86400000)*86400000 AS utc_day"
 		groupBy = "device_id, utc_day, slot"
 	} else {
-		points[0].Archived, err = s.hasArchivedMinutes(start, end, coverageDevice)
+		archivedDays, err := s.archivedMinuteDays(start, end, coverageDevice)
 		if err != nil {
 			return nil, err
+		}
+		for _, dayStart := range archivedDays {
+			dayEnd := dayStart + summaryBucketSize
+			for i := range points {
+				pStart := points[i].Timestamp
+				pEnd := end + 1
+				if i+1 < len(points) {
+					pEnd = points[i+1].Timestamp
+				}
+				if pStart < dayEnd && pEnd > dayStart {
+					points[i].Archived = true
+				}
+			}
 		}
 	}
 	filter, args := deviceFilter(device, scope.minuteFilter, scope.args)
