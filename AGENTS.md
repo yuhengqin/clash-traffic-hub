@@ -30,11 +30,14 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 | --- | --- |
 | 资源嵌入、编译默认值 | `./main.go` |
 | 启动、退出、环境变量、Windows 托盘 | `application.go`、`config.go`、`platform_*.go` |
-| Mihomo 采集、分钟累计、切换与恢复 | `mihomo.go`、`collector.go`、`buffer.go`、`autoswitch.go`、`restore.go`、`switch_store.go` |
-| HTTP 权限、设备与设置 | `routes.go`、`devices.go`、`settings.go`、`settings_api.go` |
+| Mihomo 采集、分钟累计、切换与恢复 | `mihomo.go`、`collector.go`、`buffer.go`、`autoswitch.go`、`replay.go`、`restore.go`、`switch_store.go` |
+| HTTP 权限、设备与设置 | `routes.go`、`access.go`、`devices.go`、`diagnostics.go`、`settings.go`、`settings_api.go` |
 | 看板查询 | `traffic_api.go`、`query.go`、`details.go`、`summary.go`、`trend.go`、`billing.go` |
+| 对账、交叉分析与洞察 | `meter.go`、`explore.go`、`walk.go`、`filters.go`、`insights.go`，读快照见 `traffic_snapshot.go` |
+| 订阅、独立套餐与费率 | `providers.go`、`subscriptions.go`、`subscription_usage.go`，归档切分见 `internal/storage/billing.go` |
+| 在线备份与离线恢复 | `backup.go`、`offline.go`，生命周期见 `application.go` |
 | Agent 上报和 Hub 接收 | `uploader.go`、`watch.go`、`ingest.go`，两端共用 `internal/replication/` 的协议、校时和在线判定 |
-| SQLite 初始化、分级汇总与过期清理 | `internal/storage/` 下的 `database.go`、`schema.sql`、`summary.go`、`retention.go`，调度见 `maintenance.go` |
+| SQLite 初始化、分级汇总与过期清理 | `internal/storage/` 下的 `database.go`、`schema.sql`、`meter.go`、`summary.go`、`retention.go`，调度见 `maintenance.go` |
 | 看板结构、样式与交互 | `web/index.html`、`web/app.js`、`web/App.vue`，业务逻辑在 `web/core/`，组件和设置在 `web/components/` 与 `web/features/`，样式在 `web/styles/`。检查见 `dashboard_test.go` 和 `tests/` |
 
 ## 必须保持的行为
@@ -43,6 +46,7 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 - **在 `routes.go` 校验权限**。非 Hub 仅限回环访问。Hub 在局域网允许看板查询和 `POST /api/ingest/buckets`。设置写入、自动切换接口和清除流量仅限本机。远程读取单项 Mihomo 设置时隐藏密钥。相关测试见 `local_security_test.go` 和 `TestHubModeLANSecurity`。
 - **Hub 与 Agent 同步更新**。当前数据库和上报协议均为版本 5。只初始化空库，按当前版本维护，不为历史版本增加迁移或协议兼容分支。
 - **重复上报不能重复计量**。Agent 上报包括当前分钟的累计值，仅在确认响应的摘要、协议、Hub、代次和条数与批次匹配后推进游标。Hub 按设备、`epoch` 和原始分钟固定首次校时结果，保留规则等维度，对同一条记录的上传量、下载量和次数分别取最大值。
+- 对账只记录可以确认的计数和差额，不能将差额分给应用或套餐。代理链路和订阅来源参与路径标识。对照期数据不足、补传未结束、计数器重置或采样中断时暂停相关推断。历史规则按校时后的分钟选取。
 - **区分心跳和流量上报**，分别维护最近联系和最近流量上报时间。Hub 看板可见、查询包含当前时刻且选择全部设备或某台 Agent 时，`GET /api/devices?live=1` 唤醒等待中的 Agent。相关回归测试见 `sync_regression_test.go`。
 - **查询不能重复计入内存和 SQLite 中的同一笔流量**。Hub 在同一事务更新收据、覆盖标记、仍保留的分钟和分级汇总，提交后确认上报。归档补传只加各计数器的差额。禁止用残存明细重建归档。同时需要 `maintenanceMu` 和 `trafficMu` 时，按此顺序获取。
 
