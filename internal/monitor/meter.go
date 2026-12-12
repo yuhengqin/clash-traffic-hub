@@ -9,6 +9,23 @@ import (
 	"traffic-monitor/internal/replication"
 )
 
+var errMeterLimit = errors.New("本分钟的计数超出可精确计量范围")
+var errMeterOrder = errors.New("同一原始分钟的采样计数互相矛盾")
+
+// 采集由 controlMu 串行调用，刷盘只能移动这两部分值，不能改变其合计。
+func (s *service) meterUsage(ctx context.Context, at int64) (replication.Meter, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+	var m replication.Meter
+	err := s.db.QueryRowContext(ctx, `SELECT controller_up,controller_down,linked_up,linked_down FROM meter_minutes
+ WHERE bucket_start=? AND device_id=? AND origin=0`, at, localDeviceID(s.deviceID)).Scan(&m.ControllerUp, &m.ControllerDown, &m.LinkedUp, &m.LinkedDown)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return m, err
+	}
+	m.Add(s.meters[at])
+	return m, nil
+}
+
 // 本机刷盘传入增量，Hub 接收同一原始分钟的累计快照，两者共用事务和落点。
 func storeMeter(tx *sql.Tx, device string, start, origin, ver int64, needsAck bool, m replication.Meter) error {
 	const insert = `INSERT INTO meter_minutes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -27,31 +44,35 @@ func storeMeter(tx *sql.Tx, device string, start, origin, ver int64, needsAck bo
  samples=samples+excluded.samples,
  resets=resets+excluded.resets,
  gaps=gaps+excluded.gaps`
-	const remote = `controller_up=max(controller_up,excluded.controller_up),
- controller_down=max(controller_down,excluded.controller_down),
- linked_up=max(linked_up,excluded.linked_up),
- linked_down=max(linked_down,excluded.linked_down),
- direct_up=max(direct_up,excluded.direct_up),
- direct_down=max(direct_down,excluded.direct_down),
- unknown_up=max(unknown_up,excluded.unknown_up),
- unknown_down=max(unknown_down,excluded.unknown_down),
- filtered_up=max(filtered_up,excluded.filtered_up),
- filtered_down=max(filtered_down,excluded.filtered_down),
- samples=max(samples,excluded.samples),
- resets=max(resets,excluded.resets),
- gaps=max(gaps,excluded.gaps)`
-	update := local
 	if origin != 0 {
-		update = remote
+		prev, err := readMeterRow(tx.QueryRow(meterSelect+" WHERE bucket_start=? AND device_id=? AND origin=?", start, device, origin))
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if _, stale := prev.Delta(m); prev == m || stale {
+				return nil
+			}
+			delta, valid := m.Delta(prev)
+			if !valid {
+				return errMeterOrder
+			}
+			m = delta
+		}
 	}
-	_, err := tx.Exec(insert+update, start, device, origin, ver, needsAck, m.ControllerUp, m.ControllerDown, m.LinkedUp, m.LinkedDown, m.DirectUp, m.DirectDown, m.UnknownUp, m.UnknownDown, m.FilteredUp, m.FilteredDown, m.Samples, m.Resets, m.Gaps)
+	_, err := tx.Exec(insert+local, start, device, origin, ver, needsAck, m.ControllerUp, m.ControllerDown, m.LinkedUp, m.LinkedDown, m.DirectUp, m.DirectDown, m.UnknownUp, m.UnknownDown, m.FilteredUp, m.FilteredDown, m.Samples, m.Resets, m.Gaps)
 	return err
 }
 
-func readMeter(ctx context.Context, tx *sql.Tx, device string, version int64) (*replication.Meter, error) {
+const meterSelect = `SELECT controller_up,controller_down,linked_up,linked_down,direct_up,direct_down,unknown_up,unknown_down,filtered_up,filtered_down,samples,resets,gaps FROM meter_minutes`
+
+func readMeterRow(row *sql.Row) (replication.Meter, error) {
 	var m replication.Meter
-	err := tx.QueryRowContext(ctx, `SELECT controller_up,controller_down,linked_up,linked_down,direct_up,direct_down,unknown_up,unknown_down,filtered_up,filtered_down,samples,resets,gaps
- FROM meter_minutes WHERE device_id=? AND sync_ver=? AND sync_ver>0`, device, version).Scan(&m.ControllerUp, &m.ControllerDown, &m.LinkedUp, &m.LinkedDown, &m.DirectUp, &m.DirectDown, &m.UnknownUp, &m.UnknownDown, &m.FilteredUp, &m.FilteredDown, &m.Samples, &m.Resets, &m.Gaps)
+	err := row.Scan(&m.ControllerUp, &m.ControllerDown, &m.LinkedUp, &m.LinkedDown, &m.DirectUp, &m.DirectDown, &m.UnknownUp, &m.UnknownDown, &m.FilteredUp, &m.FilteredDown, &m.Samples, &m.Resets, &m.Gaps)
+	return m, err
+}
+func readMeter(ctx context.Context, tx *sql.Tx, device string, version int64) (*replication.Meter, error) {
+	m, err := readMeterRow(tx.QueryRowContext(ctx, meterSelect+" WHERE device_id=? AND sync_ver=? AND sync_ver>0", device, version))
 	return &m, err
 }
 

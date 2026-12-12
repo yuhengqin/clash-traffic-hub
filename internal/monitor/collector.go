@@ -126,6 +126,11 @@ func (c connection) baseline() connectionCounters {
 func (s *service) processConnections(ctx context.Context, payload *connectionsResponse) error {
 	now := s.currentTime()
 	nowMS := now.UnixMilli()
+	at := nowMS / minuteMS * minuteMS
+	used, err := s.meterUsage(ctx, at)
+	if err != nil {
+		return err
+	}
 
 	s.mu.Lock()
 	reset := payload.UploadTotal < s.lastUploadTotal || payload.DownloadTotal < s.lastDownloadTotal
@@ -137,7 +142,6 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 	if s.lastSampleMS > 0 && (nowMS < s.lastSampleMS || nowMS-s.lastSampleMS > 2*interval.Milliseconds()) {
 		meter.Gaps = 1
 	}
-	s.lastSampleMS = nowMS
 	if !reset {
 		meter.ControllerUp = payload.UploadTotal - s.lastUploadTotal
 		meter.ControllerDown = payload.DownloadTotal - s.lastDownloadTotal
@@ -146,22 +150,20 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		meter.Resets = 1
 		log.Printf("detected Mihomo counter reset, clearing in-memory baselines")
 	}
-	if reset || len(s.lastConnections) == 0 {
-		s.lastConnections = make(map[string]connectionCounters, len(payload.Connections))
+	remaining := replication.MaxMinuteBytes - used.LinkedUp - used.LinkedDown
+	if meter.ControllerUp > replication.MaxMinuteBytes-used.ControllerUp-used.ControllerDown-meter.ControllerDown {
+		s.mu.Unlock()
+		return errMeterLimit
 	}
-
-	s.lastUploadTotal = payload.UploadTotal
-	s.lastDownloadTotal = payload.DownloadTotal
 
 	var logs []trafficLog
 	for i, conn := range payload.Connections {
 		prev, hasPrev := s.lastConnections[conn.ID]
-		// 过滤直连也要推进基线，以免关闭过滤后补记已跳过的流量。
-		s.lastConnections[conn.ID] = conn.baseline()
+
 		uploadDelta := conn.Upload
 		downloadDelta := conn.Download
 
-		if hasPrev {
+		if hasPrev && !reset {
 			uploadDelta = conn.Upload - prev.Upload
 			downloadDelta = conn.Download - prev.Download
 		}
@@ -175,6 +177,11 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		if uploadDelta == 0 && downloadDelta == 0 {
 			continue
 		}
+		if uploadDelta > remaining || downloadDelta > remaining-uploadDelta {
+			s.mu.Unlock()
+			return errMeterLimit
+		}
+		remaining -= uploadDelta + downloadDelta
 		filtered := s.filterDirectTraffic && isDirectConnection(conn.Chains)
 		// 总量回退的这一帧仅沿用原排行语义，不能将重置前后的流量硬凑成差额。
 		if !reset {
@@ -219,6 +226,17 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		})
 	}
 
+	// 所有计数都通过检查后才推进基线，包括被过滤的连接。
+	s.lastSampleMS = nowMS
+	s.lastUploadTotal = payload.UploadTotal
+	s.lastDownloadTotal = payload.DownloadTotal
+	if reset || len(s.lastConnections) == 0 {
+		s.lastConnections = make(map[string]connectionCounters, len(payload.Connections))
+	}
+	for _, conn := range payload.Connections {
+		s.lastConnections[conn.ID] = conn.baseline()
+	}
+
 	// 已校验连接 ID 唯一。插入所有活跃连接后，只有基线更大时才需要查找已关闭的连接。
 	if len(s.lastConnections) > len(payload.Connections) {
 		activeIDs := make(map[string]struct{}, len(payload.Connections))
@@ -237,7 +255,6 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 	if s.meters == nil {
 		s.meters = make(map[int64]replication.Meter)
 	}
-	at := nowMS / minuteMS * minuteMS
 	total := s.meters[at]
 	total.Add(meter)
 	s.meters[at] = total
