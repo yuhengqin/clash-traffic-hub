@@ -39,6 +39,7 @@ type service struct {
 	clockOffsetMS          int64 // owned by the uploader
 	lastLoggedShiftMS      int64 // owned by the uploader
 	summaryWake            chan struct{}
+	maintenanceMu          sync.Mutex   // 串行执行 WAL 检查点和逐日补建，先于 trafficMu 获取。
 	trafficMu              sync.RWMutex // protects buffer-to-database transfers and summary reads
 	syncVer                int64        // protected by trafficMu
 	db                     *sql.DB

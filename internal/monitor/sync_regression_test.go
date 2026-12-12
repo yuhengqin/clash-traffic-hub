@@ -360,9 +360,10 @@ func TestHubResumesInterruptedRollupOnStart(t *testing.T) {
 	mustOK(t, err)
 	h := newTestServiceOnDB(db)
 	h.deviceID, h.hubMode = "hub", true
-	for i := 1; i <= 2; i++ {
-		bucket := syncTestBucket(now.UnixMilli()-int64(i)*summaryBucketSize, 15)
-		mustOK(t, h.ingestBuckets(context.Background(), replication.Batch{DeviceID: "mac", More: true, Buckets: []replication.Bucket{bucket}}, now.UnixMilli()))
+	midnight := now.UnixMilli() - summaryBucketSize
+	for _, device := range []string{"east", "west", "north"} {
+		rows := []replication.Bucket{syncTestBucket(midnight-minuteMS, 100), syncTestBucket(midnight, 30)}
+		mustOK(t, h.ingestBuckets(context.Background(), replication.Batch{DeviceID: device, More: true, Buckets: rows}, now.UnixMilli()))
 	}
 	mustOK(t, db.Close())
 	app, err := newApplication(cfg, path)
@@ -373,7 +374,7 @@ func TestHubResumesInterruptedRollupOnStart(t *testing.T) {
 	for {
 		var n, total int
 		mustOK(t, app.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&n, &total))
-		if n == 2 && total == 30 {
+		if n == 6 && total == 390 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -528,5 +529,60 @@ func TestReplayAfterIntermediateV3(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSummaryWorkerRetriesAfterSQLiteWriteConflict(t *testing.T) {
+	now := time.Now().UTC().Truncate(24 * time.Hour)
+	h := newSyncTestService(t, "hub", true, now)
+	h.summaryWake = make(chan struct{}, 1)
+	row := syncTestBucket(now.UnixMilli()-minuteMS, 15)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", More: true, Buckets: []replication.Bucket{row}}, now.UnixMilli()))
+	// 固定一个独立写事务，第二个连接能读到分钟，但暂时不能写汇总。
+	h.db.SetMaxOpenConns(2)
+	lock, err := h.db.Begin()
+	mustOK(t, err)
+	defer lock.Rollback()
+	_, err = lock.Exec("UPDATE devices SET display_name='pending' WHERE device_id='mac'")
+	mustOK(t, err)
+	_, err = h.db.Exec("PRAGMA busy_timeout=1")
+	mustOK(t, err)
+	attempts := make(chan struct{}, 2)
+	h.now = func() time.Time {
+		select {
+		case attempts <- struct{}{}:
+		default:
+		}
+		return now
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); h.runSummaryWorker(ctx) }()
+	defer func() { cancel(); <-done }()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-attempts:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("missing worker attempt %d", i+1)
+		}
+	}
+	rows, err := h.querySummaryAggregate("device", now.UnixMilli()-summaryBucketSize, now.UnixMilli()-1, true, "mac")
+	mustOK(t, err)
+	if len(rows) != 1 || rows[0].Upload != 15 {
+		t.Fatalf("fallback under lock: %+v", rows)
+	}
+	mustOK(t, lock.Rollback())
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var sum int
+		mustOK(t, h.db.QueryRow("SELECT COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&sum))
+		if sum == 15 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker stopped after conflict: total=%d", sum)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

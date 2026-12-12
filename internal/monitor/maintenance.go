@@ -35,7 +35,10 @@ func (s *service) maintainTraffic(now time.Time) {
 	}
 
 	if now.Sub(s.lastCheckpoint) >= walCheckpointInterval {
-		if _, err := s.db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+		s.maintenanceMu.Lock()
+		_, err := s.db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+		s.maintenanceMu.Unlock()
+		if err != nil {
 			log.Printf("wal checkpoint: %v", err)
 		} else {
 			s.lastCheckpoint = now
@@ -44,6 +47,8 @@ func (s *service) maintainTraffic(now time.Time) {
 }
 
 func (s *service) cleanupOldLogs(nowMS int64) error {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
 	s.trafficMu.Lock()
 	err := s.expireTraffic(nowMS)
 	s.trafficMu.Unlock()
@@ -127,16 +132,36 @@ func (s *service) runSummaryWorker(ctx context.Context) {
 		case <-s.summaryWake:
 		}
 		for ctx.Err() == nil {
-			// Let reads and other uploads proceed between days.
-			s.trafficMu.Lock()
-			built, err := storage.BackfillOneDay(ctx, s.db, s.currentTime().UnixMilli())
-			s.trafficMu.Unlock()
+			built, err := s.backfillNextDay(ctx)
 			if err != nil && ctx.Err() == nil {
 				log.Printf("补建日汇总失败，将在下次维护时重试：%v", err)
 			}
 			if !built {
 				break
 			}
+		}
+	}
+}
+
+// 每次重试都重新查找缺口并开启独立事务，不能沿用发生写冲突的读快照。
+// 只对 SQLite 临时锁冲突重试，最多 6 次，退避时释放两把锁。
+func (s *service) backfillNextDay(ctx context.Context) (bool, error) {
+	const retries = 6
+	for attempt := 0; ; attempt++ {
+		s.maintenanceMu.Lock()
+		s.trafficMu.Lock()
+		built, err := storage.BackfillOneDay(ctx, s.db, s.currentTime().UnixMilli())
+		s.trafficMu.Unlock()
+		s.maintenanceMu.Unlock()
+		if err == nil || attempt >= retries || !storage.IsBusyOrLocked(err) {
+			return built, err
+		}
+		timer := time.NewTimer(25 * time.Millisecond << attempt)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-timer.C:
 		}
 	}
 }

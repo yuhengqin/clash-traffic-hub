@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"traffic-monitor/internal/storage"
+
 	"fyne.io/systray"
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/windows"
@@ -451,7 +453,7 @@ func backupSQLiteDatabase(srcPath, dstPath string, timeout time.Duration) error 
 		done, stepErr := backup.Step(-1)
 		if stepErr != nil {
 			backupErr = stepErr
-			if !isSQLiteBusyOrLocked(stepErr) {
+			if !storage.IsBusyOrLocked(stepErr) {
 				break
 			}
 			if !time.Now().Before(deadline) {
@@ -479,14 +481,6 @@ func backupSQLiteDatabase(srcPath, dstPath string, timeout time.Duration) error 
 		return fmt.Errorf("copy database: %w", backupErr)
 	}
 	return nil
-}
-
-func isSQLiteBusyOrLocked(err error) bool {
-	var sqliteErr sqlite3.Error
-	if errors.As(err, &sqliteErr) {
-		return sqliteErr.Code == sqlite3.ErrBusy || sqliteErr.Code == sqlite3.ErrLocked
-	}
-	return false
 }
 
 func quickCheckSQLiteDatabase(path string) error {
