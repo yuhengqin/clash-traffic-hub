@@ -1,0 +1,60 @@
+<script setup lang="ts">
+import { computed } from "vue"
+import type { Point } from "../core/models.ts"
+import { formatBytes } from "../core/utils.ts"
+import { utcDate, known, bytes } from "../core/explore.ts"
+
+const props = defineProps<{ days: Point[] }>()
+defineEmits<{ inspect: [at: number] }>()
+const peak = computed(() => Math.max(1, ...props.days.map(bytes)))
+const weekday = (p: Point) => (new Date(p.timestamp).getUTCDay() + 6) % 7 + 1
+// 新近的一周排在顶部，每周内仍按周一到周日排列。
+const weeks = computed(() => {
+  const groups: Point[][] = []
+  for (const p of props.days) {
+    if (!groups.length || weekday(p) === 1) groups.push([])
+    groups[groups.length - 1].push(p)
+  }
+  return groups.reverse().flat()
+})
+function amount(p: Point) {
+  if (p.coverage === "expired") return "已过期"
+  if (!known(p)) return p.inexact ? "难以拆分" : "无采样"
+  return formatBytes(bytes(p)) + (p.coverage !== "observed" || p.inexact ? "*" : "")
+}
+</script>
+<template>
+  <section>
+    <h3>近八周流量 · UTC</h3>
+    <p class="muted">按设备统计，含今天已结束的分钟。最近一周在上方。颜色越深用量越高，星号表示数据不完整。短横线表示无采样，× 表示已过期。</p>
+    <div class="calendar">
+      <small v-for="d in '一二三四五六日'" :key="d">{{ d }}</small>
+      <button class="plain" v-for="p in weeks" :key="p.timestamp" :aria-label="utcDate(p.timestamp) + ' ' + amount(p)"
+        :disabled="p.coverage === 'expired'" :style="{ gridColumn: weekday(p), '--level': (Math.sqrt(bytes(p) / peak) * 32).toFixed(2) + '%' }"
+        @click="$emit('inspect', p.timestamp)">
+        <span>{{ utcDate(p.timestamp).slice(5).replace('-', '/') }}</span><strong :class="{ muted: !known(p) }">{{ p.coverage === 'expired' ? "×" : !known(p) && !p.inexact ? "—" : amount(p) }}</strong>
+      </button>
+    </div>
+  </section>
+</template>
+<style scoped>
+p { margin-block: 4px 12px; }
+.calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; text-align: center; }
+small { color: var(--muted); }
+button.plain {
+  display: flex; flex-direction: column; justify-content: space-between; gap: 5px; min-height: 58px;
+  border: 1px solid var(--line); padding: 6px 2px; font-size: 13px; background: color-mix(in srgb, var(--total) var(--level), var(--surface));
+}
+button:enabled:hover { border-color: var(--total); }
+button:disabled { color: var(--muted); background: var(--soft); }
+strong { font-weight: 560; }
+strong.muted { font-size: 12px; font-weight: 400; }
+@media(max-width: 600px) {
+  .calendar { gap: 3px; }
+  button.plain { font-size: 11px; border-radius: 5px; min-height: 66px; line-height: 1.35; padding-inline: 0; }
+}
+@media(max-width: 370px) {
+  .calendar { gap: 1px; }
+  button.plain { font-size: 10px; }
+}
+</style>

@@ -250,6 +250,14 @@ func TestAnalysisIgnoresInterruptionsInComparison(t *testing.T) {
 		}
 	}
 }
+func TestExploreExactHost(t *testing.T) {
+	s, _, err := parseExplore(`{"conditions":[{"field":"hostExact","values":["example.com"]}]}`)
+	mustOK(t, err)
+	if !s.filter.match(aggregatedEntry{Host: "example.com"}) || s.filter.match(aggregatedEntry{Host: "sub.example.com"}) {
+		t.Fatal(s)
+	}
+}
+
 func TestFixedCapacityRanking(t *testing.T) {
 	out := make([]int, 0, 20)
 	for i := 0; i < 10000; i++ {

@@ -77,11 +77,15 @@ func parseExplore(raw string) (pathSelector, string, error) {
 			selector.extra = append(selector.extra, c)
 			continue
 		}
-		col, err := dimensionColumn(c.Field)
+		column := c.Field
+		if column == "hostExact" {
+			column = "host"
+		}
+		col, err := dimensionColumn(column)
 		if err != nil || col == "device_id" {
 			return selector, "", invalid
 		}
-		selector.filter = append(selector.filter, pathTerm{column: col, values: c.Values, exclude: c.Exclude, suffix: col == "host"})
+		selector.filter = append(selector.filter, pathTerm{column: col, values: c.Values, exclude: c.Exclude, suffix: c.Field == "host"})
 	}
 	used := map[[2]string]bool{}
 	for _, g := range spec.Groups {
