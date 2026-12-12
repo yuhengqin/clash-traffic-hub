@@ -8,6 +8,7 @@ const os = require("node:os")
 const path = require("node:path")
 const { chromium } = require("playwright")
 const { checkDashboard } = require("./dashboard-smoke.cjs")
+const { checkAgentFlow } = require("./agent-flow.cjs")
 
 const minute = 60000
 const now = new Date()
@@ -880,6 +881,7 @@ async function main() {
     console.log("联合筛选、应用分组、日期下钻、趋势流向与洞察定位通过")
     await checkSubscriptions(browser, origin, lan)
     console.log("独立套餐、倍率、规则换版、来源分解与手机只读通过")
+    await checkAgentFlow(dir)
     await checkPlan(browser, origin, lan)
     console.log("套餐表单、保留确认、跨周期用量、LAN 只读和窄屏通过")
     console.log("跨层返回、撤销、慢响应、动效中断、减少动态和清除结果核对通过")

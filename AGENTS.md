@@ -18,7 +18,7 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 
 - 代码改动后运行全量 Go 测试。改动 HTTP、持久化、同步或自动切换时，在对应包补正常、失败和边界用例。涉及共享状态、后台任务或退出流程时，加跑 `go test -race ./...`。
 - 改动 JavaScript 后运行 `node --check web/app.js`。修改 `web/` 后执行 `npm run build` 并重新构建 Go 程序，用新二进制检查受影响的交互、桌面和手机布局。涉及权限或设备选择时，分别验证本机、局域网、全部设备和单设备视图。
-- 在非容器 macOS / Linux 上可用 `npm exec -- playwright install --only-shell chromium` 安装测试浏览器，`npm run test:dashboard` 会构建 Go 程序并在独立临时目录中启动测试 Hub，验证浏览器交互。
+- 在非容器 macOS / Linux 上可用 `npm exec -- playwright install --only-shell chromium` 安装测试浏览器，`npm run test:dashboard` 会构建 Go 程序并在独立临时目录中启动测试 Hub，验证浏览器交互、备份与隔离恢复。它还会启动独立模拟控制器和两台 Agent 进程，核对采集、上报、倍率计费及 Hub 重启后的读数。
 - 手动联调使用临时工作目录、独立端口和模拟数据。macOS / Linux 从工作目录读取 `data/`，Windows 从 EXE 旁读取，Docker 使用 `/data`。**禁止用现有数据库启动第二个采集器。** 检查启动环境，避免测试进程连接真实控制器或向实际 Hub 上报。
 - 仅改文档时，核对引用路径、章节锚点、命令、环境变量和默认值。涉及启动或部署的示例要说明成功的判据。
 
@@ -50,11 +50,12 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 
 - `retention` 的分钟、小时、日下界只前进。查询用 `selectRange` 分解不重叠区间，优先使用足够精确的最大粒度。按设备保留有效采样的分钟位图。趋势返回 `coverage`、`precision`、`noDetails` 和不可拆分边界 `inexact`。仅完整且不能定位到刻度的汇总使用 `archivedUpload`、`archivedDownload`。
 - `GET /api/devices` 提供账期边界和保留策略。`GET /api/traffic/plan?period=current|previous` 覆盖全部设备，未配置时返回 `null`。本机 `PUT /api/settings` 的 `plan` 包含 `quotaBytes`、`resetDay`、`timeZone` 和 `include`，省略保留原设置，显式 `null` 取消。保留设置为 `retentionDays`、`hourlyDays`、`dailyDays`，缩短需 `confirmShortening: true`。单项保留接口使用 `days` 表示分钟层。
-- 在包含基线历史的检出目录运行 `sh tests/benchmark.sh`。脚本将基线 `c46cb2b` 和当前提交导出至临时目录，分别向隔离 Hub 写入 62 天、两台设备、每分钟一条的模拟数据，执行维护和 VACUUM，核对 30 天主机排行与趋势总量，预热一次后报告四十轮均值与 P95。统计包括写入耗时和 SQLite 页大小，不含 WAL。不要使用真实数据库做基准。
+- 在包含基线历史的检出目录运行 `sh tests/benchmark.sh`。脚本将历史基线 `c46cb2b`、改造前的版本 5 提交 `378f9d2` 和当前提交导出至临时目录，分别向隔离 Hub 写入 62 天、两台设备、每分钟一条的模拟数据，执行维护和 VACUUM，核对 30 天主机排行与趋势总量，预热一次后报告四十轮均值与 P95。统计包括写入耗时和 SQLite 页大小，不含 WAL。不要使用真实数据库做基准。
 - `go test ./internal/monitor -run 'TestYearReplay|TestCrashAfterAcknowledgement' -count=1 -v` 在临时目录模拟全年稀疏流量、补传与确认后异常退出。可用 `CTH_REPLAY_SEED=42` 指定可复现序列。
 
 ## 修改与交付
 
+- 在测试目录使用内置 `verify-backup` 和 `restore-backup` 做离线验收。恢复只写新目录，保留上传代次和收据，重置中心标识、上游绑定与待执行的节点恢复任务。备份过程的 SQLite 复制与维护串行，采集不等待维护锁。禁止将副本、测试数据库或凭据提交至仓库。
 - 改动聚焦当前任务，复用现有包和响应模式。看板保持紧凑，优先用 HTML 和 CSS 解决布局问题。未经明确要求不引入额外生产依赖或更换前端构建工具。
 - 用户可见行为变化时同步更新 README。改动容器配置时一并核对 `.env.example`、`docker-compose.yml`、`Dockerfile` 和 Docker 指南。按用户可见结果组织提交，排除无关改动、凭据、数据库和真实流量记录。
 - 发布流程见 [build.yml](./.github/workflows/build.yml) 和 [release.yml](./.github/workflows/release.yml)。发布前同步更新 [看板页脚](./web/index.html) 和 [TestDashboardEntryPoint](./internal/monitor/dashboard_test.go) 中的版本号，确保两处都与带 `v` 前缀的 Git 标签一致。重新构建看板后运行 Go 测试。部署状态以目标实例为准，个人地址、凭据和机器快照不写入仓库。
