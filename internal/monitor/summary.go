@@ -89,25 +89,40 @@ func (q *trafficSnapshot) selectRange(ctx context.Context, start, end, first, bu
 }
 
 func (part segment) source() (string, []any) {
+	return part.sourceFor(false)
+}
+
+func (part segment) sourceFor(deviceTotals bool) (string, []any) {
 	args := []any{part.lo, part.hi}
 	if part.grain == minuteMS {
 		return "minutes WHERE bucket_start>=? AND bucket_start<?", args
 	}
-	return "rollups WHERE bucket_start>=? AND bucket_start<? AND grain=?", append(args, part.grain)
+	table := "rollups"
+	if deviceTotals {
+		table = "device_rollups"
+	}
+	return table + " WHERE bucket_start>=? AND bucket_start<? AND grain=?", append(args, part.grain)
 }
 
-// 先按路径 ID 合计，再还原名称。单维度排行只需查一次对应的字典列。
+// 设备选择和设备聚焦可以同时生效，保留两个条件才能正确处理选择冲突。
+func deviceOnlyFilter(filter string) bool {
+	return filter == "" || filter == "device_id = ?" || filter == "device_id = ? AND device_id = ?"
+}
+
+// 设备排行可直接累计。需要路径时先按路径 ID 合计，再还原名称。
 func (part segment) group(ctx context.Context, group, filter string, args []any, db *sql.Tx) ([]aggregatedData, error) {
-	source, bind := part.source()
-	fields := "device_id,path_id"
-	query := "SELECT " + fields + ",SUM(upload) upload,SUM(download) download,SUM(count) count FROM " + source
-	if filter == "device_id = ?" {
-		query += " AND " + filter
+	byDevice := deviceOnlyFilter(filter)
+	deviceTotals := group == "device_id" && byDevice
+	from, bind := part.sourceFor(deviceTotals)
+	if filter != "" && byDevice {
+		from += " AND " + filter
 		bind = append(bind, args...)
 		filter = ""
 	}
-	query += " GROUP BY " + fields
-	from := "(" + query + ") f"
+	if !deviceTotals {
+		from = "(SELECT device_id,path_id,SUM(upload) upload,SUM(download) download,SUM(count) count FROM " +
+			from + " GROUP BY device_id,path_id) f"
+	}
 	if filter != "" {
 		from += " JOIN attributes USING(path_id) WHERE " + filter
 		bind = append(bind, args...)

@@ -109,8 +109,9 @@ func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scop
 }
 
 func (q *trafficSnapshot) addTrend(ctx context.Context, part segment, filter string, args []any, points []trendPoint, start, first, bucket int64) error {
-	src, bind := part.source()
-	if filter != "" && filter != "device_id = ?" {
+	deviceTotals := deviceOnlyFilter(filter)
+	src, bind := part.sourceFor(deviceTotals)
+	if !deviceTotals {
 		src = "(SELECT * FROM " + src + ") JOIN attributes USING(path_id) WHERE " + filter
 	} else if filter != "" {
 		src += " AND " + filter

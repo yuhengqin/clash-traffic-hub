@@ -55,6 +55,9 @@ func initialize(db *sql.DB, deviceID string) error {
 			return err
 		}
 	}
+	if err := initDeviceRollups(tx); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`INSERT INTO devices(device_id, display_name) VALUES (?, ?)
 		ON CONFLICT(device_id) DO NOTHING`, deviceID, deviceID); err != nil {
 		return err
