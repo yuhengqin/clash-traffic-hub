@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watchEffect } from "vue"
 import {
-  NConfigProvider, buttonDark, checkboxDark, commonDark, dropdownDark, inputDark, popoverDark, zhCN,
+  NConfigProvider, buttonDark, checkboxDark, commonDark, dropdownDark, popoverDark, zhCN,
 } from "naive-ui"
 import { IconApps, IconDevices, IconFilter, IconRoute, IconWallet, IconWorld, IconX } from "@tabler/icons-vue"
 import { canUseLocalControls, deviceMissing, dimensions, isMultiDeviceMode, setDimension, state } from "./core/store.ts"
@@ -42,7 +42,7 @@ onUnmounted(() => system.removeEventListener("change", syncTheme))
 watchEffect(() => { document.documentElement.dataset.theme = dark.value ? "dark" : "light" })
 const darkTheme = {
   name: "dark", common: commonDark, Button: buttonDark, Checkbox: checkboxDark, Dropdown: dropdownDark,
-  Input: inputDark, Popover: popoverDark,
+  Popover: popoverDark,
 }
 const themeOverrides = computed(() => ({
   common: {
