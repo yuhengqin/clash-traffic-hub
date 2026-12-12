@@ -1,8 +1,11 @@
 package monitor
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"math"
+	"slices"
 	"time"
 
 	"traffic-monitor/internal/storage"
@@ -37,12 +40,21 @@ func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
 	bucketEnd := bucketStart + 60000
 	defer s.reads.invalidate(bucketStart / hourMS * hourMS)
 
+	if len(s.aggregateBuffer) == 0 && len(logs) > 0 {
+		s.aggregateBuffer = make(map[bucketKey]*aggregatedEntry, len(logs))
+	}
+	var lastChains []string
+	var chainsJSON string
 	for _, log := range logs {
-		chainsJSON, err := json.Marshal(sanitizeChains(log.Chains))
-		if err != nil {
-			return err
+		chains := sanitizeChains(log.Chains)
+		if !slices.Equal(chains, lastChains) {
+			raw, err := json.Marshal(chains)
+			if err != nil {
+				return err
+			}
+			lastChains, chainsJSON = chains, string(raw)
 		}
-		key := bucketKey{bucketStart, log.SourceIP, log.Host, log.DestinationIP, log.Process, log.Outbound, string(chainsJSON), defaultString(log.RuleGroup, unknownRuleGroup)}
+		key := bucketKey{bucketStart, log.SourceIP, log.Host, log.DestinationIP, log.Process, log.Outbound, chainsJSON, defaultString(log.RuleGroup, unknownRuleGroup)}
 
 		if entry, exists := s.aggregateBuffer[key]; exists {
 			entry.Upload += log.Upload
@@ -91,16 +103,30 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
 
-	buffer := s.snapshotAggregateEntries(shouldFlush)
+	// 整个事务持有 trafficMu，只需记下本次选中的键。提交前不修改缓冲。
+	var keys []bucketKey
+	earliest := int64(math.MaxInt64)
+	for key, entry := range s.aggregateBuffer {
+		if shouldFlush(entry) {
+			if keys == nil {
+				keys = make([]bucketKey, 0, len(s.aggregateBuffer))
+			}
+			keys = append(keys, key)
+			earliest = min(earliest, entry.BucketStart)
+		}
+	}
 	var idle []int64
 	for start := range s.observed {
 		if shouldFlush(&aggregatedEntry{BucketStart: start, BucketEnd: start + minuteMS}) {
 			idle = append(idle, start)
+			earliest = min(earliest, start)
 		}
 	}
-	if len(buffer) == 0 && len(idle) == 0 {
+	if len(keys) == 0 && len(idle) == 0 {
 		return nil
 	}
+	// 按主机顺序写入，后续同一批主机再出现时也能顺序访问路径、分钟和汇总。
+	slices.SortFunc(keys, func(a, b bucketKey) int { return cmp.Compare(a.host, b.host) })
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -113,7 +139,8 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 	}
 	deviceID := localDeviceID(s.deviceID)
 	version := s.syncVer
-	for _, entry := range buffer {
+	for _, key := range keys {
+		entry := s.aggregateBuffer[key]
 		version++
 		if err := writer.Add(storage.Row{Device: deviceID, Destination: entry.DestinationIP, Start: entry.BucketStart, Version: version, NeedsAck: s.uploadURL != "",
 			Path:   storage.Path{Source: entry.SourceIP, Host: entry.Host, Process: entry.Process, Outbound: entry.Outbound, Chains: entry.Chains, Rule: defaultString(entry.RuleGroup, unknownRuleGroup)},
@@ -143,23 +170,16 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 	}
 
 	s.syncVer = version
-	s.reads.invalidate(0)
+	s.reads.invalidate(earliest / hourMS * hourMS)
 	for _, start := range idle {
 		delete(s.observed, start)
 	}
-	for key := range buffer {
-		delete(s.aggregateBuffer, key)
-	}
-	return nil
-}
-
-// Call with trafficMu held so a read cannot count a bucket both in SQLite and in memory.
-func (s *service) snapshotAggregateEntries(shouldFlush func(*aggregatedEntry) bool) map[bucketKey]aggregatedEntry {
-	buffer := make(map[bucketKey]aggregatedEntry)
-	for key, entry := range s.aggregateBuffer {
-		if shouldFlush(entry) {
-			buffer[key] = *entry
+	if len(keys) == len(s.aggregateBuffer) {
+		clear(s.aggregateBuffer)
+	} else {
+		for _, key := range keys {
+			delete(s.aggregateBuffer, key)
 		}
 	}
-	return buffer
+	return nil
 }

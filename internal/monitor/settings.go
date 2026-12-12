@@ -155,7 +155,7 @@ func (s *service) setMihomoSettingsLocked(settings mihomoSettings) {
 		s.controllerGeneration++
 		clear(s.hostMinuteWindows)
 		s.lastAutoSwitchAt, s.lastAutoSwitchMin = 0, 0
-		s.lastConnections = make(map[string]connection)
+		s.lastConnections = make(map[string]connectionCounters)
 		s.collectorBaselineReady = false
 		s.samplingStatus = ""
 		s.lastUploadTotal = 0

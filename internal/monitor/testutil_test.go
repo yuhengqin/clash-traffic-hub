@@ -41,7 +41,7 @@ func newTestServiceOnDB(db *sql.DB) *service {
 		domainGroupingEnabled: loadDomainGroupingEnabled(db),
 		filterDirectTraffic:   loadFilterDirectTraffic(db),
 
-		lastConnections:   make(map[string]connection),
+		lastConnections:   make(map[string]connectionCounters),
 		aggregateBuffer:   make(map[bucketKey]*aggregatedEntry),
 		hostMinuteWindows: make(map[string]*hostTrafficWindow),
 	}

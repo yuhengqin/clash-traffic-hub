@@ -83,9 +83,9 @@ func (s *service) collectOnce(ctx context.Context) {
 		return
 	}
 	if !s.collectorBaselineReady {
-		s.lastConnections = make(map[string]connection, len(resp.Connections))
+		s.lastConnections = make(map[string]connectionCounters, len(resp.Connections))
 		for _, conn := range resp.Connections {
-			s.lastConnections[conn.ID] = conn
+			s.lastConnections[conn.ID] = conn.baseline()
 		}
 		s.lastUploadTotal = resp.UploadTotal
 		s.lastDownloadTotal = resp.DownloadTotal
@@ -113,26 +113,34 @@ func (s *service) currentTime() time.Time {
 	return time.Now()
 }
 
+// 后续采样只用计数器计算增量，基线不持有整份快照的元数据和代理链。
+type connectionCounters struct{ Upload, Download int64 }
+
+func (c connection) baseline() connectionCounters {
+	return connectionCounters{Upload: c.Upload, Download: c.Download}
+}
+
 func (s *service) processConnections(ctx context.Context, payload *connectionsResponse) error {
 	now := s.currentTime()
 	nowMS := now.UnixMilli()
 
 	s.mu.Lock()
-	if payload.UploadTotal < s.lastUploadTotal || payload.DownloadTotal < s.lastDownloadTotal {
+	reset := payload.UploadTotal < s.lastUploadTotal || payload.DownloadTotal < s.lastDownloadTotal
+	if reset {
 		log.Printf("detected Mihomo counter reset, clearing in-memory baselines")
-		s.lastConnections = make(map[string]connection)
+	}
+	if reset || len(s.lastConnections) == 0 {
+		s.lastConnections = make(map[string]connectionCounters, len(payload.Connections))
 	}
 
 	s.lastUploadTotal = payload.UploadTotal
 	s.lastDownloadTotal = payload.DownloadTotal
 
-	activeIDs := make(map[string]struct{}, len(payload.Connections))
-	logs := make([]trafficLog, 0, len(payload.Connections))
-
-	for _, conn := range payload.Connections {
-		activeIDs[conn.ID] = struct{}{}
-
+	var logs []trafficLog
+	for i, conn := range payload.Connections {
 		prev, hasPrev := s.lastConnections[conn.ID]
+		// 过滤直连也要推进基线，以免关闭过滤后补记已跳过的流量。
+		s.lastConnections[conn.ID] = conn.baseline()
 		uploadDelta := conn.Upload
 		downloadDelta := conn.Download
 
@@ -148,18 +156,14 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 			downloadDelta = conn.Download
 		}
 		if uploadDelta == 0 && downloadDelta == 0 {
-			s.lastConnections[conn.ID] = conn
 			continue
 		}
-
 		if s.filterDirectTraffic && isDirectConnection(conn.Chains) {
-			// Direct traffic is dropped from statistics while the filter is on.
-			// The baseline snapshot still advances so that turning the filter
-			// off later does not replay the skipped bytes as a single spike.
-			s.lastConnections[conn.ID] = conn
 			continue
 		}
-
+		if logs == nil {
+			logs = make([]trafficLog, 0, len(payload.Connections)-i)
+		}
 		logs = append(logs, trafficLog{
 			Timestamp:     nowMS,
 			SourceIP:      defaultString(conn.Metadata.SourceIP, "Inner"),
@@ -172,13 +176,18 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 			Upload:        uploadDelta,
 			Download:      downloadDelta,
 		})
-
-		s.lastConnections[conn.ID] = conn
 	}
 
-	for id := range s.lastConnections {
-		if _, ok := activeIDs[id]; !ok {
-			delete(s.lastConnections, id)
+	// 已校验连接 ID 唯一。插入所有活跃连接后，只有基线更大时才需要查找已关闭的连接。
+	if len(s.lastConnections) > len(payload.Connections) {
+		activeIDs := make(map[string]struct{}, len(payload.Connections))
+		for i := range payload.Connections {
+			activeIDs[payload.Connections[i].ID] = struct{}{}
+		}
+		for id := range s.lastConnections {
+			if _, ok := activeIDs[id]; !ok {
+				delete(s.lastConnections, id)
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -243,7 +252,7 @@ const directOutboundName = "DIRECT"
 
 func isDirectConnection(chains []string) bool {
 	for _, hop := range sanitizeChains(chains) {
-		if strings.EqualFold(strings.TrimSpace(hop), directOutboundName) {
+		if strings.EqualFold(hop, directOutboundName) {
 			return true
 		}
 	}
@@ -255,12 +264,23 @@ func sanitizeChains(chains []string) []string {
 		return []string{directOutboundName}
 	}
 
-	cleaned := make([]string, 0, len(chains))
-	for _, chain := range chains {
-		chain = strings.TrimSpace(chain)
-		if chain != "" {
-			cleaned = append(cleaned, chain)
+	// 调用方只读。常见的完整代理链可直接复用。
+	var cleaned []string
+	for i, chain := range chains {
+		hop := strings.TrimSpace(chain)
+		if cleaned == nil {
+			if hop != "" && hop == chain {
+				continue
+			}
+			cleaned = make([]string, i, len(chains))
+			copy(cleaned, chains[:i])
 		}
+		if hop != "" {
+			cleaned = append(cleaned, hop)
+		}
+	}
+	if cleaned == nil {
+		return chains
 	}
 	if len(cleaned) == 0 {
 		return []string{directOutboundName}

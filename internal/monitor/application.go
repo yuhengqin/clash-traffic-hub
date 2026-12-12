@@ -53,7 +53,7 @@ type service struct {
 	mihomoSettings         mihomoSettings
 	domainGroupingEnabled  bool
 	filterDirectTraffic    bool
-	lastConnections        map[string]connection
+	lastConnections        map[string]connectionCounters
 	collectorBaselineReady bool
 	samplingStatus         string // 最近一次本机采样结果，仅在 mu 下读写。
 	lastUploadTotal        int64
@@ -158,7 +158,7 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		domainGroupingEnabled: loadDomainGroupingEnabled(db),
 		filterDirectTraffic:   loadFilterDirectTraffic(db),
 
-		lastConnections:   make(map[string]connection),
+		lastConnections:   make(map[string]connectionCounters),
 		lastVacuum:        time.Now(),
 		aggregateBuffer:   make(map[bucketKey]*aggregatedEntry),
 		hostMinuteWindows: make(map[string]*hostTrafficWindow),

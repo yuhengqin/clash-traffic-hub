@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -202,45 +203,93 @@ func (s *service) fetchConnections(ctx context.Context, settings mihomoSettings)
 
 // 只有完整快照能更新基线。空数组表示连接全部关闭，缺失或 null 无法证明这一点。
 func decodeConnections(r io.Reader) (*connectionsResponse, error) {
-	var snapshot struct {
-		UploadTotal   *int64 `json:"uploadTotal"`
-		DownloadTotal *int64 `json:"downloadTotal"`
-		Connections   []struct {
-			connection
-			Upload   *int64 `json:"upload"`
-			Download *int64 `json:"download"`
-		} `json:"connections"`
-	}
 	decoder := json.NewDecoder(r)
-	if err := decoder.Decode(&snapshot); err != nil {
+	open, err := decoder.Token()
+	if err != nil {
 		return nil, err
 	}
-	if decoder.Decode(new(json.RawMessage)) != io.EOF {
+	if open != json.Delim('{') {
+		return nil, errors.New("连接快照必须是对象")
+	}
+
+	var upload, download *int64
+	var connections []connection
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		name, _ := key.(string)
+		switch {
+		case strings.EqualFold(name, "uploadTotal"):
+			err = decoder.Decode(&upload)
+		case strings.EqualFold(name, "downloadTotal"):
+			err = decoder.Decode(&download)
+		case strings.EqualFold(name, "connections"):
+			connections, err = decodeConnectionList(decoder)
+		default:
+			err = decoder.Decode(new(json.RawMessage))
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
 		return nil, errors.New("连接快照包含多余内容")
 	}
-	if snapshot.Connections == nil {
+	if connections == nil {
 		return nil, errors.New("缺少有效的 connections 数组")
 	}
-	valid := func(counter *int64) bool { return counter != nil && *counter >= 0 }
-	if !valid(snapshot.UploadTotal) || !valid(snapshot.DownloadTotal) {
+	if upload == nil || download == nil || *upload < 0 || *download < 0 {
 		return nil, errors.New("连接快照缺少有效的总流量计数")
 	}
-	payload := &connectionsResponse{
-		UploadTotal: *snapshot.UploadTotal, DownloadTotal: *snapshot.DownloadTotal,
-		Connections: make([]connection, len(snapshot.Connections)),
+	return &connectionsResponse{UploadTotal: *upload, DownloadTotal: *download, Connections: connections}, nil
+}
+
+// 逐条解码，不让 Decoder 缓存整个响应。校验完成前不向采集器交付部分结果。
+func decodeConnectionList(decoder *json.Decoder) ([]connection, error) {
+	open, err := decoder.Token()
+	if err != nil {
+		return nil, err
 	}
-	seen := make(map[string]struct{}, len(snapshot.Connections))
-	for i, row := range snapshot.Connections {
-		if strings.TrimSpace(row.ID) == "" || !valid(row.Upload) || !valid(row.Download) {
-			return nil, fmt.Errorf("第 %d 条连接缺少有效标识或流量计数", i+1)
+	if open != json.Delim('[') {
+		return nil, errors.New("缺少有效的 connections 数组")
+	}
+	type wireConnection struct {
+		connection
+		Upload   *int64 `json:"upload"`
+		Download *int64 `json:"download"`
+	}
+	list := make([]connection, 0)
+	var row wireConnection
+	for decoder.More() {
+		row = wireConnection{}
+		if err := decoder.Decode(&row); err != nil {
+			return nil, err
 		}
-		if _, exists := seen[row.ID]; exists {
+		if strings.TrimSpace(row.ID) == "" || row.Upload == nil || row.Download == nil || *row.Upload < 0 || *row.Download < 0 {
+			return nil, fmt.Errorf("第 %d 条连接缺少有效标识或流量计数", len(list)+1)
+		}
+		row.connection.Upload, row.connection.Download = *row.Upload, *row.Download
+		if len(list) == cap(list) {
+			// connection 较大，成倍扩容可减少大快照的重复拷贝。
+			list = slices.Grow(list, len(list)+1)
+		}
+		list = append(list, row.connection)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(list))
+	for i := range list {
+		id := list[i].ID
+		if _, exists := seen[id]; exists {
 			return nil, errors.New("连接快照包含重复标识")
 		}
-		seen[row.ID] = struct{}{}
-		conn := row.connection
-		conn.Upload, conn.Download = *row.Upload, *row.Download
-		payload.Connections[i] = conn
+		seen[id] = struct{}{}
 	}
-	return payload, nil
+	return list, nil
 }
