@@ -30,7 +30,7 @@ func TestAcknowledgementIdentityAndHeartbeat(t *testing.T) {
 	if err := b.Validate("center"); err != nil {
 		t.Fatal(err)
 	}
-	a := Ack{ProtocolVersion: ProtocolVersion, Epoch: b.Epoch, HubID: "right", OK: true}
+	a := Ack{Digest: b.Digest(), ProtocolVersion: ProtocolVersion, Epoch: b.Epoch, HubID: "right", OK: true}
 	if a.Confirms(b) {
 		t.Fatal("wrong Hub confirmed heartbeat")
 	}
@@ -69,7 +69,7 @@ func TestUploadEpochRequiresOriginalMinuteAndMatchingAck(t *testing.T) {
 	if err := b.Validate("hub"); err != nil {
 		t.Fatal(err)
 	}
-	a := Ack{ProtocolVersion: ProtocolVersion, OK: true, HubID: "hub", Accepted: 1}
+	a := Ack{Digest: b.Digest(), ProtocolVersion: ProtocolVersion, OK: true, HubID: "hub", Accepted: 1}
 	if a.Confirms(b) {
 		t.Fatal("confirmed different epoch")
 	}
@@ -80,5 +80,22 @@ func TestUploadEpochRequiresOriginalMinuteAndMatchingAck(t *testing.T) {
 	b.Epoch = "invalid"
 	if b.Validate("hub") == nil {
 		t.Fatal("accepted invalid epoch")
+	}
+}
+
+func TestSameSizeAckCannotConfirmDifferentCountersOrDevice(t *testing.T) {
+	b := Batch{ProtocolVersion: ProtocolVersion, Epoch: "0123456789abcdef0123456789abcdef", DeviceID: "mac", HubID: "hub", Buckets: []Bucket{{Upload: 1}}}
+	a := Ack{ProtocolVersion: ProtocolVersion, Epoch: b.Epoch, HubID: b.HubID, OK: true, Digest: b.Digest(), Accepted: 1}
+	if !a.Confirms(b) {
+		t.Fatal("matching batch rejected")
+	}
+	b.Buckets[0].Upload++
+	if a.Confirms(b) {
+		t.Fatal("stale acknowledgement accepted")
+	}
+	b.Buckets[0].Upload--
+	b.DeviceID = "other"
+	if a.Confirms(b) {
+		t.Fatal("other device accepted")
 	}
 }

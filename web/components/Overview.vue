@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed } from "vue"
 import { IconArrowDownLeft, IconArrowUpRight } from "@tabler/icons-vue"
-import { isPartialArchiveError } from "../core/api.ts"
 import {
-  state, metrics, expandToFullUTCDays, isMultiDeviceMode, setFocus, setMode, useArchiveSummary, zoomToWindow, canUseLocalControls, openSettings,
+  state, metrics, expandToFullUTCDays, setFocus, setMode, zoomToWindow, canUseLocalControls, openSettings,
 } from "../core/store.ts"
 import { changeWithUndo } from "../core/navigation.ts"
-import { formatBytes, formatDateTime, formatPercent } from "../core/utils.ts"
+import { formatBytes, formatPercent } from "../core/utils.ts"
+import Plan from "./Plan.vue"
 import Trend from "./Trend.vue"
 
 defineProps<{ dark: boolean }>()
@@ -23,9 +23,10 @@ const sampling = computed(() => {
   }
 })
 const waiting = computed(() => runtime.samplingStatus === "waiting" || runtime.samplingStatus === "baseline")
-const partial = computed(() => Object.values(runtime.errors).some(isPartialArchiveError))
-const detailArchive = computed(() => filters.mode === "detail" && metrics.value.hasArchived)
-const unavailable = computed(() => !metrics.value.plotPoints.length || (detailArchive.value && metrics.value.archivedOnly))
+const showGaps = computed(() => metrics.value.partial && !(runtime.usage?.coverage === "partial" &&
+  runtime.usage.start === filters.start && runtime.usage.end === filters.endExclusive && !analysis.focus && filters.device === "all"))
+const detailArchive = computed(() => filters.mode === "detail" && metrics.value.noDetails)
+const unavailable = computed(() => metrics.value.unavailable)
 const count = computed(() => {
   const region = analysis.focus ? "secondary" : "ranking"
   if (runtime.pending.has(region) || (runtime.errors[region] && !runtime.lastUpdated) ||
@@ -41,15 +42,13 @@ const kpis = computed(() => (["total", "upload", "download"] as const).map(key =
     ? formatPercent(value, metrics.value.total) : "" }
 }))
 const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endExclusive))
-function archive(dimension: "device" | "host") {
-  changeWithUndo(() => useArchiveSummary(dimension), "已切换到" + (dimension === "host" ? "主机" : "设备") + "汇总。")
-}
 </script>
 <template>
   <div v-if="sampling" class="notice arrive" :class="{ warning: !waiting }" role="status">
     <span>{{ sampling }}</span>
     <button v-if="!waiting" class="link" @click="openSettings(!settings.mihomo?.url)">{{ settings.mihomo?.url ? "检查设置" : "连接 Mihomo" }}</button>
   </div>
+  <Plan v-if="runtime.cycles" />
   <section class="kpis" aria-label="流量概览" :aria-busy="runtime.pending.size > 0">
     <div v-for="kpi in kpis" :key="kpi.key" :class="kpi.key">
       <span v-if="kpi.key === 'total'">总流量</span>
@@ -66,23 +65,18 @@ function archive(dimension: "device" | "host") {
       <strong id="countValue" class="value" :key="count" :class="{ placeholder: runtime.pending.has(analysis.focus ? 'secondary' : 'ranking') }">{{ count.split(" / ")[0] }} <small v-if="count.includes(' / ')">/ {{ count.split(" / ")[1] }} 台</small></strong>
     </div>
   </section>
-  <div v-if="partial" class="notice warning" role="status">
-    <span>早期记录只保留整日汇总。按完整 UTC 日期查看，将包含本地时间 {{ formatDateTime(fullDays.start) }} 至 {{ formatDateTime(fullDays.endExclusive - 1) }}。</span>
-    <button class="link" @click="zoomToWindow(fullDays.start, fullDays.endExclusive)">按整日查看</button>
+  <div v-if="metrics.inexact || metrics.expired || metrics.archivedBytes || detailArchive || showGaps" class="notice warning" role="status">
+    <span>
+      <template v-if="metrics.expired">有时段已超出保留期。</template>
+      <template v-if="metrics.inexact">边界处的历史汇总无法精确拆分，已排除对应时段。</template>
+      <template v-if="metrics.archivedBytes">{{ formatBytes(metrics.archivedBytes) }} 已计入合计，无法按图表刻度拆分。</template>
+      <template v-if="detailArchive">部分连接明细已过期，仍可查看排行和关联分布。</template>
+      <template v-if="showGaps && !metrics.expired">{{ unavailable ? '所选时段暂无可用采样。' : '仅统计已采样时段。' }}</template>
+    </span>
+    <button v-if="metrics.inexact" class="link" @click="zoomToWindow(fullDays.start, fullDays.endExclusive)">按完整 UTC 日查看</button>
+    <button v-if="detailArchive" class="link" @click="setMode('summary')">切换到汇总</button>
   </div>
-  <div v-else-if="detailArchive" class="notice warning" role="status">
-    <span>{{ metrics.archivedOnly ? "所选时段的明细已过期，无法在细节模式统计用量。" : "部分早期明细已过期，当前总量可能不完整。" }}</span>
-    <button v-if="analysis.dimension !== 'process'" class="link" @click="setMode('summary')">切换到汇总</button>
-    <template v-else>
-      <span>汇总不含应用。{{ isMultiDeviceMode() && filters.device !== 'all' ? '设备汇总将切回全部设备。' : '' }}</span>
-      <button class="link" @click="archive('host')">改用主机汇总</button>
-      <button v-if="isMultiDeviceMode()" class="link" @click="archive('device')">改用设备汇总</button>
-    </template>
-  </div>
-  <div v-else-if="metrics.archivedBytes" class="notice warning" role="status">
-    另有 {{ formatBytes(metrics.archivedBytes) }} 仅保留日汇总，已计入合计，未绘入走势。
-  </div>
-  <div v-if="missed && !detailArchive && !partial" class="notice" role="status">
+  <div v-if="missed && !detailArchive && !metrics.inexact" class="notice" role="status">
     所选时段没有当前聚焦项的记录。
     <button class="link" @click="changeWithUndo(() => setFocus(null), '已清除聚焦，恢复当前排行。')">清除聚焦</button>
   </div>

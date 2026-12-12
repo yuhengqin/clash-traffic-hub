@@ -2,7 +2,9 @@
 package replication
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -10,7 +12,7 @@ import (
 )
 
 const (
-	ProtocolVersion = 4
+	ProtocolVersion = 5
 	minuteMS        = int64(time.Minute / time.Millisecond)
 	BatchSize       = 500
 )
@@ -25,6 +27,7 @@ func NormalizeDeviceID(value string) string {
 }
 
 type Bucket struct {
+	ObservedOnly     bool   `json:"observedOnly,omitempty"`
 	BucketStart      int64  `json:"bucketStart"`
 	AgentBucketStart int64  `json:"agentBucketStart"`
 	BucketEnd        int64  `json:"bucketEnd"`
@@ -53,7 +56,19 @@ type Batch struct {
 	Buckets         []Bucket `json:"buckets"`
 }
 
+func (b Batch) Digest() string {
+	// 结构仅含整数、字符串、布尔和切片，序列化顺序固定。
+	data, err := json.Marshal(b)
+	if err != nil {
+		panic(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 type Ack struct {
+	Digest          string `json:"digest"`
+	Expired         int    `json:"expired"`
 	ProtocolVersion int    `json:"protocolVersion"`
 	Epoch           string `json:"epoch"`
 	HubID           string `json:"hubId"`
@@ -64,7 +79,7 @@ type Ack struct {
 }
 
 func (a Ack) Confirms(batch Batch) bool {
-	return a.OK && a.ProtocolVersion == ProtocolVersion && batch.ProtocolVersion == ProtocolVersion &&
+	return a.OK && a.Digest == batch.Digest() && a.Expired >= 0 && a.Expired <= len(batch.Buckets) && a.ProtocolVersion == ProtocolVersion && batch.ProtocolVersion == ProtocolVersion &&
 		a.Epoch != "" && a.Epoch == batch.Epoch && a.HubID != "" && a.HubID == batch.HubID && a.Accepted == len(batch.Buckets)
 }
 
@@ -98,7 +113,7 @@ func (b Batch) Validate(local string) error {
 		if row.BucketStart <= 0 || row.BucketStart > math.MaxInt64-24*60*minuteMS ||
 			row.BucketEnd != row.BucketStart+minuteMS || row.Upload < 0 || row.Download < 0 || row.Count < 0 ||
 			row.AgentBucketStart <= 0 || row.AgentBucketStart%minuteMS != 0 || row.BucketStart%minuteMS != 0 ||
-			strings.TrimSpace(row.RuleGroup) == "" {
+			strings.TrimSpace(row.RuleGroup) == "" || row.ObservedOnly && (row.Upload != 0 || row.Download != 0 || row.Count != 0) {
 			return errors.New("invalid traffic bucket")
 		}
 	}

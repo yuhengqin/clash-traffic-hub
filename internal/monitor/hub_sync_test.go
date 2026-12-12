@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"traffic-monitor/internal/replication"
-	"traffic-monitor/internal/storage"
 )
 
 func TestHubConfigEnvironment(t *testing.T) {
@@ -266,11 +265,7 @@ func TestLateHistoricalIngestRebuildsSummary(t *testing.T) {
 	hub := newSyncTestService(t, "lenovo", true, now)
 	handler := hub.routes()
 	start := now.Add(-48 * time.Hour).UnixMilli()
-	if _, err := hub.db.Exec(`INSERT INTO traffic_aggregated
-		(device_id, bucket_start, bucket_end, source_ip, host, process, outbound, upload, download, count)
-		VALUES ('lenovo', ?, ?, '192.168.0.10', 'example.com', 'curl', 'proxy', 2, 0, 1)`, start, start+minuteMS); err != nil {
-		t.Fatal(err)
-	}
+	insertTestAggregates(t, hub.db, []aggregatedEntry{{DeviceID: "lenovo", BucketStart: start, SourceIP: "192.168.0.10", Host: "example.com", Process: "curl", Outbound: "proxy", Upload: 2, Count: 1}})
 	for _, upload := range []int64{10, 20} {
 		readSyncResponse[replication.Ack](t, syncTestRequest(t, handler, "POST", "/api/ingest/buckets",
 			syncTestBatch(t, hub, "mac", syncTestBucket(start, upload))))
@@ -348,7 +343,7 @@ func TestLateIngestPreservesRetainedSummary(t *testing.T) {
 		}
 	}
 
-	path := fmt.Sprintf("/api/traffic/aggregate?summary=1&dimension=sourceIP&device=mac&start=%d&end=%d", start, start+2*minuteMS)
+	path := fmt.Sprintf("/api/traffic/aggregate?summary=1&dimension=sourceIP&device=mac&start=%d&end=%d", start/summaryBucketSize*summaryBucketSize, (start/summaryBucketSize+1)*summaryBucketSize-1)
 	rows := readSyncResponse[[]aggregatedData](t, syncTestRequest(t, handler, "GET", path, nil))
 	if len(rows) != 1 || rows[0].Upload != 20 {
 		t.Fatalf("late batch lost retained traffic: %+v", rows)
@@ -429,7 +424,7 @@ func TestHubBuildsDailySummaryWithoutMihomo(t *testing.T) {
 	hub.now = func() time.Time { return now.Add(time.Minute) }
 	hub.collectOnce(context.Background())
 	var upload int64
-	if err := hub.db.QueryRow(`SELECT upload FROM traffic_summary WHERE device_id = 'mac' AND dimension = 'total'`).
+	if err := hub.db.QueryRow(`SELECT upload FROM rollups WHERE device_id = 'mac' AND grain=86400000`).
 		Scan(&upload); err != nil || upload != 10 {
 		t.Fatalf("rollup without a collector: %d (%v)", upload, err)
 	}
@@ -668,35 +663,22 @@ func TestDashboardDoesNotInventMinutesForExpiredTraffic(t *testing.T) {
 	s := newSyncTestService(t, "lenovo", true, time.UnixMilli(day+40*summaryBucketSize))
 	h := s.routes()
 	readSyncResponse[replication.Ack](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", syncTestBatch(t, s, "mac", syncTestBucket(day, 13), syncTestBucket(day+minuteMS, 3))))
-	mustOK(t, storage.BackfillSummary(s.db, s.currentTime().UnixMilli()))
-	if _, err := s.db.Exec(`DELETE FROM traffic_aggregated WHERE device_id='mac' AND bucket_start=?`, day); err != nil {
-		t.Fatal(err)
-	}
-	get := func(path string, start, end int64) *httptest.ResponseRecorder {
-		return syncTestRequest(t, h, "GET", fmt.Sprintf("/api/traffic/%s&start=%d&end=%d", path, start, end-1), nil)
-	}
-	end := day + summaryBucketSize
-	for _, path := range []string{"aggregate?dimension=device", "trend?bucket=86400000", "substats?dimension=device&label=mac"} {
-		if rec := get(path+"&summary=1", day+minuteMS, end); rec.Code != 400 {
-			t.Errorf("cannot split an archived day: %s got %d", path, rec.Code)
-		}
-		if rec := get(path+"&summary=1&device=lenovo", day+minuteMS, end); rec.Code != 200 {
-			t.Errorf("unrelated device was blocked: %s got %d", path, rec.Code)
-		}
-	}
-	detail := readSyncResponse[[]trendPoint](t, get("trend?bucket=86400000", day, end))
-	if len(detail) != 1 || !detail[0].Archived || detail[0].Upload != 3 {
-		t.Errorf("expected retained minutes with notice: %+v", detail)
-	}
-	for _, path := range []string{"trend?bucket=86400000&utcOffset=480", "trend?bucket=3600000&dimension=outbound&label=proxy"} {
-		points := readSyncResponse[[]trendPoint](t, get(path+"&summary=1", day, end))
+	mustOK(t, s.expireTraffic(s.currentTime().UnixMilli()))
+	for _, tc := range []struct {
+		start, bucket, offset int64
+		want                  int64
+		missing, archived     bool
+	}{
+		{day + minuteMS, summaryBucketSize, 0, 0, true, true},
+		{day, summaryBucketSize, 480, 16, false, true},
+		{day, hourMS, 0, 16, false, true},
+		{day, summaryBucketSize, 0, 16, false, false},
+	} {
+		path := fmt.Sprintf("/api/traffic/trend?start=%d&end=%d&bucket=%d&utcOffset=%d&summary=1", tc.start, day+summaryBucketSize-1, tc.bucket, tc.offset)
+		points := readSyncResponse[[]trendPoint](t, syncTestRequest(t, h, "GET", path, nil))
 		p := points[0]
-		if !p.Archived || p.Upload != 16 || p.Download != 32 || p.ArchivedUpload != 13 || p.ArchivedDownload != 26 {
-			t.Errorf("rollup-only portion must be identifiable: %+v", p)
+		if p.Upload != tc.want || p.Inexact != tc.missing || p.Archived != tc.archived || !p.NoDetails || p.Precision != "day" || (tc.archived && p.ArchivedUpload != tc.want) {
+			t.Errorf("%s: %+v", path, p)
 		}
-	}
-	daily := readSyncResponse[[]trendPoint](t, get("trend?bucket=86400000&summary=1", day, end))
-	if len(daily) != 1 || daily[0].Upload != 16 || daily[0].Archived {
-		t.Errorf("expected exact UTC rollup: %+v", daily)
 	}
 }

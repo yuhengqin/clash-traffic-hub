@@ -17,8 +17,8 @@ const (
 	defaultPollInterval    = 15 * time.Second
 	aggregateFlushInterval = 10 * time.Minute
 	summaryBucketSize      = int64(24 * time.Hour / time.Millisecond)
-	summaryBuildInterval   = 10 * time.Minute
-	defaultRetentionDays   = 30
+	hourMS                 = 60 * minuteMS
+	defaultRetentionDays   = 7
 	// Keep the WAL file bounded between hourly TRUNCATE checkpoints; with high
 	// write volume (per-connection deltas) the WAL can otherwise grow
 	// to hundreds of MB, which slows every read that must merge it.

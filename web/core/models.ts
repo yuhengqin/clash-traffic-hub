@@ -1,12 +1,12 @@
 export type Dimension = "device" | "process" | "host" | "outbound" | "rule"
 export type Mode = "detail" | "summary"
-export type Preset = "1h" | "today" | "yesterday" | "3d" | "7d" | "15d" | "30d" | "summaryMax"
+export type Preset = "current" | "previous" | "1h" | "today" | "yesterday" | "3d" | "7d" | "15d" | "30d" | "summaryMax"
 export type Range = Preset | "custom"
 export type Series = "total" | "upload" | "download"
 export interface Bounds { start: number; endExclusive: number }
 export interface Filters extends Bounds { device: string; range: Range; mode: Mode }
 export interface Analysis { dimension: Dimension; focus: string | null; secondary: string | null }
-export interface ListState { search: string; sort: Series; order: "asc" | "desc"; page: number }
+export interface ListState { expanded?: boolean; search: string; sort: Series; order: "asc" | "desc"; page: number }
 export interface Lists { primary: ListState; secondary: ListState; detail: { page: number } }
 export type OriginalRange = (Bounds & { range: Range }) | null
 export interface Navigation {
@@ -27,7 +27,15 @@ export interface Device {
   lastBucketEnd: number
   status: string
 }
+export interface Plan { quotaBytes: number; resetDay: number; timeZone: string; include: string[] }
+export interface Cycles { previous: number; current: number; next: number; zone: string }
+export interface Usage { start: number; end: number; quotaBytes: number; usedBytes: number; zone: string; coverage: string; inexact: boolean }
 export interface Catalog {
+  minuteStart: number
+  hourStart: number
+  cycles?: Cycles
+  hourlyDays: number
+  dailyDays: number
   samplingStatus?: "unconfigured" | "waiting" | "baseline" | "active" | "denied" | "failed"
   localDeviceId: string
   localControls: boolean
@@ -37,6 +45,10 @@ export interface Catalog {
   retentionDays: number
 }
 export interface Settings {
+  hourlyDays: number
+  dailyDays: number
+  plan: Plan | null
+  confirmShortening?: boolean
   mihomo: { url: string; secret: string }
   domainGroupingEnabled: boolean
   filterDirectTraffic: boolean
@@ -45,6 +57,10 @@ export interface Settings {
 export interface Traffic { upload: number; download: number; total: number }
 export interface Ranking extends Traffic { label: string }
 export interface Point {
+  coverage?: "observed" | "partial" | "unobserved" | "expired" | "future"
+  precision?: "minute" | "hour" | "day"
+  noDetails?: boolean
+  inexact?: boolean
   timestamp: number
   upload: number
   download: number

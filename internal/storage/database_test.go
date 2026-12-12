@@ -49,7 +49,7 @@ func TestHubIDStableAcrossRestarts(t *testing.T) {
 }
 
 func TestRejectExistingOldDatabaseWithoutWrites(t *testing.T) {
-	for _, version := range []int{0, 1, 2, 3} {
+	for _, version := range []int{0, 1, 2, 3, 4} {
 		t.Run(strconv.Itoa(version), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "old.db")
 			db, err := sql.Open("sqlite3", path)
@@ -62,11 +62,9 @@ func TestRejectExistingOldDatabaseWithoutWrites(t *testing.T) {
 				PRAGMA user_version=` + strconv.Itoa(version)); err != nil {
 				t.Fatal(err)
 			}
-			for _, open := range []func(string, string) (*sql.DB, error){Open, OpenHub} {
-				if opened, err := open(path, "mac"); err == nil {
-					opened.Close()
-					t.Fatal("accepted old traffic database")
-				}
+			if opened, err := Open(path, "mac"); err == nil {
+				opened.Close()
+				t.Fatal("accepted old traffic database")
 			}
 			var gotVersion, tables, upload int
 			var mode string

@@ -227,22 +227,15 @@ func TestFirstBindingWithPartialHubAndExactBatches(t *testing.T) {
 	mustOK(t, err)
 	connectSyncTestAgent(t, a, h.routes())
 	mustOK(t, a.syncOnce(ctx))
-	for completed := 0; completed <= 2; completed++ {
-		var days, total int
-		mustOK(t, h.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&days, &total))
-		if days != completed || total != completed*replication.BatchSize {
-			t.Fatalf("after %d background steps: days=%d total=%d", completed, days, total)
-		}
-		rows, err := h.querySummaryAggregate("device", now.UnixMilli()-2*summaryBucketSize, now.UnixMilli()-1, true, "mac")
-		mustOK(t, err)
-		if len(rows) != 1 || rows[0].Upload != 2*replication.BatchSize {
-			t.Fatalf("after %d background steps: %+v", completed, rows)
-		}
-		more, err := storage.BackfillOneDay(ctx, h.db, now.UnixMilli())
-		mustOK(t, err)
-		if more != (completed < 2) {
-			t.Fatalf("backfill result %v after %d steps", more, completed)
-		}
+	rows, err := h.queryAggregate("device", now.UnixMilli()-2*summaryBucketSize, now.UnixMilli()-1, true, "mac")
+	mustOK(t, err)
+	if len(rows) != 1 || rows[0].Upload != 2*replication.BatchSize {
+		t.Fatalf("exact batches: %+v", rows)
+	}
+	var n int
+	mustOK(t, h.db.QueryRow("SELECT COUNT(*) FROM rollups WHERE grain=86400000").Scan(&n))
+	if n != 2*replication.BatchSize {
+		t.Fatalf("committed paths: %d", n)
 	}
 }
 
@@ -257,11 +250,11 @@ func TestPollingLimits(t *testing.T) {
 	}
 }
 
-func TestHubResumesInterruptedRollupOnStart(t *testing.T) {
+func TestHubRetainsInterruptedBatchRollupsOnStart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hub.db")
 	cfg := config{HubMode: true, DeviceID: "hub", ListenAddr: "127.0.0.1:0"}
 	now := time.Now().UTC().Truncate(24 * time.Hour)
-	db, err := storage.OpenHub(path, cfg.DeviceID)
+	db, err := storage.Open(path, cfg.DeviceID)
 	mustOK(t, err)
 	h := newTestServiceOnDB(db)
 	h.deviceID, h.hubMode = "hub", true
@@ -280,7 +273,7 @@ func TestHubResumesInterruptedRollupOnStart(t *testing.T) {
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		var n, total int
-		mustOK(t, app.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&n, &total))
+		mustOK(t, app.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(upload),0) FROM rollups WHERE grain=86400000").Scan(&n, &total))
 		if n == 6 && total == 390 {
 			break
 		}
@@ -350,7 +343,7 @@ func TestClearedAgentWaitsForCompatibleHub(t *testing.T) {
 	}
 }
 
-func TestQueuedIngestInvalidatesSummaryBuiltAcrossMidnight(t *testing.T) {
+func TestQueuedIngestAdjustsSummaryAcrossMidnight(t *testing.T) {
 	ctx := context.Background()
 	midnight := time.Now().UTC().Truncate(24 * time.Hour)
 	h := newSyncTestService(t, "hub", true, midnight)
@@ -358,71 +351,43 @@ func TestQueuedIngestInvalidatesSummaryBuiltAcrossMidnight(t *testing.T) {
 	batch := syncTestBatch(t, h, "mac", b)
 	received := midnight.Add(-time.Second).UnixMilli()
 	mustOK(t, h.ingestBuckets(ctx, batch, received))
-	mustOK(t, storage.BackfillSummary(h.db, midnight.UnixMilli()))
 	// 请求时间早于午夜，等待写锁期间上个 UTC 日已完成汇总。
 	batch.Buckets[0].Upload = 15
 	mustOK(t, h.ingestBuckets(ctx, batch, received))
-	rows, err := h.querySummaryAggregate("device", midnight.UnixMilli()-summaryBucketSize, midnight.UnixMilli()-1, true, "mac")
+	rows, err := h.queryAggregate("device", midnight.UnixMilli()-summaryBucketSize, midnight.UnixMilli()-1, true, "mac")
 	mustOK(t, err)
 	if len(rows) != 1 || rows[0].Upload != 15 {
 		t.Fatalf("stale rollup: %+v", rows)
 	}
 }
 
-func TestSummaryWorkerRetriesAfterSQLiteWriteConflict(t *testing.T) {
-	now := time.Now().UTC().Truncate(24 * time.Hour)
+func TestRollupFailureDoesNotAcknowledgeOrPersistReceipts(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
 	h := newSyncTestService(t, "hub", true, now)
-	h.summaryWake = make(chan struct{}, 1)
-	row := syncTestBucket(now.UnixMilli()-minuteMS, 15)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	batch := syncTestBatch(t, h, "mac", row)
-	batch.More = true
-	mustOK(t, h.ingestBuckets(ctx, batch, now.UnixMilli()))
-	// 固定一个独立写事务，第二个连接能读到分钟，但暂时不能写汇总。
-	h.db.SetMaxOpenConns(2)
-	lock, err := h.db.Begin()
+	b := syncTestBatch(t, h, "mac", syncTestBucket(now.UnixMilli(), 11))
+	_, err := h.db.Exec("CREATE TRIGGER reject_rollup BEFORE INSERT ON rollups WHEN NEW.grain=3600000 BEGIN SELECT RAISE(ABORT,'busy'); END")
 	mustOK(t, err)
-	defer lock.Rollback()
-	_, err = lock.Exec("UPDATE devices SET display_name='pending' WHERE device_id='mac'")
-	mustOK(t, err)
-	_, err = h.db.Exec("PRAGMA busy_timeout=1")
-	mustOK(t, err)
-	attempts := make(chan struct{}, 2)
-	h.now = func() time.Time {
-		select {
-		case attempts <- struct{}{}:
-		default:
-		}
-		return now
+	if got := syncTestRequest(t, h.routes(), "POST", "/api/ingest/buckets", b); got.Code != 500 {
+		t.Fatal(got.Code)
 	}
-	done := make(chan struct{})
-	go func() { defer close(done); h.runSummaryWorker(ctx) }()
-	defer func() { cancel(); <-done }()
+	for _, table := range []string{"rollups", "minutes", "agent_minutes", "observations", "receipts"} {
+		var n int
+		mustOK(t, h.db.QueryRow("SELECT COUNT(*) FROM "+table).Scan(&n))
+		if n != 0 {
+			t.Fatalf("partial commit in %s", table)
+		}
+	}
+	_, err = h.db.Exec("DROP TRIGGER reject_rollup")
+	mustOK(t, err)
 	for i := 0; i < 2; i++ {
-		select {
-		case <-attempts:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("missing worker attempt %d", i+1)
+		if !readSyncResponse[replication.Ack](t, syncTestRequest(t, h.routes(), "POST", "/api/ingest/buckets", b)).Confirms(b) {
+			t.Fatal("retry not acknowledged")
 		}
 	}
-	rows, err := h.querySummaryAggregate("device", now.UnixMilli()-summaryBucketSize, now.UnixMilli()-1, true, "mac")
-	mustOK(t, err)
-	if len(rows) != 1 || rows[0].Upload != 15 {
-		t.Fatalf("fallback under lock: %+v", rows)
-	}
-	mustOK(t, lock.Rollback())
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		var sum int
-		mustOK(t, h.db.QueryRow("SELECT COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&sum))
-		if sum == 15 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("worker stopped after conflict: total=%d", sum)
-		}
-		time.Sleep(10 * time.Millisecond)
+	var sum int
+	mustOK(t, h.db.QueryRow("SELECT SUM(upload) FROM rollups WHERE grain=86400000").Scan(&sum))
+	if sum != 11 {
+		t.Fatal(sum)
 	}
 }
 
@@ -471,7 +436,7 @@ func TestCollidingMinutesAndRulesAfterReopen(t *testing.T) {
 	a.AgentBucketStart = start - minuteMS
 	a.RuleGroup, b.RuleGroup, c.RuleGroup = "A", "A", "B"
 	for i := 0; i < 2; i++ {
-		db, err := storage.OpenHub(path, "hub")
+		db, err := storage.Open(path, "hub")
 		mustOK(t, err)
 		h := newTestServiceOnDB(db)
 		h.deviceID, h.hubMode = "hub", true
@@ -484,7 +449,6 @@ func TestCollidingMinutesAndRulesAfterReopen(t *testing.T) {
 		}
 		if i == 0 {
 			post(a, b)
-			mustOK(t, storage.BackfillSummary(db, now.UnixMilli()))
 			post(c)
 		}
 		// 重试的偏移跨过 UTC 午夜，旧累计值晚到，另一个规则仍在同一落点。
@@ -495,12 +459,11 @@ func TestCollidingMinutesAndRulesAfterReopen(t *testing.T) {
 			row.BucketEnd += minuteMS
 		}
 		post(c, b, a, stale, c)
-		mustOK(t, storage.BackfillSummary(db, now.UnixMilli()))
 		var rows, origins, upload, download, samples, daily, ruleA int
 		mustOK(t, db.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT agent_minute_id), SUM(upload), SUM(download), SUM(count)
 			FROM traffic_aggregated WHERE bucket_start=?`, start).Scan(&rows, &origins, &upload, &download, &samples))
-		mustOK(t, db.QueryRow(`SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'`).Scan(&daily))
-		mustOK(t, db.QueryRow(`SELECT SUM(upload) FROM traffic_summary WHERE dimension='rule' AND label='A'`).Scan(&ruleA))
+		mustOK(t, db.QueryRow(`SELECT SUM(upload) FROM rollups WHERE grain=86400000`).Scan(&daily))
+		mustOK(t, db.QueryRow(`SELECT SUM(upload) FROM rollups JOIN attributes USING(path_id) WHERE grain=86400000 AND rule_group='A'`).Scan(&ruleA))
 		mustOK(t, db.Close())
 		if rows != 3 || origins != 2 || upload != 120 || download != 240 || samples != 6 || daily != 120 || ruleA != 100 {
 			t.Fatalf("round %d: rows=%d origins=%d up=%d down=%d count=%d daily=%d A=%d", i, rows, origins, upload, download, samples, daily, ruleA)
@@ -562,10 +525,9 @@ func TestAgentClearWithPendingAckAndOfflineRestart(t *testing.T) {
 		t.Fatalf("unexpected cursor %d", cursor)
 	}
 	for svc, want := range map[*service]int{a: 25, h: 125} {
-		mustOK(t, storage.BackfillSummary(svc.db, now.UnixMilli()))
 		var up, daily int
 		mustOK(t, svc.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&up))
-		mustOK(t, svc.db.QueryRow("SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'").Scan(&daily))
+		mustOK(t, svc.db.QueryRow("SELECT SUM(upload) FROM rollups WHERE grain=86400000").Scan(&daily))
 		if up != want || daily != want {
 			t.Fatalf("%s: up=%d daily=%d want=%d", svc.deviceID, up, daily, want)
 		}

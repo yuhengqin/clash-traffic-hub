@@ -22,12 +22,7 @@ func (s *service) handleAggregate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	raw := r.URL.Query().Get("raw") == "1"
-	var data []aggregatedData
-	if r.URL.Query().Get("summary") == "1" {
-		data, err = s.querySummaryAggregate(dimension, start, end, raw, device)
-	} else {
-		data, err = s.queryAggregate(dimension, start, end, raw, device)
-	}
+	data, err := s.queryAggregate(dimension, start, end, raw, device)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -213,7 +208,7 @@ func (s *service) handleTrend(w http.ResponseWriter, r *http.Request) {
 	scope.offset = offset * minuteMS
 	data, err := s.queryTrend(start, end, bucket, scope, device)
 	if err != nil {
-		if errors.Is(err, errPartialArchive) {
+		if errors.Is(err, errRange) {
 			writeError(w, http.StatusBadRequest, err)
 		} else {
 			writeError(w, http.StatusInternalServerError, err)
@@ -275,11 +270,10 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM traffic_aggregated;
-		DELETE FROM traffic_summary;
-		DELETE FROM agent_minutes;
-		DELETE FROM app_settings WHERE key='aggregate_expired_before';
-		UPDATE devices SET last_upload_at=0, last_bucket_end=0;
+	if _, err := tx.Exec(`DELETE FROM minutes; DELETE FROM idle_uploads; DELETE FROM observations;
+ DELETE FROM rollups; DELETE FROM receipts; DELETE FROM agent_minutes; DELETE FROM retired;
+ DELETE FROM paths; DELETE FROM labels;
+ UPDATE devices SET last_upload_at=0, last_bucket_end=0;
 		UPDATE app_settings SET value=lower(hex(randomblob(16))) WHERE key='upload_epoch'`); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -291,6 +285,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 	// 保留连接基线和单调递增的同步版本，清除前在途的确认不会跳过新分钟。
 	clear(s.aggregateBuffer)
+	clear(s.observed)
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

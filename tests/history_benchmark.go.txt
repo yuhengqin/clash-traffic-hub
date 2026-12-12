@@ -1,0 +1,80 @@
+package monitor
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+	"traffic-monitor/internal/replication"
+	"traffic-monitor/internal/storage"
+)
+
+// Same Hub workload on both revisions. No HTTP, collector or production databases.
+func TestHistoryBenchmark(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "fixture.db"), "hub")
+	mustOK(t, err)
+	defer db.Close()
+	s := newTestServiceOnDB(db)
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	s.hubMode, s.deviceID, s.now, s.lastVacuum = true, "hub", func() time.Time { return now }, time.Now()
+	const days = 62
+	end := now.UnixMilli()
+	started := time.Now()
+	var want int64
+	for day := days; day > 0; day-- {
+		for _, id := range []string{"mac", "win"} {
+			var batch []replication.Bucket
+			for i := 0; i < 1440; i++ {
+				b := syncTestBucket(end-int64(day)*summaryBucketSize+int64(i)*minuteMS, int64(1+i%128))
+				b.Host = fmt.Sprintf("cdn%02d.example.org", i%32)
+				b.Process = fmt.Sprintf("App%d", i%8)
+				b.Chains = `["proxy","auto"]`
+				batch = append(batch, b)
+				if day <= 30 {
+					want += b.Upload
+				}
+				if len(batch) == 500 || i == 1439 {
+					mustOK(t, s.ingestBuckets(context.Background(), syncTestBatch(t, s, id, batch...), end))
+					batch = nil
+				}
+			}
+		}
+	}
+	s.maintainTraffic(now)
+	_, err = db.Exec("VACUUM")
+	mustOK(t, err)
+	var size int64
+	mustOK(t, db.QueryRow("SELECT page_count*page_size FROM pragma_page_count,pragma_page_size").Scan(&size))
+	t.Logf("178560 input rows, ingest+maintenance+vacuum=%v, SQLite=%d bytes", time.Since(started), size)
+	scope, err := s.trendScope("", "", true)
+	mustOK(t, err)
+	for _, kind := range []string{"host", "trend"} {
+		for i := 0; i <= 8; i++ {
+			if i == 1 {
+				started = time.Now()
+			}
+			var got int64
+			if kind == "host" {
+				rows, e := s.queryAggregate("host", end-30*summaryBucketSize, end-1, true)
+				mustOK(t, e)
+				if len(rows) != 32 {
+					t.Fatal(len(rows))
+				}
+				for _, r := range rows {
+					got += r.Upload
+				}
+			} else {
+				rows, e := s.queryTrend(end-30*summaryBucketSize, end-1, summaryBucketSize, scope)
+				mustOK(t, e)
+				for _, r := range rows {
+					got += r.Upload
+				}
+			}
+			if got != want {
+				t.Fatalf("got %d want %d", got, want)
+			}
+		}
+		t.Logf("30-day %s mean=%v upload=%d", kind, time.Since(started)/8, want)
+	}
+}

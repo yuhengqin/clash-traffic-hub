@@ -249,8 +249,10 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
-		       chains, rule_group, upload, download, count, sync_ver
-		FROM traffic_aggregated WHERE device_id = ? AND sync_ver > ? ORDER BY sync_ver ASC LIMIT ?
+		       chains, rule_group, upload, download, count, sync_ver,0
+ FROM traffic_aggregated WHERE device_id = ?1 AND sync_ver > ?2 AND sync_ver>0
+ UNION ALL SELECT bucket_start,bucket_start+60000,'','','','','','[]','unknown',0,0,0,sync_ver,1
+ FROM idle_uploads WHERE device_id=?1 AND sync_ver>?2 ORDER BY sync_ver ASC LIMIT ?3
 	`, device, cursor, replication.BatchSize+1)
 	if err != nil {
 		return replication.Batch{}, 0, err
@@ -265,7 +267,7 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 		}
 		var b replication.Bucket
 		if err := rows.Scan(&b.BucketStart, &b.BucketEnd, &b.SourceIP, &b.Host, &b.DestinationIP, &b.Process,
-			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax); err != nil {
+			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax, &b.ObservedOnly); err != nil {
 			return replication.Batch{}, 0, err
 		}
 		b.AgentBucketStart = b.BucketStart
@@ -295,13 +297,16 @@ func (s *service) sendUpload(ctx context.Context, client *http.Client, payload r
 		return fmt.Errorf("hub returned HTTP %d", resp.StatusCode)
 	}
 	// 心跳的合法确认是 0，缺少 accepted 字段不能解释为 0。
-	ack := replication.Ack{Accepted: -1}
+	ack := replication.Ack{Accepted: -1, Expired: -1}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
 	if err != nil {
 		return err
 	}
 	if len(data) > 4096 || json.Unmarshal(data, &ack) != nil || !ack.Confirms(payload) {
 		return errors.New("Hub 未确认完整批次，保留本地记录等待重试")
+	}
+	if ack.Expired > 0 {
+		log.Printf("Hub 已明确跳过保留期外的 %d 条记录", ack.Expired)
 	}
 	s.watching = ack.Watching
 	return nil

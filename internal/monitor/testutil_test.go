@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"traffic-monitor/internal/storage"
 )
 
 func localTestRequest(method, target string, body io.Reader) *http.Request {
@@ -34,16 +35,20 @@ func newTestService(t *testing.T) *service {
 }
 
 func newTestServiceOnDB(db *sql.DB) *service {
-	return &service{
-		db:                     db,
-		now:                    time.Now,
-		domainGroupingEnabled:  loadDomainGroupingEnabled(db),
-		filterDirectTraffic:    loadFilterDirectTraffic(db),
-		aggregateRetentionDays: loadRetentionDays(db),
-		lastConnections:        make(map[string]connection),
-		aggregateBuffer:        make(map[bucketKey]*aggregatedEntry),
-		hostMinuteWindows:      make(map[string]*hostTrafficWindow),
+	s := &service{
+		db:                    db,
+		now:                   time.Now,
+		domainGroupingEnabled: loadDomainGroupingEnabled(db),
+		filterDirectTraffic:   loadFilterDirectTraffic(db),
+
+		lastConnections:   make(map[string]connection),
+		aggregateBuffer:   make(map[bucketKey]*aggregatedEntry),
+		hostMinuteWindows: make(map[string]*hostTrafficWindow),
 	}
+	if err := s.loadPolicy(); err != nil {
+		panic(err)
+	}
+	return s
 }
 
 func testConnection(id string, chains []string, upload, download int64) connection {
@@ -63,33 +68,17 @@ func testConnection(id string, chains []string, upload, download int64) connecti
 func insertTestAggregates(t *testing.T, db *sql.DB, entries []aggregatedEntry) {
 	t.Helper()
 
-	for _, entry := range entries {
-		ruleGroup := entry.RuleGroup
-		if ruleGroup == "" {
-			ruleGroup = unknownRuleGroup
-		}
-
-		_, err := db.Exec(
-			`INSERT INTO traffic_aggregated
-			 (bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, upload, download, count)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			entry.BucketStart,
-			entry.BucketEnd,
-			entry.SourceIP,
-			entry.Host,
-			entry.DestinationIP,
-			entry.Process,
-			entry.Outbound,
-			entry.Chains,
-			ruleGroup,
-			entry.Upload,
-			entry.Download,
-			entry.Count,
-		)
-		if err != nil {
-			t.Fatalf("insert aggregate: %v", err)
-		}
+	tx, err := db.Begin()
+	mustOK(t, err)
+	defer tx.Rollback()
+	w, err := storage.NewWriter(tx)
+	mustOK(t, err)
+	for _, e := range entries {
+		mustOK(t, w.Add(storage.Row{Device: localDeviceID(e.DeviceID), Destination: e.DestinationIP, Start: e.BucketStart,
+			Path:   storage.Path{Source: e.SourceIP, Host: e.Host, Process: e.Process, Outbound: e.Outbound, Chains: e.Chains, Rule: defaultString(e.RuleGroup, unknownRuleGroup)},
+			Values: storage.Values{Upload: e.Upload, Download: e.Download, Count: e.Count}}))
 	}
+	mustOK(t, tx.Commit())
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

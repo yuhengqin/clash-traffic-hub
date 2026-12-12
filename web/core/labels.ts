@@ -31,7 +31,7 @@ export const secondaryName = (label: string) => byDevice.value ? deviceName(labe
 
 export function presetLabel(value: Preset) {
   if (value === "summaryMax") return summaryMaxDays() + " 天"
-  const labels: Record<string, string> = { "1h": "近 1 小时", today: "今天", yesterday: "昨天" }
+  const labels: Record<string, string> = { "1h": "近 1 小时", today: "今天", yesterday: "昨天", current: "本周期", previous: "上周期" }
   return labels[value] ?? value.replace("d", " 天")
 }
 export const rangeLabel = computed(() => filters.range === "custom"
@@ -40,6 +40,11 @@ export const rangeLabel = computed(() => filters.range === "custom"
 
 export const scopeDates = computed(() => {
   if (filters.range === "today") return ""
+  if ((filters.range === "current" || filters.range === "previous") && state.runtime.cycles) {
+    const timeZone = state.runtime.cycles.zone
+    const dates = new Intl.DateTimeFormat("zh-CN", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+    return dates.format(filters.start) + " 至 " + dates.format(filters.endExclusive - 1) + " · " + timeZone
+  }
   if (filters.range === "custom") return rangeLabel.value
   const start = formatDateTime(filters.start)
   const end = formatDateTime(filters.endExclusive - 1)

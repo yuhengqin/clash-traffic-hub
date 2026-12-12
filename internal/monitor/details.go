@@ -5,12 +5,20 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"traffic-monitor/internal/storage"
 )
 
 func (s *service) queryConnectionDetails(dimension, primary, secondary string, start, end int64, device ...string) ([]connectionDetail, error) {
 	s.trafficMu.RLock()
 	defer s.trafficMu.RUnlock()
 
+	limits, err := storage.ReadLimits(s.db)
+	if err != nil {
+		return nil, err
+	}
+	if start < limits.Minute {
+		return nil, fmt.Errorf("部分时段的连接明细已过期，请缩短查询范围")
+	}
 	filter, args, err := detailFilter(dimension, primary, secondary)
 	if err != nil {
 		return nil, err

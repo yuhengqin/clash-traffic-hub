@@ -57,204 +57,39 @@ func TestQueryTrendFillsEmptyBuckets(t *testing.T) {
 	}
 }
 
-func TestQueryTrendDetailArchiveCoverage(t *testing.T) {
-	const day, hour = summaryBucketSize, 60 * minuteMS
-	start := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
-	svc := newTestService(t)
-	_, err := svc.db.Exec(`
-		INSERT INTO traffic_summary
-			(device_id, bucket_start, bucket_end, dimension, label, secondary_label, upload, download, count)
-		VALUES ('mac', ?, ?, 'total', '', '', 10, 20, 1)`, start, start+day)
-	mustOK(t, err)
-	_, err = svc.db.Exec(`
-		INSERT INTO traffic_aggregated
-			(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, upload, download, count)
-		VALUES ('mac', ?, ?, '', 'a.com', '', 'curl', 'DIRECT', '[]', 'match', 2, 3, 1),
-		       ('mac', ?, ?, '', 'a.com', '', 'Chrome', 'DIRECT', '[]', 'match', 4, 5, 1)`,
-		start+day, start+day+minuteMS, start+2*day, start+2*day+minuteMS)
-	mustOK(t, err)
-	mustOK(t, storage.BackfillSummary(svc.db, start+3*day))
-
-	t.Run("retained zero traffic for a filtered process", func(t *testing.T) {
-		scope, err := svc.trendScope("process", "Chrome", false)
-		mustOK(t, err)
-		points, err := svc.queryTrend(start, start+3*day-1, hour, scope, "mac")
-		mustOK(t, err)
-		if len(points) != 72 {
-			t.Fatalf("got %d hourly buckets, want 72", len(points))
-		}
-		for i, p := range points {
-			want := trendPoint{Timestamp: start + int64(i)*hour, Archived: i < 24}
-			if i == 48 {
-				want.Upload, want.Download = 4, 5
-			}
-			if p != want {
-				t.Fatalf("hour %d: got %+v, want %+v", i, p, want)
-			}
-		}
-	})
-
-	t.Run("partial first and last hours on an archived day", func(t *testing.T) {
-		points, err := svc.queryTrend(start+minuteMS, start+day-minuteMS, hour, trendFilter{})
-		mustOK(t, err)
-		if len(points) != 24 {
-			t.Fatalf("got %d hourly buckets, want 24", len(points))
-		}
-		for i, p := range points {
-			if !p.Archived {
-				t.Fatalf("hour %d should be archived: %+v", i, p)
-			}
-		}
-	})
-
-	t.Run("unrelated device", func(t *testing.T) {
-		windows, err := svc.trendScope("device", "windows", false)
-		mustOK(t, err)
-		for device, scope := range map[string]trendFilter{"windows": {}, "all": windows} {
-			points, err := svc.queryTrend(start, start+day-1, hour, scope, device)
-			mustOK(t, err)
-			if len(points) != 24 {
-				t.Fatalf("got %d hourly buckets, want 24", len(points))
-			}
-			for i, p := range points {
-				if p.Archived {
-					t.Fatalf("device=%s: mac archive affected windows at hour %d", device, i)
-				}
-			}
-		}
-	})
-
-	t.Run("UTC+8 days crossing UTC midnight", func(t *testing.T) {
-		// 当地零点比 UTC 零点早 8 小时，中间两个当地日分别覆盖归档日的前 16 小时和后 8 小时。
-		from := start - day - 8*hour
-		points, err := svc.queryTrend(from, from+4*day-1, day, trendFilter{offset: 480 * minuteMS})
-		mustOK(t, err)
-		want := []bool{false, true, true, false}
-		if len(points) != len(want) {
-			t.Fatalf("got %d daily buckets, want %d", len(points), len(want))
-		}
-		for i, p := range points {
-			if p.Timestamp != from+int64(i)*day || p.Archived != want[i] {
-				t.Errorf("local day %d: got %+v, want archived=%t", i, p, want[i])
-			}
-		}
-	})
-}
-
-func TestQueryTrendPartialDayExpiry(t *testing.T) {
-	const hour = 60 * minuteMS
-	day := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
-	// 清理条件是 bucket_end < 14:50，14:49 开始的分钟仍在保留范围。
-	boundary := day + 14*hour + 49*minuteMS
-	now := boundary + minuteMS + 2*summaryBucketSize
-	entry := func(at int64, process string) aggregatedEntry {
-		return aggregatedEntry{BucketStart: at, BucketEnd: at + minuteMS, Process: process, Host: "example.com", Upload: 1, Count: 1}
-	}
-	setup := func(t *testing.T) *service {
-		t.Helper()
-		s := newSyncTestService(t, "local", false, time.UnixMilli(now))
-		mustOK(t, s.updateRetentionDays(2))
-		rows := []aggregatedEntry{entry(day+8*hour, "Chrome"), entry(day+9*hour, "Chrome")}
-		for at := day + 20*hour; at < day+21*hour; at += minuteMS {
-			rows = append(rows, entry(at, "Viewer"))
-		}
-		insertTestAggregates(t, s.db, rows)
-		mustOK(t, storage.BackfillSummary(s.db, now))
-		return s
-	}
-	checkChrome := func(t *testing.T, s *service, start, end int64) {
-		t.Helper()
-		scope, err := s.trendScope("process", "Chrome", false)
-		mustOK(t, err)
-		points, err := s.queryTrend(start, end-1, minuteMS, scope)
-		mustOK(t, err)
-		if want := (end - start) / minuteMS; int64(len(points)) != want {
-			t.Fatalf("got %d minutes, want %d", len(points), want)
-		}
-		for i, point := range points {
-			at := start + int64(i)*minuteMS
-			want := trendPoint{Timestamp: at, Archived: at < boundary}
-			if point != want {
-				t.Fatalf("%s: got %+v, want %+v", time.UnixMilli(at).UTC(), point, want)
-			}
-		}
-	}
-
-	t.Run("cleanup", func(t *testing.T) {
-		s := setup(t)
-		mustOK(t, s.expireTraffic(now))
-		checkChrome(t, s, day+20*hour, day+21*hour)
-		checkChrome(t, s, day+14*hour, day+16*hour)
-		// 下一轮没有删到记录，不能把空闲的分钟标成已过期。
-		mustOK(t, s.expireTraffic(now+hour))
-		checkChrome(t, s, day+14*hour, day+16*hour)
-	})
-	t.Run("longer retention cannot restore expired minutes", func(t *testing.T) {
-		s := setup(t)
-		mustOK(t, s.expireTraffic(now))
-		mustOK(t, s.updateRetentionDays(30))
-		// 再清理一条更早的记录，验证写入的边界不会倒退。
-		insertTestAggregates(t, s.db, []aggregatedEntry{entry(day-31*summaryBucketSize, "Viewer")})
-		mustOK(t, s.expireTraffic(now))
-		checkChrome(t, s, day+14*hour, day+16*hour)
-	})
-	t.Run("legacy database", func(t *testing.T) {
-		s := setup(t)
-		_, err := s.db.Exec("DELETE FROM traffic_aggregated WHERE bucket_start < ?", boundary)
-		mustOK(t, err)
-		checkChrome(t, s, day+20*hour, day+21*hour)
-		checkChrome(t, s, day+14*hour, day+16*hour)
-	})
-}
-
 func TestExpireTrafficHubBoundaryIsAtomic(t *testing.T) {
 	day := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
-	now := day + 8*summaryBucketSize + minuteMS
+	now := day + 7*summaryBucketSize
 	s := newSyncTestService(t, "local", true, time.UnixMilli(now))
-	mustOK(t, s.updateRetentionDays(2))
-	insertTestAggregates(t, s.db, []aggregatedEntry{
-		{BucketStart: day - minuteMS, BucketEnd: day, Upload: 1, Count: 1},
-		{BucketStart: day, BucketEnd: day + minuteMS, Upload: 2, Count: 1},
-	})
-	_, err := s.db.Exec(`CREATE TRIGGER reject_boundary BEFORE INSERT ON app_settings
-		WHEN NEW.key = 'aggregate_expired_before' BEGIN SELECT RAISE(ABORT, 'write failed'); END`)
+	insertTestAggregates(t, s.db, []aggregatedEntry{{BucketStart: day - minuteMS, Upload: 1}, {BucketStart: day, Upload: 2}})
+	_, err := s.db.Exec("CREATE TRIGGER reject_boundary BEFORE UPDATE ON retention BEGIN SELECT RAISE(ABORT, 'failed'); END")
 	mustOK(t, err)
-	if err := s.expireTraffic(now); err == nil {
-		t.Fatal("expected expiry boundary write to fail")
+	if err = s.expireTraffic(now); err == nil {
+		t.Fatal("expected failure")
+	}
+	var total int
+	mustOK(t, s.db.QueryRow("SELECT SUM(upload) FROM minutes").Scan(&total))
+	if total != 3 {
+		t.Fatal("partial expiry")
 	}
 	_, err = s.db.Exec("DROP TRIGGER reject_boundary")
 	mustOK(t, err)
-	// 写入失败时必须保留待删记录，否则重试不会再写入边界。
 	mustOK(t, s.expireTraffic(now))
-	boundary, err := loadExpiredBefore(s.db)
+	_, err = s.savePolicy(30, policyInput{}, nil, nil, map[string]string{})
 	mustOK(t, err)
-	if boundary != day {
-		t.Fatalf("Hub expiry boundary = %d, want %d", boundary, day)
+	mustOK(t, s.expireTraffic(now))
+	l, err := storage.ReadLimits(s.db)
+	mustOK(t, err)
+	if l.Minute != day {
+		t.Fatal(l)
 	}
-	var upload int64
-	mustOK(t, s.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&upload))
-	if upload != 2 {
-		t.Fatalf("retained upload = %d, want 2", upload)
+	mustOK(t, s.db.QueryRow("SELECT SUM(upload) FROM minutes").Scan(&total))
+	if total != 2 {
+		t.Fatal(total)
 	}
 }
 
-func TestLogsResetExpiryBoundary(t *testing.T) {
-	s := newTestService(t)
-	_, err := s.db.Exec(`INSERT INTO app_settings(key, value) VALUES ('aggregate_expired_before', '60000')`)
-	mustOK(t, err)
-	rec := httptest.NewRecorder()
-	s.routes().ServeHTTP(rec, localTestRequest(http.MethodDelete, "/api/traffic/logs", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("clear logs: %d %s", rec.Code, rec.Body.String())
-	}
-	var count int
-	mustOK(t, s.db.QueryRow(`SELECT COUNT(*) FROM app_settings WHERE key='aggregate_expired_before'`).Scan(&count))
-	if count != 0 {
-		t.Fatal("clearing logs left the expiry boundary in place")
-	}
-}
-
-func TestBackfillSummaryBuildsDailySummaryRows(t *testing.T) {
+func TestWriteBuildsBothSummaryLevels(t *testing.T) {
 	svc := newTestService(t)
 
 	day := int64(24 * time.Hour / time.Millisecond)
@@ -285,16 +120,12 @@ func TestBackfillSummaryBuildsDailySummaryRows(t *testing.T) {
 		},
 	})
 
-	if err := storage.BackfillSummary(svc.db, now); err != nil {
-		t.Fatalf("storage.BackfillSummary: %v", err)
-	}
-
 	var rowCount int
-	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM traffic_summary`).Scan(&rowCount); err != nil {
-		t.Fatalf("count traffic_summary: %v", err)
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM rollups`).Scan(&rowCount); err != nil {
+		t.Fatalf("count rollups: %v", err)
 	}
-	if rowCount != 8 {
-		t.Fatalf("expected 2 days x source/outbound/rule/total summary rows, got %d", rowCount)
+	if rowCount != 4 {
+		t.Fatalf("expected 2 days x hourly/daily summary rows, got %d", rowCount)
 	}
 }
 
@@ -319,15 +150,12 @@ func TestQuerySummaryAggregateSecondaryAndTrend(t *testing.T) {
 			Count:         1,
 		},
 	})
-	if err := storage.BackfillSummary(svc.db, now); err != nil {
-		t.Fatalf("storage.BackfillSummary: %v", err)
-	}
 
 	start := dayStart - day
 	end := dayStart - 1
-	sources, err := svc.querySummaryAggregate("sourceIP", start, end, false)
+	sources, err := svc.queryAggregate("sourceIP", start, end, false)
 	if err != nil {
-		t.Fatalf("querySummaryAggregate(sourceIP): %v", err)
+		t.Fatalf("queryAggregate(sourceIP): %v", err)
 	}
 	if len(sources) != 1 || sources[0].Label != "192.168.1.8" || sources[0].Upload != 15 || sources[0].Download != 25 {
 		t.Fatalf("unexpected source summary: %+v", sources)
@@ -349,7 +177,7 @@ func TestQuerySummaryAggregateSecondaryAndTrend(t *testing.T) {
 		t.Fatalf("unexpected device secondary summary: %+v", devices)
 	}
 
-	trend, err := svc.queryTrend(start, end, day, trendFilter{summary: true, dailyDimension: "total"})
+	trend, err := svc.queryTrend(start, end, day, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrendSummary: %v", err)
 	}
@@ -388,13 +216,10 @@ func TestQuerySummaryIncludesCurrentDayDetailFallback(t *testing.T) {
 			Count:       1,
 		},
 	})
-	if err := storage.BackfillSummary(svc.db, now); err != nil {
-		t.Fatalf("storage.BackfillSummary: %v", err)
-	}
 
-	rows, err := svc.querySummaryAggregate("sourceIP", dayStart-day, now, false)
+	rows, err := svc.queryAggregate("sourceIP", dayStart-day, now, false)
 	if err != nil {
-		t.Fatalf("querySummaryAggregate: %v", err)
+		t.Fatalf("queryAggregate: %v", err)
 	}
 	if len(rows) != 1 || rows[0].Label != "192.168.1.8" || rows[0].Upload != 40 || rows[0].Download != 60 {
 		t.Fatalf("expected summary plus current day fallback, got %+v", rows)
@@ -408,7 +233,7 @@ func TestQuerySummaryIncludesCurrentDayDetailFallback(t *testing.T) {
 		t.Fatalf("expected both summary and current day hosts, got %+v", hosts)
 	}
 
-	trend, err := svc.queryTrend(dayStart-day, now, day, trendFilter{summary: true, dailyDimension: "total"})
+	trend, err := svc.queryTrend(dayStart-day, now, day, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrendSummary: %v", err)
 	}
@@ -481,9 +306,6 @@ func TestSummaryAPIEndpointsUseSummaryTable(t *testing.T) {
 			Count:       1,
 		},
 	})
-	if err := storage.BackfillSummary(svc.db, now); err != nil {
-		t.Fatalf("storage.BackfillSummary: %v", err)
-	}
 
 	start := dayStart - day
 	end := dayStart - 1
@@ -612,14 +434,6 @@ func TestHandleLogsClearsAggregatesAndBuffer(t *testing.T) {
 		{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "a.com", Process: "chrome", Outbound: "NodeA", Chains: `["DIRECT"]`, Upload: 100, Download: 200, Count: 1},
 	})
 	svc.aggregateBuffer[bucketKey{}] = &aggregatedEntry{BucketStart: 60_000, BucketEnd: 120_000, SourceIP: "192.168.1.2"}
-	if _, err := svc.db.Exec(`
-		INSERT INTO traffic_summary
-		(bucket_start, bucket_end, dimension, label, secondary_label, upload, download, count)
-		VALUES (0, 60000, 'source_ip', '192.168.1.2', 'a.com', 100, 200, 1)
-	`); err != nil {
-		t.Fatalf("insert traffic_summary: %v", err)
-	}
-
 	req := localTestRequest(http.MethodDelete, "/api/traffic/logs", nil)
 	rec := httptest.NewRecorder()
 
@@ -638,11 +452,11 @@ func TestHandleLogsClearsAggregatesAndBuffer(t *testing.T) {
 	}
 
 	var summaryCount int
-	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM traffic_summary`).Scan(&summaryCount); err != nil {
-		t.Fatalf("count traffic_summary: %v", err)
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM rollups`).Scan(&summaryCount); err != nil {
+		t.Fatalf("count rollups: %v", err)
 	}
 	if summaryCount != 0 {
-		t.Fatalf("expected traffic_summary to be empty, got %d rows", summaryCount)
+		t.Fatalf("expected rollups to be empty, got %d rows", summaryCount)
 	}
 
 	if len(svc.aggregateBuffer) != 0 {
@@ -1144,16 +958,13 @@ func TestQuerySummaryRuleDimension(t *testing.T) {
 			Count:       1,
 		},
 	})
-	if err := storage.BackfillSummary(svc.db, now); err != nil {
-		t.Fatalf("storage.BackfillSummary: %v", err)
-	}
 
 	start := dayStart - day
 	end := dayStart - 1
 
-	rows, err := svc.querySummaryAggregate("rule", start, end, false)
+	rows, err := svc.queryAggregate("rule", start, end, false)
 	if err != nil {
-		t.Fatalf("querySummaryAggregate(rule): %v", err)
+		t.Fatalf("queryAggregate(rule): %v", err)
 	}
 	if len(rows) != 1 || rows[0].Label != "geosite:telegram" || rows[0].Upload != 15 || rows[0].Download != 25 {
 		t.Fatalf("unexpected rule summary: %+v", rows)
@@ -1204,12 +1015,9 @@ func TestRuleDimensionHidesUnknownButShowsMatch(t *testing.T) {
 		{BucketStart: dayStart - day, BucketEnd: dayStart - day + 60000, SourceIP: "192.168.1.2", Host: "catchall2.example.com", Outbound: "NodeB", Chains: `["NodeB"]`, RuleGroup: "match", Upload: 7, Download: 8, Count: 1},
 		{BucketStart: dayStart - day, BucketEnd: dayStart - day + 60000, SourceIP: "192.168.1.2", Host: "old2.example.com", Outbound: "DIRECT", Chains: `["DIRECT"]`, RuleGroup: "unknown", Upload: 99, Download: 99, Count: 1},
 	})
-	if err := storage.BackfillSummary(svc.db, now); err != nil {
-		t.Fatalf("storage.BackfillSummary: %v", err)
-	}
-	summaryRows, err := svc.querySummaryAggregate("rule", dayStart-day, dayStart-1, false)
+	summaryRows, err := svc.queryAggregate("rule", dayStart-day, dayStart-1, false)
 	if err != nil {
-		t.Fatalf("querySummaryAggregate(rule): %v", err)
+		t.Fatalf("queryAggregate(rule): %v", err)
 	}
 	summaryByLabel := make(map[string]aggregatedData)
 	for _, r := range summaryRows {

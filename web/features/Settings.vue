@@ -9,13 +9,18 @@ import Modal from "../components/Modal.vue"
 
 const { settings, runtime } = state
 const firstRun = settings.firstRun
-const originalDays = settings.retentionDays
+const enabled = ref(!!settings.plan)
+const quota = ref(settings.plan ? settings.plan.quotaBytes / 1024 ** 3 : undefined)
+const resetDay = ref(settings.plan?.resetDay ?? 1)
+const zone = ref(settings.plan?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+const names = ref(settings.plan?.include.join("\n") ?? "")
+const retention = { retentionDays: "分钟明细", hourlyDays: "小时汇总", dailyDays: "日汇总" }
 const allowEmpty = runtime.hubMode || (!firstRun && !settings.mihomo?.url && !settings.mihomo?.secret)
 const draft = reactive({
   mihomo: { url: settings.mihomo?.url ?? "", secret: settings.mihomo?.secret ?? "" },
   domainGroupingEnabled: settings.domainGroupingEnabled,
   filterDirectTraffic: settings.filterDirectTraffic === true,
-  retentionDays: settings.retentionDays,
+  retentionDays: settings.retentionDays, hourlyDays: settings.hourlyDays, dailyDays: settings.dailyDays,
 })
 const clearLabel = runtime.hubMode ? "清除中心数据库中所有设备的流量记录" : "清除本机全部流量记录"
 const modal = ref<InstanceType<typeof Modal>>(), confirmation = ref<InstanceType<typeof Modal>>()
@@ -24,9 +29,8 @@ const urlField = ref<HTMLInputElement>()
 const busy = ref(false), uncertain = ref(false)
 const cleared = ref(false), clearUnknown = ref(false)
 const confirming = ref<"clear" | "shorten">()
-const shorter = computed(() => draft.retentionDays >= 1 && draft.retentionDays < settings.retentionDays)
-const summaryDays = computed(() => Number.isInteger(draft.retentionDays) && draft.retentionDays >= 1 && draft.retentionDays <= 365
-  ? draft.retentionDays * 4 : null)
+const reductions = computed(() => (Object.keys(retention) as (keyof typeof retention)[]).filter(k => draft[k] < settings[k]))
+const shorter = computed(() => reductions.value.length > 0)
 
 function validateAddress() {
   addressError.value = ""
@@ -46,6 +50,10 @@ function confirm(action: "clear" | "shorten") {
 }
 function submit() {
   if (busy.value || confirming.value || uncertain.value || !validateAddress()) return
+  if (draft.retentionDays > draft.hourlyDays || draft.hourlyDays > draft.dailyDays) {
+    error.value = "分钟明细不能超过小时汇总，小时汇总不能超过日汇总。"
+    return
+  }
   if (shorter.value) confirm("shorten")
   else save()
 }
@@ -54,7 +62,9 @@ async function save() {
   error.value = confirmError.value = ""
   busy.value = true
   try {
-    const payload = { ...draft, mihomo: { url: draft.mihomo.url, secret: draft.mihomo.secret.trim() } }
+    const plan = enabled.value ? { quotaBytes: Math.round(Number(quota.value) * 1024 ** 3), resetDay: resetDay.value,
+      timeZone: zone.value.trim(), include: [...new Set(names.value.split("\n").map(name => name.trim()).filter(Boolean))] } : null
+    const payload = { ...draft, plan, confirmShortening: confirming.value === "shorten", mihomo: { url: draft.mihomo.url, secret: draft.mihomo.secret.trim() } }
     if (!uncertain.value) {
       try {
         const result = await api.saveSettings(!runtime.hubMode && !payload.mihomo.url
@@ -71,7 +81,8 @@ async function save() {
     if (uncertain.value) {
       const current = await api.fetchSettings()
       if (current?.mihomo?.url !== payload.mihomo.url || current.mihomo.secret !== payload.mihomo.secret ||
-          current.retentionDays !== payload.retentionDays || current.filterDirectTraffic !== payload.filterDirectTraffic ||
+          current.retentionDays !== payload.retentionDays || current.hourlyDays !== payload.hourlyDays ||
+          current.dailyDays !== payload.dailyDays || JSON.stringify(current.plan) !== JSON.stringify(payload.plan) || current.filterDirectTraffic !== payload.filterDirectTraffic ||
           current.domainGroupingEnabled !== payload.domainGroupingEnabled) {
         uncertain.value = false
         error.value = confirmError.value = "本机设置与当前输入不同。请核对后再决定是否保存。"
@@ -146,10 +157,24 @@ function reviewTraffic() {
             <NCheckbox v-model:checked="draft.filterDirectTraffic" :disabled="busy">过滤 DIRECT 直连流量</NCheckbox>
             <p class="muted">仅影响本机后续的流量统计和自动切换，已有记录不变。</p>
           </template>
-          <label>流量明细保留天数（1 至 365 天）
-            <input id="retentionDays" type="number" inputmode="numeric" min="1" max="365" step="1" required v-model.number="draft.retentionDays" />
-          </label>
-          <p v-if="summaryDays" :class="shorter ? 'danger' : 'muted'">日汇总保留 {{ summaryDays }} 天。{{ shorter ? '缩短期限后，超期记录将在清理时删除。' : '' }}</p>
+          <NCheckbox id="enablePlan" v-model:checked="enabled" :disabled="busy">按月统计代理套餐</NCheckbox>
+          <template v-if="enabled">
+            <div class="fields">
+              <label>额度（GB）<input id="quota" v-model.number="quota" type="number" inputmode="decimal" min="0.000001" step="any" required /></label>
+              <label>每月重置日<input id="resetDay" v-model.number="resetDay" type="number" min="1" max="31" required /></label>
+            </div>
+            <label>账期时区<input id="planZone" v-model="zone" required placeholder="Asia/Shanghai" spellcheck="false" /></label>
+            <p class="muted">按当地零点重置。遇到短月，使用当月最后一天。</p>
+            <label>计入的代理节点或策略组<textarea id="planNames" v-model="names" rows="3" required placeholder="每行一个完整名称" /></label>
+            <p class="muted">按名称精确匹配所有设备的代理链。同一条流量命中多项只计一次。</p>
+          </template>
+          <h3>保留天数</h3>
+          <div class="fields retention">
+            <label v-for="(label, key) in retention" :key>{{ label }}
+              <input :id="key" type="number" inputmode="numeric" min="1" max="365" step="1" required v-model.number="draft[key]" />
+            </label>
+          </div>
+          <p :class="shorter ? 'danger' : 'muted'">各层可保留 1 至 365 天，按从短到长填写。{{ shorter ? '下次清理会删除超期记录。' : '延长期限无法恢复已清理的记录。' }}</p>
         </template>
         <p v-if="error" role="alert">{{ error }}</p>
         <div class="form-actions">
@@ -173,7 +198,7 @@ function reviewTraffic() {
     :locked="busy" @close="confirming = undefined" v-slot="{ close }">
     <div class="form">
       <template v-if="confirming === 'shorten'">
-        <p>明细从 {{ originalDays }} 天缩短到 {{ draft.retentionDays }} 天，日汇总从 {{ originalDays * 4 }} 天缩短到 {{ summaryDays }} 天。</p>
+        <p v-for="key in reductions" :key>{{ retention[key] }}从 {{ settings[key] }} 天缩短到 {{ draft[key] }} 天。</p>
         <strong class="danger">下次清理会删除超期记录，删除后无法恢复。</strong>
       </template>
       <template v-else>

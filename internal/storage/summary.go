@@ -1,138 +1,240 @@
 package storage
 
 import (
-	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
+	"time"
 )
 
-// An individual day can be complete even while an older day for another
-// device is still awaiting rollup. The daily total is the coverage marker.
-const UncoveredSummaryDay = `NOT EXISTS (
-	SELECT 1 FROM traffic_summary AS covered
-	WHERE covered.device_id = traffic_aggregated.device_id
-	  AND covered.bucket_start = (traffic_aggregated.bucket_start / 86400000) * 86400000
-	  AND covered.bucket_end = covered.bucket_start + 86400000
-	  AND covered.dimension = 'total' AND covered.label = 'total' AND covered.secondary_label = ''
-)`
+const (
+	Minute = int64(time.Minute / time.Millisecond)
+	Hour   = 60 * Minute
+	Day    = 24 * Hour
+)
 
-const writeDailySummaries = `
-	INSERT INTO traffic_summary
-	(device_id, bucket_start, bucket_end, dimension, label, secondary_label, upload, download, count)
-	SELECT device_id,
-	       (bucket_start / 86400000) * 86400000 AS day_start,
-	       (bucket_start / 86400000) * 86400000 + 86400000,
-	       d.dimension,
-	       CASE d.dimension WHEN 'source_ip' THEN source_ip WHEN 'outbound' THEN outbound
-	                        WHEN 'rule' THEN rule_group ELSE 'total' END AS dimension_label,
-	       CASE d.dimension WHEN 'total' THEN '' ELSE host END AS secondary,
-	       SUM(upload), SUM(download), SUM(count)
-	FROM traffic_aggregated
-	CROSS JOIN (
-		SELECT 'source_ip' AS dimension UNION ALL SELECT 'outbound' UNION ALL SELECT 'rule' UNION ALL SELECT 'total'
-	) AS d
-	WHERE `
+type Limits struct{ Minute, Hour, Day int64 }
+type reader interface{ QueryRow(string, ...any) *sql.Row }
 
-const groupDailySummaries = ` GROUP BY device_id, day_start, d.dimension, dimension_label, secondary`
+func ReadLimits(db reader) (Limits, error) {
+	var l Limits
+	err := db.QueryRow("SELECT minute_start,hour_start,day_start FROM retention").Scan(&l.Minute, &l.Hour, &l.Day)
+	return l, err
+}
 
-func BackfillSummary(db *sql.DB, beforeMS int64) error {
-	end := beforeMS / summaryBucketSize * summaryBucketSize
-	if end <= 0 {
-		return nil
+type Path struct{ Source, Host, Process, Outbound, Chains, Rule string }
+type Values struct{ Upload, Download, Count int64 }
+type Row struct {
+	Device, Destination    string
+	NeedsAck               bool
+	Start, Origin, Version int64
+	Path                   Path
+	Values
+}
+
+// Writer 的字典缓存与预编译语句只在本次事务内有效。
+type Writer struct {
+	tx     *sql.Tx
+	Limits Limits
+	labels map[string]int64
+	paths  map[Path]int64
+	cuts   map[int64]int64
+	stmts  map[string]*sql.Stmt
+}
+
+func NewWriter(tx *sql.Tx) (*Writer, error) {
+	l, err := ReadLimits(tx)
+	if err != nil {
+		return nil, err
 	}
-	firstDay, err := SummaryScanStart(db, 0, end-1, "")
-	if err != nil || !firstDay.Valid {
+	return &Writer{tx: tx, Limits: l, labels: make(map[string]int64), paths: make(map[Path]int64), cuts: make(map[int64]int64), stmts: make(map[string]*sql.Stmt)}, nil
+}
+
+func (w *Writer) statement(q string) (*sql.Stmt, error) {
+	if s := w.stmts[q]; s != nil {
+		return s, nil
+	}
+	s, err := w.tx.Prepare(q)
+	if err == nil {
+		w.stmts[q] = s
+	}
+	return s, err
+}
+
+func (w *Writer) exec(q string, args ...any) error {
+	s, err := w.statement(q)
+	if err != nil {
 		return err
 	}
-	_, err = db.Exec(writeDailySummaries+
-		`bucket_start >= ? AND bucket_start < ? AND `+UncoveredSummaryDay+groupDailySummaries+
-		` ON CONFLICT(device_id, bucket_start, bucket_end, dimension, label, secondary_label)
-		   DO UPDATE SET upload = excluded.upload, download = excluded.download, count = excluded.count`, firstDay.Int64, end)
+	_, err = s.Exec(args...)
 	return err
 }
 
-func RebuildSummaryDays(ctx context.Context, tx *sql.Tx, deviceID string, days map[int64]struct{}) error {
-	for day := range days {
-		end := day + summaryBucketSize
-		if _, err := tx.ExecContext(ctx, `DELETE FROM traffic_summary
-			WHERE device_id = ? AND bucket_start = ? AND bucket_end = ?`, deviceID, day, end); err != nil {
+// 常用值只读，避免每批重复更新字典。
+func (w *Writer) intern(sel, insert string, args ...any) (int64, error) {
+	s, err := w.statement(sel)
+	if err != nil {
+		return 0, err
+	}
+	var id int64
+	err = s.QueryRow(args...).Scan(&id)
+	if err == sql.ErrNoRows {
+		s, err = w.statement(insert)
+		if err != nil {
+			return 0, err
+		}
+		err = s.QueryRow(args...).Scan(&id)
+	}
+	return id, err
+}
+func (w *Writer) label(v string) (int64, error) {
+	if id := w.labels[v]; id != 0 {
+		return id, nil
+	}
+	id, err := w.intern("SELECT id FROM labels WHERE value=?", "INSERT INTO labels(value) VALUES(?) RETURNING id", v)
+	if err == nil {
+		w.labels[v] = id
+	}
+	return id, err
+}
+func (w *Writer) path(p Path) (int64, error) {
+	if id := w.paths[p]; id != 0 {
+		return id, nil
+	}
+	var args []any
+	for _, v := range []string{p.Source, p.Host, p.Process, p.Outbound, p.Chains, p.Rule} {
+		id, err := w.label(v)
+		if err != nil {
+			return 0, err
+		}
+		args = append(args, id)
+	}
+	id, err := w.intern("SELECT id FROM paths WHERE (source,host,process,outbound,chains,rule)=(?,?,?,?,?,?)",
+		"INSERT INTO paths(source,host,process,outbound,chains,rule) VALUES(?,?,?,?,?,?) RETURNING id", args...)
+	if err == nil {
+		w.paths[p] = id
+	}
+	return id, err
+}
+
+func (w *Writer) Observe(device string, start int64) error {
+	if start < w.Limits.Day {
+		return nil
+	}
+	return w.exec(`INSERT INTO observations VALUES(?,?,?) ON CONFLICT DO UPDATE SET mask=mask|excluded.mask
+ WHERE (mask & excluded.mask)=0`, start/Hour*Hour, device, 1<<(start/Minute%60))
+}
+
+// 同一原始分钟内各维度独立取累计最大值。分钟淘汰后仍可使用同一份收据。
+func (w *Writer) delta(row Row) (Values, error) {
+	raw, err := json.Marshal([7]string{row.Path.Source, row.Path.Host, row.Destination, row.Path.Process, row.Path.Outbound, row.Path.Chains, row.Path.Rule})
+	if err != nil {
+		return Values{}, err
+	}
+	key := sha256.Sum256(raw)
+	s, err := w.statement("SELECT upload,download,count FROM receipts WHERE minute_id=? AND fingerprint=?")
+	if err != nil {
+		return Values{}, err
+	}
+	var prev Values
+	err = s.QueryRow(row.Origin, key[:]).Scan(&prev.Upload, &prev.Download, &prev.Count)
+	if err != nil && err != sql.ErrNoRows {
+		return Values{}, err
+	}
+	v := Values{max(0, row.Upload-prev.Upload), max(0, row.Download-prev.Download), max(0, row.Count-prev.Count)}
+	if v == (Values{}) {
+		return v, nil
+	}
+	return v, w.exec(`INSERT INTO receipts VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET
+ upload=upload+excluded.upload,download=download+excluded.download,count=count+excluded.count`, row.Origin, key[:], v.Upload, v.Download, v.Count)
+}
+
+func (w *Writer) Add(row Row) error {
+	if err := w.Observe(row.Device, row.Start); err != nil {
+		return err
+	}
+	if row.Origin != 0 {
+		v, err := w.delta(row)
+		if err != nil || v == (Values{}) {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, writeDailySummaries+
-			`device_id = ? AND bucket_start >= ? AND bucket_start < ?`+groupDailySummaries, deviceID, day, end); err != nil {
+		row.Values = v
+	}
+	path, err := w.path(row.Path)
+	if err != nil {
+		return err
+	}
+	// Agent 即使在保留期之外也要能先写入本地待发记录。
+	if row.Start >= w.Limits.Minute || row.Version > 0 {
+		dest, err := w.label(row.Destination)
+		if err != nil {
+			return err
+		}
+		if err = w.exec(`INSERT INTO minutes VALUES(?,?,?,?,?,?,?,?,?,?)
+   ON CONFLICT(bucket_start,device_id,path_id,destination,agent_minute_id) DO UPDATE SET
+   upload=upload+excluded.upload,download=download+excluded.download,count=count+excluded.count,sync_ver=excluded.sync_ver,needs_ack=MAX(needs_ack,excluded.needs_ack)`,
+			row.Start, row.Device, path, dest, row.Origin, row.Upload, row.Download, row.Count, row.Version, row.NeedsAck); err != nil {
+			return err
+		}
+	}
+	if row.Start < w.Limits.Day {
+		return nil
+	}
+	day := row.Start / Day * Day
+	cut, ok := w.cuts[day]
+	if !ok {
+		err = w.tx.QueryRow("SELECT cut FROM billing_cuts WHERE day=?", day).Scan(&cut)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		w.cuts[day] = cut
+	}
+	for _, grain := range []int64{Day, Hour} {
+		if grain == Hour && row.Start < w.Limits.Hour {
+			continue
+		}
+		at := row.Start / grain * grain
+		if row.Start >= cut {
+			at = max(at, cut)
+		}
+		if err = w.exec(`INSERT INTO rollups VALUES(?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+   upload=upload+excluded.upload,download=download+excluded.download,count=count+excluded.count`,
+			grain, at, row.Device, path, row.Upload, row.Download, row.Count); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// Each recursive step seeks to the next device or the next day with traffic
-// using the device/bucket index. Already summarized minutes are never scanned
-// to find where detail fallback needs to start.
-const uncoveredDays = `
-	WITH RECURSIVE aggregate_devices(device_id) AS (
-		SELECT CASE WHEN :device <> '' THEN :device ELSE (SELECT MIN(device_id) FROM traffic_aggregated) END
-		UNION ALL
-		SELECT (SELECT MIN(a.device_id) FROM traffic_aggregated AS a WHERE a.device_id > d.device_id)
-		FROM aggregate_devices AS d WHERE :device = '' AND d.device_id IS NOT NULL
-	), aggregate_days(device_id, day_start) AS (
-		SELECT d.device_id, (
-			SELECT (a.bucket_start / 86400000) * 86400000
-			FROM traffic_aggregated AS a
-			WHERE a.device_id = d.device_id AND a.bucket_start >= :from AND a.bucket_start <= :through
-			ORDER BY a.bucket_start LIMIT 1
-		)
-		FROM aggregate_devices AS d WHERE d.device_id IS NOT NULL
-		UNION ALL
-		SELECT d.device_id, (
-			SELECT (a.bucket_start / 86400000) * 86400000
-			FROM traffic_aggregated AS a
-			WHERE a.device_id = d.device_id AND a.bucket_start >= d.day_start + 86400000 AND a.bucket_start <= :through
-			ORDER BY a.bucket_start LIMIT 1
-		)
-		FROM aggregate_days AS d WHERE d.day_start IS NOT NULL AND d.day_start < :through
-	)
-	SELECT d.device_id, d.day_start FROM aggregate_days AS d
-	WHERE d.day_start IS NOT NULL AND NOT EXISTS (
-		SELECT 1 FROM traffic_summary AS covered
-		WHERE covered.device_id = d.device_id AND covered.bucket_start = d.day_start
-		  AND covered.bucket_end = d.day_start + 86400000
-		  AND covered.dimension = 'total' AND covered.label = 'total' AND covered.secondary_label = ''
-	)
-`
-
-func SummaryScanStart(db *sql.DB, start, end int64, device string) (sql.NullInt64, error) {
-	var firstDay sql.NullInt64
-	// Include the bucket overlapping start, even if it began on the previous day.
-	from := max(int64(0), start-minuteMS+1)
-	err := db.QueryRow("SELECT MIN(day_start) FROM ("+uncoveredDays+")",
-		sql.Named("device", device), sql.Named("from", from), sql.Named("through", end)).Scan(&firstDay)
-	return firstDay, err
-}
-
-// BackfillOneDay uses the same coverage marker as the read path, so pending
-// work survives shutdown without a separate queue or progress cursor.
-func BackfillOneDay(ctx context.Context, db *sql.DB, beforeMS int64) (bool, error) {
-	end := beforeMS / summaryBucketSize * summaryBucketSize
-	tx, err := db.BeginTx(ctx, nil)
+// Place 在首次接收时固定校时结果，查重早于保留期判断。重试即使跨日，
+// 也不能移动既有记录或将已经退休的原始分钟带回保留区间。
+func (w *Writer) Place(device, epoch string, original, corrected, oldest int64) (int64, int64, error) {
+	lookup, err := w.statement(`SELECT id,bucket_start FROM agent_minutes
+  WHERE device_id=? AND epoch=? AND agent_bucket_start=?`)
 	if err != nil {
-		return false, err
+		return 0, 0, err
 	}
-	defer tx.Rollback()
-	var device string
-	var day int64
-	err = tx.QueryRowContext(ctx, uncoveredDays+" ORDER BY day_start, device_id LIMIT 1",
-		sql.Named("device", ""), sql.Named("from", 0), sql.Named("through", end-1)).Scan(&device, &day)
-	if err == sql.ErrNoRows {
-		return false, nil
+	var id, start int64
+	err = lookup.QueryRow(device, epoch, original).Scan(&id, &start)
+	if err != sql.ErrNoRows {
+		return id, start, err
 	}
+	retired, err := w.statement(`SELECT EXISTS(SELECT 1 FROM retired WHERE device_id=? AND epoch=? AND hour=? AND mask&?<>0)`)
 	if err != nil {
-		return false, err
+		return 0, 0, err
 	}
-	if err := RebuildSummaryDays(ctx, tx, device, map[int64]struct{}{day: {}}); err != nil {
-		return false, err
+	var gone bool
+	if err = retired.QueryRow(device, epoch, original/Hour, 1<<(original/Minute%60)).Scan(&gone); err != nil || gone {
+		return 0, 0, err
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
+	if corrected < oldest {
+		return 0, 0, Retire(w.tx, device, epoch, original)
 	}
-	return true, nil
+	insert, err := w.statement(`INSERT INTO agent_minutes(device_id,epoch,agent_bucket_start,bucket_start)
+  VALUES(?,?,?,?) RETURNING id`)
+	if err != nil {
+		return 0, 0, err
+	}
+	err = insert.QueryRow(device, epoch, original, corrected).Scan(&id)
+	return id, corrected, err
 }

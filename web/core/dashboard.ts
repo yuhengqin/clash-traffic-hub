@@ -1,5 +1,5 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue"
-import { createApiClient, isAbortError, isPartialArchiveError } from "./api.ts"
+import { createApiClient, isAbortError } from "./api.ts"
 import {
   state, applyDeviceCatalog, applySnapshot, deviceMissing, isLoopbackHost, presetRange, promptForController, queryParams,
   refreshRange, setFocus, setSecondary, shouldRequestLive, summaryMaxDays,
@@ -16,7 +16,7 @@ let generation = 0
 export const status = computed(() => {
   if (deviceMissing.value) return "所选设备暂不可用。请切回全部设备，或选择其他设备。"
   if (runtime.catalogError) return runtime.catalogError
-  const failed = channels.filter(key => runtime.errors[key] && !isPartialArchiveError(runtime.errors[key])).map(key => regions[key])
+  const failed = channels.filter(key => runtime.errors[key]).map(key => regions[key])
   if (!failed.length) return ""
   const stamp = runtime.lastUpdated ? `，仍显示 ${formatDateTime(runtime.lastUpdated)} 的数据` : ""
   return `${failed.join("、")}读取失败${stamp}。`
@@ -46,6 +46,7 @@ async function loadBadge() {
 }
 
 function stopReading() {
+  api.abort("usage")
   generation++
   for (const key of channels) api.abort(key)
 }
@@ -93,7 +94,26 @@ async function loadTraffic(changed = false) {
   }
 
   // 只有用户选中排行项才查关联分布，选中关联项后才查连接。所有标签已知，可并行读取。
+  const period = filters.range === "previous" ? "previous" : "current"
+  const target = runtime.cycles?.[period]
+  if (runtime.usage?.start !== target) runtime.usage = null
+  async function loadUsage() {
+    if (!target) return
+    try {
+      const result = await api.fetchUsage(period)
+      if (ticket !== generation) return
+      if (result?.start !== target || !Number.isFinite(result.usedBytes) || !result.quotaBytes) throw new Error()
+      runtime.usage = result
+      runtime.usageError = false
+    } catch (error) {
+      if (ticket === generation && !isAbortError(error)) {
+        runtime.usageError = true
+        runtime.usage = null
+      }
+    }
+  }
   await Promise.all([
+    loadUsage(),
     collect("ranking", api.fetchAggregate(params.aggregate)),
     collect("trend", api.fetchTrend(params.trend)),
     params.secondary && collect("secondary", api.fetchSecondary(params.secondary)),
@@ -120,7 +140,8 @@ function canRefresh() {
 }
 
 async function renewCatalog() {
-  const { domainGroupingEnabled, retentionDays } = settings
+  const { domainGroupingEnabled, dailyDays } = settings
+  const cycles = JSON.stringify(runtime.cycles)
   try {
     applyDeviceCatalog(await api.fetchCatalog(shouldRequestLive()))
     runtime.catalogError = ""
@@ -128,8 +149,12 @@ async function renewCatalog() {
     if (!isAbortError(error)) runtime.catalogError = "无法更新设备状态，请检查连接后刷新重试。"
     return
   }
+  if (analysis.secondary && filters.start < runtime.minuteStart) {
+    setSecondary(null)
+    return
+  }
   if (domainGroupingEnabled !== settings.domainGroupingEnabled ||
-      (filters.range === "summaryMax" && retentionDays !== settings.retentionDays)) {
+      cycles !== JSON.stringify(runtime.cycles) || (filters.range === "summaryMax" && dailyDays !== settings.dailyDays)) {
     reloadScope(domainGroupingEnabled !== settings.domainGroupingEnabled)
   }
 }

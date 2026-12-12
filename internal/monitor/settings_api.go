@@ -18,9 +18,10 @@ func validControllerURL(raw string) bool {
 func (s *service) handleDashboardSettings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method == http.MethodGet {
+		_, h, d := s.retentionPolicy()
 		s.mu.Lock()
 		snapshot := map[string]any{
-			"mihomo": s.mihomoSettings, "domainGroupingEnabled": s.domainGroupingEnabled,
+			"plan": s.plan, "hourlyDays": h, "dailyDays": d, "mihomo": s.mihomoSettings, "domainGroupingEnabled": s.domainGroupingEnabled,
 			"filterDirectTraffic": s.filterDirectTraffic, "retentionDays": s.aggregateRetentionDays,
 		}
 		s.mu.Unlock()
@@ -32,6 +33,8 @@ func (s *service) handleDashboardSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var input struct {
+		policyInput
+		Plan   json.RawMessage `json:"plan"`
 		Mihomo struct {
 			URL    *string `json:"url"`
 			Secret *string `json:"secret"`
@@ -63,20 +66,12 @@ func (s *service) handleDashboardSettings(w http.ResponseWriter, r *http.Request
 		writeError(w, 400, errors.New("请填写有效的 HTTP 或 HTTPS 控制器地址，未配置控制器时请将密钥留空"))
 		return
 	}
-	if err := storeSettings(s.db, controller, map[string]string{
-		"domain_grouping_enabled":  strconv.FormatBool(*input.Grouping),
-		"filter_direct_traffic":    strconv.FormatBool(*input.Direct),
-		"aggregate_retention_days": strconv.Itoa(input.Retention),
+	if status, err := s.savePolicy(input.Retention, input.policyInput, input.Plan, controller, map[string]string{
+		"domain_grouping_enabled": strconv.FormatBool(*input.Grouping), "filter_direct_traffic": strconv.FormatBool(*input.Direct),
 	}); err != nil {
-		writeError(w, 500, errors.New("无法写入本地设置，本次修改未生效"))
+		policyError(w, status, err)
 		return
 	}
-	s.mu.Lock()
-	if controller != nil {
-		s.setMihomoSettingsLocked(settings)
-	}
-	s.domainGroupingEnabled, s.filterDirectTraffic, s.aggregateRetentionDays = *input.Grouping, *input.Direct, input.Retention
-	s.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true, "url": settings.URL})
 }
 
@@ -159,30 +154,35 @@ func (s *service) handleDirectTrafficFilterSettings(w http.ResponseWriter, r *ht
 }
 
 func (s *service) handleRetentionSettings(w http.ResponseWriter, r *http.Request) {
-	type retentionResponse struct {
+	type payload struct {
+		policyInput
 		Days int `json:"days"`
 	}
-	switch r.Method {
-	case http.MethodGet:
-		writeJSON(w, http.StatusOK, retentionResponse{Days: s.currentRetentionDays()})
-	case http.MethodPut:
-		var payload retentionResponse
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			writeError(w, http.StatusBadRequest, errors.New("invalid json body"))
+	if r.Method == http.MethodPut {
+		var input payload
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			writeError(w, 400, err)
 			return
 		}
-		if payload.Days < 1 || payload.Days > 365 {
-			writeError(w, http.StatusBadRequest, errors.New("days must be between 1 and 365"))
+		s.controlMu.Lock()
+		defer s.controlMu.Unlock()
+		if status, err := s.savePolicy(input.Days, input.policyInput, nil, nil, map[string]string{}); err != nil {
+			policyError(w, status, err)
 			return
 		}
-		if err := s.updateRetentionDays(payload.Days); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, retentionResponse{Days: s.currentRetentionDays()})
-	default:
+	} else if r.Method != http.MethodGet {
 		writeMethodNotAllowed(w)
+		return
 	}
+	m, h, d := s.retentionPolicy()
+	writeJSON(w, 200, payload{Days: m, policyInput: policyInput{Hourly: &h, Daily: &d}})
+}
+
+func policyError(w http.ResponseWriter, status int, err error) {
+	if status == 500 {
+		err = errors.New("无法写入本地设置，本次修改未生效")
+	}
+	writeError(w, status, err)
 }
 
 func validateAutoSwitchSettings(settings autoSwitchSettings) error {

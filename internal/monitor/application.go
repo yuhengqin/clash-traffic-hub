@@ -39,10 +39,9 @@ type service struct {
 	uploadURL              string
 	uploadInterval         time.Duration
 	uploadClient           *http.Client
-	clockOffsetMS          int64 // owned by the uploader
-	lastLoggedShiftMS      int64 // owned by the uploader
-	summaryWake            chan struct{}
-	maintenanceMu          sync.Mutex   // 串行执行 WAL 检查点和逐日补建，先于 trafficMu 获取。
+	clockOffsetMS          int64        // owned by the uploader
+	lastLoggedShiftMS      int64        // owned by the uploader
+	maintenanceMu          sync.Mutex   // 串行执行 WAL 检查点和清理，先于 trafficMu 获取。
 	trafficMu              sync.RWMutex // protects buffer-to-database transfers and summary reads
 	syncVer                int64        // protected by trafficMu
 	db                     *sql.DB
@@ -63,10 +62,12 @@ type service struct {
 	lastCleanup            time.Time
 	lastVacuum             time.Time
 	lastCheckpoint         time.Time
-	lastSummaryBuild       time.Time
 	aggregateBuffer        map[bucketKey]*aggregatedEntry
 	hostMinuteWindows      map[string]*hostTrafficWindow
 	aggregateRetentionDays int
+	hourlyDays, dailyDays  int
+	plan                   *billingPlan
+	observed               map[int64]bool
 }
 
 // application owns the runtime components (database, service, HTTP server and
@@ -82,7 +83,6 @@ type application struct {
 	cancel        context.CancelFunc
 	collectorDone chan struct{}
 	uploaderDone  chan struct{}
-	summaryDone   chan struct{}
 	serverErr     chan error
 	shutdownOnce  sync.Once
 	shutdownErr   error
@@ -105,11 +105,7 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		return nil, errors.New("TRAFFIC_MONITOR_DEVICE_ID cannot be all")
 	}
 	cfg.UploadInterval = uploadIntervalOrDefault(cfg.UploadInterval)
-	open := storage.Open
-	if cfg.HubMode {
-		open = storage.OpenHub
-	}
-	db, err := open(dbPath, cfg.DeviceID)
+	db, err := storage.Open(dbPath, cfg.DeviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +130,8 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	}
 
 	var syncVer int64
-	if err := db.QueryRow(`SELECT COALESCE(MAX(sync_ver), 0) FROM traffic_aggregated WHERE device_id = ?`,
+	if err := db.QueryRow(`SELECT MAX(COALESCE((SELECT MAX(sync_ver) FROM minutes WHERE device_id=?1 AND sync_ver>0),0),
+ COALESCE((SELECT MAX(sync_ver) FROM idle_uploads WHERE device_id=?1),0))`,
 		cfg.DeviceID).Scan(&syncVer); err != nil {
 		return closeDBOnError(fmt.Errorf("load local sync version: %w", err))
 	}
@@ -146,28 +143,28 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	syncVer = maxInt64(syncVer, cursor)
 
 	svc := &service{
-		deviceID:               cfg.DeviceID,
-		sampled:                make(chan struct{}, 1),
-		hubMode:                cfg.HubMode,
-		uploadURL:              cfg.UploadURL,
-		uploadInterval:         cfg.UploadInterval,
-		syncVer:                syncVer,
-		db:                     db,
-		client:                 &http.Client{Timeout: 10 * time.Second},
-		now:                    time.Now,
-		cfg:                    cfg,
-		mihomoSettings:         runtimeSettings,
-		domainGroupingEnabled:  loadDomainGroupingEnabled(db),
-		filterDirectTraffic:    loadFilterDirectTraffic(db),
-		aggregateRetentionDays: loadRetentionDays(db),
-		lastConnections:        make(map[string]connection),
-		lastVacuum:             time.Now(),
-		aggregateBuffer:        make(map[bucketKey]*aggregatedEntry),
-		hostMinuteWindows:      make(map[string]*hostTrafficWindow),
+		deviceID:              cfg.DeviceID,
+		sampled:               make(chan struct{}, 1),
+		hubMode:               cfg.HubMode,
+		uploadURL:             cfg.UploadURL,
+		uploadInterval:        cfg.UploadInterval,
+		syncVer:               syncVer,
+		db:                    db,
+		client:                &http.Client{Timeout: 10 * time.Second},
+		now:                   time.Now,
+		cfg:                   cfg,
+		mihomoSettings:        runtimeSettings,
+		domainGroupingEnabled: loadDomainGroupingEnabled(db),
+		filterDirectTraffic:   loadFilterDirectTraffic(db),
+
+		lastConnections:   make(map[string]connection),
+		lastVacuum:        time.Now(),
+		aggregateBuffer:   make(map[bucketKey]*aggregatedEntry),
+		hostMinuteWindows: make(map[string]*hostTrafficWindow),
 	}
 
-	if svc.hubMode {
-		svc.summaryWake = make(chan struct{}, 1)
+	if err := svc.loadPolicy(); err != nil {
+		return closeDBOnError(err)
 	}
 	handler := svc.routes()
 	if svc.staticErr != nil {
@@ -190,13 +187,6 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 }
 
 func (a *application) start() {
-	if a.svc.hubMode {
-		a.summaryDone = make(chan struct{})
-		go func() {
-			defer close(a.summaryDone)
-			a.svc.runSummaryWorker(a.ctx)
-		}()
-	}
 	collectorDone := a.collectorDone
 	go func() {
 		defer close(collectorDone)
@@ -250,7 +240,7 @@ func (a *application) shutdownApplication() error {
 	for _, worker := range []struct {
 		name string
 		done <-chan struct{}
-	}{{"collector", a.collectorDone}, {"uploader", a.uploaderDone}, {"summary", a.summaryDone}} {
+	}{{"collector", a.collectorDone}, {"uploader", a.uploaderDone}} {
 		if worker.done == nil {
 			continue
 		}
@@ -281,12 +271,6 @@ func (a *application) shutdownApplication() error {
 	}
 	if flushErr != nil {
 		errs = append(errs, fmt.Errorf("flush aggregate buffer: %w", flushErr))
-	}
-	if !a.svc.hubMode {
-		if err := storage.BackfillSummary(a.db, time.Now().UnixMilli()); err != nil {
-			log.Printf("build traffic summary on shutdown: %v", err)
-			errs = append(errs, fmt.Errorf("build traffic summary: %w", err))
-		}
 	}
 	if err := a.db.Close(); err != nil {
 		log.Printf("close database on shutdown: %v", err)

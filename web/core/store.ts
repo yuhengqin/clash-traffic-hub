@@ -1,7 +1,7 @@
 import { computed, reactive, shallowReactive } from "vue"
 import { formatPercent } from "./utils.ts"
 import type {
-  Analysis, Bounds, Catalog, Dimension, Device, Filters, Lists, ListState, Mode, Navigation,
+  Analysis, Bounds, Catalog, Cycles, Usage, Dimension, Device, Filters, Lists, ListState, Mode, Navigation,
   OriginalRange, PlotPoint, Preset, Range, Region, Settings, Snapshot,
 } from "./models.ts"
 
@@ -30,7 +30,7 @@ function preference(key: keyof typeof keys, value?: string) {
 }
 
 /** 解析旧版毫秒预设。目录到达后以实际保留天数重新核对动态汇总选项。 */
-export function normalizeRange(value: string | null | undefined, summaryDays = 120): Preset {
+export function normalizeRange(value: string | null | undefined, summaryDays = 63): Preset {
   if (!value) return "today"
   if (["1h", "today", "yesterday", "summaryMax"].includes(value)) return value as Preset
   if (value === "0") return "today"
@@ -42,7 +42,12 @@ export function normalizeRange(value: string | null | undefined, summaryDays = 1
 }
 
 /** 计算本地日历预设的左闭右开区间。近一小时包括当前分钟。 */
-export function presetRange(range: Preset, now = Date.now(), summaryDays = 120) {
+export function presetRange(range: Preset, now = Date.now(), summaryDays = 63): Bounds {
+  if (range === "current" || range === "previous") {
+    const c = state.runtime.cycles
+    if (!c) return presetRange("today", now, summaryDays)
+    return range === "current" ? { start: c.current, endExclusive: c.next } : { start: c.previous, endExclusive: c.current }
+  }
   if (range === "1h") {
     const endExclusive = (Math.floor(now / MINUTE) + 1) * MINUTE
     return { start: endExclusive - HOUR, endExclusive }
@@ -111,6 +116,8 @@ export const state = reactive({
     devices: [], trend: [], ranking: [], secondary: [], details: [],
   }),
   runtime: {
+    minuteStart: 0, hourStart: 0,
+    cycles: undefined as Cycles | undefined, usage: null as Usage | null, usageError: false,
     ready: false, loading: false, hubMode: false, localControls: false, localDeviceId: "",
     refreshing: false, pending: new Set<Region>(),
     samplingStatus: undefined as Catalog["samplingStatus"],
@@ -120,21 +127,26 @@ export const state = reactive({
   },
   settings: {
     open: false, firstRun: false, mihomo: null as Settings["mihomo"] | null,
-    domainGroupingEnabled: false, filterDirectTraffic: null as boolean | null, retentionDays: 30,
+    domainGroupingEnabled: false, filterDirectTraffic: null as boolean | null, retentionDays: 7,
+    hourlyDays: 31, dailyDays: 63, plan: null as Settings["plan"],
   },
   autoSwitch: { open: false, enabled: null as boolean | null },
 })
 
 function queryChanged(notice = "") {
   const { runtime } = state
+  if (state.analysis.secondary && state.filters.start < runtime.minuteStart) {
+    state.analysis.secondary = null
+    notice ||= "所选时段的连接明细已过期，已返回关联分布。"
+  }
   runtime.notice = notice
   runtime.deferred = shallowReactive({})
   runtime.revision++
 }
 
-/** 当前可选的最长汇总天数，随本机明细保留期变化。 */
+/** 当前可选的最长汇总天数。 */
 export function summaryMaxDays(current = state) {
-  return Math.min(1460, current.settings.retentionDays * 4)
+  return current.settings.dailyDays
 }
 
 /** 选择预设，或传入 setRange("custom", { start, endExclusive }) 设置精确区间。 */
@@ -234,11 +246,11 @@ export function shouldRequestLive(current = state, now = Date.now(), visible = !
 }
 
 function allowedDimension(dimension: Dimension): Dimension {
-  const { mode, device } = state.filters
+  const { device } = state.filters
   if (dimension === "device" && (!isMultiDeviceMode() || device !== "all")) {
-    return mode === "summary" ? "host" : "process"
+    return "process"
   }
-  return dimension === "process" && mode === "summary" ? "host" : dimension
+  return dimension
 }
 
 /** 初次按 URL、偏好、运行角色选择设备。刷新目录时不静默切换失联的设备。 */
@@ -254,7 +266,17 @@ export function applyDeviceCatalog(catalog: Catalog, now = Date.now()) {
   })
   state.runtime.samplingStatus = state.runtime.localControls ? catalog.samplingStatus : undefined
   state.data.devices = devices
-  Object.assign(state.settings, { domainGroupingEnabled, retentionDays })
+  Object.assign(state.settings, { domainGroupingEnabled, retentionDays, hourlyDays: catalog.hourlyDays ?? 31, dailyDays: catalog.dailyDays ?? 63 })
+  const hadPlan = !!state.runtime.cycles
+  state.runtime.minuteStart = catalog.minuteStart ?? 0
+  state.runtime.hourStart = catalog.hourStart ?? 0
+  state.runtime.cycles = catalog.cycles
+  if (!catalog.cycles) state.runtime.usage = null
+  if (!initial && hadPlan !== !!catalog.cycles) {
+    state.filters.range = catalog.cycles ? "current" : "today"
+    state.runtime.originalRangeSnapshot = null
+    refreshRange(now)
+  }
   const available = new Set(devices.map(item => item.deviceId))
   if (isMultiDeviceMode()) available.add("all")
   else available.add(localDeviceId)
@@ -262,7 +284,7 @@ export function applyDeviceCatalog(catalog: Catalog, now = Date.now()) {
     const requested = new URLSearchParams(window.location.search).get("device")
     state.filters.device = [requested, preference("device")].find(id => id && available.has(id))
       ?? (hubMode ? "all" : localDeviceId)
-    state.filters.range = normalizeRange(savedRange, summaryMaxDays())
+    state.filters.range = catalog.cycles ? "current" : normalizeRange(savedRange, summaryMaxDays())
     refreshRange(now)
   }
   if (!available.has(state.filters.device)) throw new Error("所选设备暂不可用，请重新选择设备")
@@ -283,7 +305,7 @@ function updateSource(device: string) {
 }
 
 export function setSecondary(label: string | null) {
-  if (state.filters.mode === "summary" || !state.analysis.focus) return
+  if (state.filters.mode === "summary" || !state.analysis.focus || (label && state.filters.start < state.runtime.minuteStart)) return
   state.analysis.secondary = label
   state.lists.detail.page = 0
   queryChanged()
@@ -306,19 +328,13 @@ export function setDevice(device: string) {
   resetAnalysis(allowedDimension(state.analysis.dimension))
 }
 
-/** 应用分析仅提供细节。切到汇总时改用主机并清除应用条件。 */
+/** 切换模式保留排行和聚焦，只退出连接明细。 */
 export function setMode(mode: Mode) {
   if (!["summary", "detail"].includes(mode) || state.filters.mode === mode) return
   state.filters.mode = mode
   preference("mode", mode)
   const { analysis } = state
   const dimension = allowedDimension(analysis.dimension)
-  if (mode === "summary" && analysis.dimension === "process") {
-    const notice = analysis.focus !== null
-      ? `汇总按主机显示，已清除应用筛选「${focusLabel(analysis)}」。`
-      : "应用仅提供明细，已显示主机汇总。"
-    return resetAnalysis(dimension, notice)
-  }
   if (dimension !== analysis.dimension) return resetAnalysis(dimension)
   state.analysis.secondary = null
   state.lists.detail.page = 0
@@ -327,7 +343,7 @@ export function setMode(mode: Mode) {
 
 /** 仅设备聚焦可以跨维度继承。一次变更只发出一次 query 通知。 */
 export function setDimension(dimension: Dimension) {
-  const { analysis, filters } = state
+  const { analysis } = state
   if (!Object.hasOwn(dimensions, dimension) || dimension === analysis.dimension) return
   if (dimension === "device" && allowedDimension(dimension) !== "device") return
   let notice = ""
@@ -337,11 +353,6 @@ export function setDimension(dimension: Dimension) {
     } else {
       notice = `查看${dimensions[dimension]}时已移除${dimensions[analysis.dimension]}筛选「${focusLabel(analysis)}」。`
     }
-  }
-  if (dimension === "process" && filters.mode === "summary") {
-    filters.mode = "detail"
-    preference("mode", "detail")
-    notice ||= "应用仅提供明细，已切换到细节。"
   }
   preference("dimension", dimension)
   resetAnalysis(dimension, notice)
@@ -356,21 +367,13 @@ export function setFocus(label: string | null) {
   queryChanged()
 }
 
-/** 应用明细已过期时，原子切换汇总口径，避免发送应用汇总查询。 */
-export function useArchiveSummary(dimension: "device" | "host") {
-  if (dimension === "device" && isMultiDeviceMode()) updateSource("all")
-  state.filters.mode = "summary"
-  preference("mode", "summary")
-  preference("dimension", dimension)
-  resetAnalysis(allowedDimension(dimension))
-}
-
-/** 清除全部筛选，回到默认设备、今天和当前模式下的默认维度。 */
+/** 清除全部筛选，回到默认设备、默认时段和当前模式下的默认维度。 */
 export function clearFilters() {
   updateSource(isMultiDeviceMode() ? "all" : state.runtime.localDeviceId)
-  Object.assign(state.filters, { range: "today", ...presetRange("today") })
+  const range = state.runtime.cycles ? "current" : "today"
+  Object.assign(state.filters, { range, ...presetRange(range) })
   state.runtime.originalRangeSnapshot = null
-  preference("range", "today")
+  preference("range", range)
   preference("dimension", "device")
   resetAnalysis(allowedDimension("device"))
 }
@@ -389,23 +392,32 @@ export function restoreNavigation(snapshot: Navigation) {
   queryChanged()
 }
 
+/** 跨入日归档后使用 UTC 日界线，避免把完整日桶强行拆成本地的两个日期。 */
+function chartScale({ filters, runtime }: typeof state) {
+  const { start, endExclusive } = filters
+  const utc = start < runtime.hourStart
+  const bucket = Math.max(bucketSize(start, endExclusive), utc ? DAY : start < runtime.minuteStart ? HOUR : MINUTE)
+  const offset = -new Date(start).getTimezoneOffset()
+  return { bucket, utc, utcOffset: utc || (start < runtime.minuteStart && offset % 60) ? 0 : offset }
+}
+
 /** 从同一份筛选状态生成各请求的参数。无可用父项时对应下级返回 null。 */
 export function queryParams(current = state) {
   const { filters, analysis, settings } = current
   const { dimension, focus, secondary } = analysis
   const primary = focus
+  const { bucket, utcOffset } = chartScale(current)
   const range = { ...toApiRange(filters), summary: filters.mode === "summary" ? 1 : undefined }
   const byDevice = dimension === "host" && !settings.domainGroupingEnabled
   return {
     aggregate: { ...range, dimension },
     trend: {
-      ...range, bucket: bucketSize(filters.start, filters.endExclusive),
-      utcOffset: -new Date(filters.start).getTimezoneOffset(),
+      ...range, bucket, utcOffset,
       ...(focus ? { dimension, label: focus } : {}),
     },
     secondary: !primary ? null : byDevice ? { ...range, host: primary, group: "device" }
       : { ...range, dimension, label: primary },
-    details: filters.mode === "summary" || !primary || !secondary ? null : byDevice
+    details: filters.mode === "summary" || filters.start < current.runtime.minuteStart || !primary || !secondary ? null : byDevice
       ? { ...range, dimension: "device", primary: secondary, secondary: primary }
       : { ...range, dimension, primary, secondary },
   }
@@ -429,18 +441,9 @@ function itemCount({ data, analysis, settings }: typeof state) {
 /** 趋势图只依赖时间范围和趋势数据。保留未来与归档缺口的位置，但不画成零流量。 */
 export function computeTrend(current = state, now = Date.now()) {
   const { data, filters } = current
-  const bucketMs = bucketSize(filters.start, filters.endExclusive)
-  // 日汇总余量只标在一个桶上，同一 UTC 日的其他空桶也无法确认是零流量。
-  const archivedDays = new Set()
-  if (filters.mode === "summary" && bucketMs < DAY) {
-    for (const point of data.trend) {
-      if ((point.archivedUpload ?? 0) > 0 || (point.archivedDownload ?? 0) > 0) {
-        archivedDays.add(Math.floor(point.timestamp / DAY) * DAY)
-      }
-    }
-  }
+  const { bucket: bucketMs, utc } = chartScale(current)
   let upload = 0, download = 0, archivedBytes = 0, plottedBytes = 0, samples = 0
-  let peakPoint: PlotPoint | null = null, hasArchived = archivedDays.size > 0, hasInProgress = false
+  let peakPoint: PlotPoint | null = null, hasArchived = false, hasInProgress = false
   const plotPoints: PlotPoint[] = []
   for (const [index, point] of data.trend.entries()) {
     upload += point.upload
@@ -450,11 +453,11 @@ export function computeTrend(current = state, now = Date.now()) {
     const down = point.download - (point.archivedDownload ?? 0)
     const total = up + down
     archivedBytes += point.upload + point.download - total
-    const future = point.timestamp > now
+    const future = point.timestamp > now || point.coverage === "future"
     const endExclusive = Math.min(data.trend[index + 1]?.timestamp ?? filters.endExclusive, point.timestamp + bucketMs)
     const inProgress = !future && now < endExclusive
     const archivedOnly = !future && total === 0 && (Boolean(point.archived) ||
-      (filters.mode === "summary" && archivedDays.has(Math.floor(point.timestamp / DAY) * DAY)))
+      point.coverage === "expired" || point.coverage === "unobserved")
     const plot = { ...point, upload: up, download: down, total, endExclusive, future, inProgress, archivedOnly }
     if (!future && !archivedOnly) {
       hasInProgress ||= inProgress
@@ -466,9 +469,14 @@ export function computeTrend(current = state, now = Date.now()) {
   }
   const total = upload + download
   return {
-    total, upload, download, bucketMs, plotPoints, peakPoint, hasArchived, hasInProgress, archivedBytes,
+    total, upload, download, bucketMs, utc, plotPoints, peakPoint, hasArchived, hasInProgress, archivedBytes,
     archivedOnly: hasArchived && samples === 0,
-    averageBytesPerBucket: !hasArchived && samples ? plottedBytes / samples : null,
+    noDetails: data.trend.some(p => p.noDetails),
+    inexact: data.trend.some(p => p.inexact),
+    expired: data.trend.some(p => p.coverage === "expired"),
+    partial: data.trend.some(p => p.coverage === "partial" || p.coverage === "unobserved"),
+    unavailable: !samples && !total,
+    averageBytesPerBucket: !hasArchived && !data.trend.some(p => p.coverage === "partial" || p.coverage === "unobserved" || p.coverage === "expired") && samples ? plottedBytes / samples : null,
   }
 }
 

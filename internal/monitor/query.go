@@ -16,12 +16,16 @@ type aggregatedData struct {
 }
 
 type trendPoint struct {
-	Archived         bool  `json:"archived,omitempty"`
-	ArchivedUpload   int64 `json:"archivedUpload,omitempty"`
-	ArchivedDownload int64 `json:"archivedDownload,omitempty"`
-	Timestamp        int64 `json:"timestamp"`
-	Upload           int64 `json:"upload"`
-	Download         int64 `json:"download"`
+	Coverage         string `json:"coverage,omitempty"`
+	Precision        string `json:"precision,omitempty"`
+	Inexact          bool   `json:"inexact,omitempty"`
+	NoDetails        bool   `json:"noDetails,omitempty"`
+	Archived         bool   `json:"archived,omitempty"`
+	ArchivedUpload   int64  `json:"archivedUpload,omitempty"`
+	ArchivedDownload int64  `json:"archivedDownload,omitempty"`
+	Timestamp        int64  `json:"timestamp"`
+	Upload           int64  `json:"upload"`
+	Download         int64  `json:"download"`
 }
 
 type connectionDetail struct {
@@ -146,38 +150,21 @@ func (s *service) queryProxyStats(dimension, parentLabel, host string, start, en
 func (s *service) queryByFilters(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) ([]aggregatedData, error) {
 	s.trafficMu.RLock()
 	defer s.trafficMu.RUnlock()
-	return s.queryByFiltersLocked(groupColumn, extraFilter, extraArgs, start, end, device...)
-}
-
-func (s *service) queryByFiltersLocked(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) ([]aggregatedData, error) {
-
-	merged := make(map[string]*aggregatedData)
-
-	filter, args := deviceFilter(device, extraFilter, extraArgs)
-	items, err := s.queryByFiltersFromAggregates(groupColumn, filter, args, start, end)
+	plan, err := s.selectRange(start, end, 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	mergeAggregatedDataRows(merged, items)
-
-	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(groupColumn, extraFilter, extraArgs, start, end, device...))
-
-	return sortedAggregatedDataRows(merged), nil
-}
-
-func (s *service) queryByFiltersFromAggregates(groupColumn, extraFilter string, extraArgs []any, start, endExclusive int64) ([]aggregatedData, error) {
-	if start < 0 || start > endExclusive {
-		return []aggregatedData{}, nil
+	merged := make(map[string]*aggregatedData)
+	filter, args := deviceFilter(device, extraFilter, extraArgs)
+	for _, part := range plan.spans {
+		items, err := part.group(groupColumn, filter, args, s.db)
+		if err != nil {
+			return nil, err
+		}
+		mergeAggregatedDataRows(merged, items)
 	}
-	return s.queryByFiltersFromTable(
-		"traffic_aggregated",
-		"bucket_end > ? AND bucket_start BETWEEN ? AND ?",
-		[]any{start, start - minuteMS + 1, endExclusive},
-		groupColumn,
-		extraFilter,
-		extraArgs,
-		"COALESCE(SUM(count), 0)",
-	)
+	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(groupColumn, extraFilter, extraArgs, max(start, plan.limits.Day), end, device...))
+	return sortedAggregatedDataRows(merged), nil
 }
 
 func (s *service) queryByFiltersFromBuffer(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) []aggregatedData {
@@ -194,9 +181,6 @@ func (s *service) queryByFiltersFromBuffer(groupColumn, extraFilter string, extr
 			continue
 		}
 		label := aggregateEntryFieldValue(entry, groupColumn)
-		if label == "" {
-			continue
-		}
 		row, ok := merged[label]
 		if !ok {
 			row = &aggregatedData{Label: label}
@@ -209,57 +193,6 @@ func (s *service) queryByFiltersFromBuffer(groupColumn, extraFilter string, extr
 	}
 
 	return sortedAggregatedDataRows(merged)
-}
-
-func (s *service) queryByFiltersFromTable(table, timeFilter string, timeArgs []any, groupColumn, extraFilter string, extraArgs []any, countExpr string) ([]aggregatedData, error) {
-	fromClause := table
-	// Unfiltered GROUP BY over traffic_aggregated: without a hint the planner
-	// picks a covering scan of the single-column dimension index, which touches
-	// every row and makes query time proportional to the whole table. Forcing the
-	// bucket index bounds the scan to the requested time range (e.g. ~35x faster
-	// for a 7-day view on a 1M+ row table).
-	if table == "traffic_aggregated" {
-		switch extraFilter {
-		case "":
-			fromClause += " INDEXED BY idx_traffic_aggregated_bucket"
-		case "device_id = ?":
-			fromClause += " INDEXED BY idx_traffic_aggregated_device_bucket"
-		}
-	}
-	base := `
-		SELECT ` + groupColumn + ` AS label,
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download,
-		       COALESCE(SUM(upload + download), 0) AS total,
-		       ` + countExpr + ` AS count
-		FROM ` + fromClause + `
-		WHERE ` + timeFilter
-
-	args := append([]any{}, timeArgs...)
-	if extraFilter != "" {
-		base += " AND " + extraFilter
-		args = append(args, extraArgs...)
-	}
-	base += `
-		GROUP BY ` + groupColumn + `
-		ORDER BY total DESC, label ASC
-	`
-
-	rows, err := s.db.Query(base, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	results := make([]aggregatedData, 0)
-	for rows.Next() {
-		var item aggregatedData
-		if err := rows.Scan(&item.Label, &item.Upload, &item.Download, &item.Total, &item.Count); err != nil {
-			return nil, err
-		}
-		results = append(results, item)
-	}
-	return results, rows.Err()
 }
 
 func mergeAggregatedDataRows(target map[string]*aggregatedData, items []aggregatedData) {

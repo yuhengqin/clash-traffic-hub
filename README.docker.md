@@ -4,7 +4,7 @@
 
 > 默认映射宿主机端口 `8080`。能访问 Hub 的局域网设备可以查看流量明细和提交统计，只在受信任的私网开放该端口。
 
-首次部署可从 [v2.9.0 发布页](https://github.com/yuhengqin/clash-traffic-hub/releases/tag/v2.9.0)下载并解压源码，在源码根目录选择 [Docker Compose](#使用-docker-compose) 或 [docker run](#使用-docker-run) 启动。镜像构建时会自动打包看板，宿主机无需安装 Node.js。已有容器请先看[升级步骤](#升级已有实例)。
+首次部署请准备与 Agent 相同的协议 5 开发版源码，在源码根目录选择 [Docker Compose](#使用-docker-compose) 或 [docker run](#使用-docker-run) 启动。镜像构建时会自动打包看板，宿主机无需安装 Node.js。已有容器请先看[升级步骤](#升级已有实例)。
 
 ## 使用 Docker Compose
 
@@ -20,14 +20,14 @@ docker compose ps
 
 以下示例使用默认宿主机端口 `8080`，请按实际映射替换。
 
-1. 在宿主机访问[健康检查](http://127.0.0.1:8080/health)，应返回 `{"status":"ok"}`。打开[看板](http://127.0.0.1:8080/)，确认页脚显示 v2.9.0。**保留原库升级时，先核对一段已知的历史流量。** 若记录缺失，先检查挂载路径，再启动 Agent。
+1. 在宿主机访问[健康检查](http://127.0.0.1:8080/health)，应返回 `{"status":"ok"}`。打开[看板](http://127.0.0.1:8080/)，确认页脚显示协议 5，访问 `/api/time` 检查 `protocolVersion` 为 `5`。**保留原库升级时，先核对一段已知的历史流量。** 若记录缺失，先检查挂载路径，再启动 Agent。
 2. 在 Agent 所在设备上访问 `http://192.168.1.10:8080/health`，应得到相同结果。将示例 IP 换成宿主机的私网 IP。如果设置了 `TRAFFIC_MONITOR_LAN_HOST`，请使用指定的主机名或 IP。
 3. 将上一步验证过的地址去掉 `/health`，作为 Agent 的上报地址，例如 `TRAFFIC_MONITOR_UPLOAD_URL=http://192.168.1.10:8080`。每台设备的 `TRAFFIC_MONITOR_DEVICE_ID` 必须唯一，默认 Hub 已使用 `hub`。
 4. [启动 Agent](./README.md#2-启动-agent) 后，在 Hub 看板「数据来源」中选择该设备。在 Agent 上产生持续流量，按[确认上报](./README.md#3-确认上报)核对总量增长和最近流量上报时间。仅收到心跳也会显示在线。
 
 ## 升级已有实例
 
-先阅读[升级须知](./README.md#升级须知)，从 [v2.9.0 发布页](https://github.com/yuhengqin/clash-traffic-hub/releases/tag/v2.9.0)下载新版源码。下面以默认容器名和挂载路径为例。
+先阅读[升级须知](./README.md#升级须知)，准备与 Agent 匹配的开发版源码。下面以默认容器名和挂载路径为例。
 
 1. 确认旧容器的 `/data` 已挂载到宿主机，记下实际路径和端口映射。要沿用原库时，记下一台设备在某个完整日期的流量，供升级后核对。让各 Agent 完成上报后正常退出，再按下表停止 Hub。
 2. 备份完整的数据目录、`.env`、部署配置和旧镜像。重新构建会复用 `clash-traffic-hub:local` 标签。
@@ -42,8 +42,8 @@ docker compose ps
 
 | 原版本 | 新版启动目录 |
 | --- | --- |
-| v2.8.0 或已使用版本 4 数据库的开发版 | 可在原目录更新源码，保留 `.env` 和 `./data`。若解压到新目录，请将原 `.env` 和停机后的完整数据目录复制到新版源码根目录，确认数据库位于 `./data/traffic_monitor.db`。 |
-| v2.7.1 或更早的发行版 | 将源码解压到新目录，执行 `cp -n .env.example .env`，参照原配置填写 `.env`，使用空的 `./data`。不要挂载旧库。各 Agent 也须使用新的空数据目录。 |
+| 已使用版本 5 数据库的开发版 | 可在原目录更新源码，保留 `.env` 和 `./data`。若解压到新目录，请将原 `.env` 和停机后的完整数据目录复制到新版源码根目录，确认数据库位于 `./data/traffic_monitor.db`。 |
+| v2.9.0、v2.8.0 或更早的发行版 | 将源码解压到新目录，执行 `cp -n .env.example .env`，参照原配置填写 `.env`，使用空的 `./data`。不要挂载旧库。各 Agent 也须使用新的空数据目录。 |
 
 在新版源码根目录执行 `docker compose up -d --build`，或按下方 [docker run](#使用-docker-run) 步骤重新构建和启动。按[验证部署](#验证部署)检查版本、历史记录和上报。
 

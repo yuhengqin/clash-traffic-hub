@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"traffic-monitor/internal/replication"
+	"traffic-monitor/internal/storage"
 )
 
 func (s *service) handleIngestBuckets(w http.ResponseWriter, r *http.Request) {
@@ -39,90 +40,75 @@ func (s *service) handleIngestBuckets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowMS := s.currentTime().UnixMilli()
-	if err := s.ingestBuckets(r.Context(), payload, nowMS); err != nil {
+	expired, err := s.acceptBatch(r.Context(), payload, nowMS)
+	if err != nil {
 		log.Printf("ingest buckets for %s: %v", payload.DeviceID, err)
 		writeError(w, http.StatusInternalServerError, errors.New("could not save traffic buckets"))
 		return
 	}
 	writeJSON(w, http.StatusOK, replication.Ack{
 		ProtocolVersion: replication.ProtocolVersion, HubID: id, Epoch: payload.Epoch, Watching: s.watch.Active(s.currentTime()), OK: true,
-		Accepted: len(payload.Buckets), ServerTimeMS: nowMS,
+		Digest: payload.Digest(), Expired: expired, Accepted: len(payload.Buckets), ServerTimeMS: nowMS,
 	})
 }
 
 func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, nowMS int64) error {
+	_, err := s.acceptBatch(ctx, payload, nowMS)
+	return err
+}
+
+func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, nowMS int64) (int, error) {
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
-
-	days := make(map[int64]struct{})
-	var lastBucketEnd, lastUploadAt int64
-	if len(payload.Buckets) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO traffic_aggregated
-			(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
-			 chains, rule_group, upload, download, count, agent_minute_id, sync_ver, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-			ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, agent_minute_id)
-			DO UPDATE SET upload = MAX(traffic_aggregated.upload, excluded.upload),
-			              download = MAX(traffic_aggregated.download, excluded.download),
-			              count = MAX(traffic_aggregated.count, excluded.count),
-			              updated_at = excluded.updated_at
-			WHERE excluded.upload > traffic_aggregated.upload OR excluded.download > traffic_aggregated.download
-			   OR excluded.count > traffic_aggregated.count
-		`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-
-		// 同一设备、清除代次和原始分钟只在首次接收时校时，之后始终沿用该落点。
-		place, err := tx.PrepareContext(ctx, `
-			INSERT INTO agent_minutes(device_id, epoch, agent_bucket_start, bucket_start)
-			VALUES (?, ?, ?, ?)
-			ON CONFLICT(device_id, epoch, agent_bucket_start) DO UPDATE SET bucket_start=agent_minutes.bucket_start
-			RETURNING id, bucket_start`)
-		if err != nil {
-			return err
-		}
-		defer place.Close()
-		type placement struct{ id, start int64 }
-		placements := make(map[int64]placement)
-		for _, b := range payload.Buckets {
-			slot, found := placements[b.AgentBucketStart]
-			if !found {
-				err := place.QueryRowContext(ctx, payload.DeviceID, payload.Epoch, b.AgentBucketStart, b.BucketStart).Scan(&slot.id, &slot.start)
-				if err != nil {
-					return err
-				}
-				placements[b.AgentBucketStart] = slot
-			}
-			b.BucketStart, b.BucketEnd = slot.start, slot.start+minuteMS
-			lastBucketEnd = max(lastBucketEnd, b.BucketEnd)
-			chains := defaultString(strings.TrimSpace(b.Chains), "[]")
-			res, err := stmt.ExecContext(ctx, payload.DeviceID, b.BucketStart, b.BucketEnd, b.SourceIP,
-				b.Host, b.DestinationIP, b.Process, b.Outbound, chains, b.RuleGroup, b.Upload, b.Download, b.Count, slot.id, nowMS)
-			if err != nil {
-				return err
-			}
-			changed, err := res.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if changed == 0 {
-				continue
-			}
-			// 请求可能在等待写锁时跨过午夜，按实际变更的日期失效已有汇总。
-			days[b.BucketStart/summaryBucketSize*summaryBucketSize] = struct{}{}
-		}
-		lastUploadAt = nowMS
+	w, err := storage.NewWriter(tx)
+	if err != nil {
+		return 0, err
 	}
-
+	_, _, days := s.retentionPolicy()
+	oldest := w.Limits.Day
+	if oldest == 0 {
+		// 初次维护前也不能确认并写入超期数据。之后以同一事务维护的实际边界为准。
+		oldest = (nowMS - int64(days)*summaryBucketSize) / summaryBucketSize * summaryBucketSize
+	}
+	var lastBucketEnd, lastUploadAt int64
+	var expired int
+	type placement struct{ id, start int64 }
+	placed := make(map[int64]placement)
+	for _, b := range payload.Buckets {
+		original := b.AgentBucketStart
+		slot, found := placed[original]
+		if !found {
+			slot.id, slot.start, err = w.Place(payload.DeviceID, payload.Epoch, original, b.BucketStart, oldest)
+			if err != nil {
+				return 0, err
+			}
+			placed[original] = slot
+		}
+		if slot.id == 0 || slot.start < oldest {
+			expired++
+			continue
+		}
+		if b.ObservedOnly {
+			if err := w.Observe(payload.DeviceID, slot.start); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		lastBucketEnd = max(lastBucketEnd, slot.start+minuteMS)
+		lastUploadAt = nowMS
+		err = w.Add(storage.Row{Device: payload.DeviceID, Start: slot.start, Origin: slot.id, Destination: b.DestinationIP,
+			Path:   storage.Path{Source: b.SourceIP, Host: b.Host, Process: b.Process, Outbound: b.Outbound, Chains: defaultString(strings.TrimSpace(b.Chains), "[]"), Rule: b.RuleGroup},
+			Values: storage.Values{Upload: b.Upload, Download: b.Download, Count: b.Count}})
+		if err != nil {
+			return 0, err
+		}
+	}
 	displayName := defaultString(strings.TrimSpace(payload.DisplayName), payload.DeviceID)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO devices (device_id, display_name, last_seen_at, last_upload_at, last_clock_offset_ms, last_bucket_end, heartbeat_ms)
@@ -132,20 +118,7 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 			last_clock_offset_ms = excluded.last_clock_offset_ms, heartbeat_ms = excluded.heartbeat_ms,
 			last_bucket_end = MAX(devices.last_bucket_end, excluded.last_bucket_end)
 	`, payload.DeviceID, displayName, nowMS, lastUploadAt, payload.ClockOffsetMS, lastBucketEnd, payload.HeartbeatMS); err != nil {
-		return err
+		return 0, err
 	}
-	// 同一事务写入明细并移除过期汇总，查询可立即用分钟记录补齐缺口。
-	for day := range days {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM traffic_summary WHERE device_id=? AND bucket_start=?", payload.DeviceID, day); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	// 末批可能只有当日记录或重试，前面批次仍可能留下历史缺口。
-	if !payload.More && len(payload.Buckets) > 0 {
-		s.requestSummary()
-	}
-	return nil
+	return expired, tx.Commit()
 }

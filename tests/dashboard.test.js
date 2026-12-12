@@ -5,7 +5,7 @@ import {
   state, applyDeviceCatalog, applySnapshot, bucketSize, canUseLocalControls, clearFilters,
   computeDerivedMetrics, expandToFullUTCDays, inputRange, layer, presetRange, queryParams, restoreOriginalRange,
   setDevice, setDimension, setFocus, setInteractiveRegion, setMode, setRange, setSecondary, shouldRequestLive,
-  useArchiveSummary, zoomToWindow,
+  zoomToWindow,
 } from "../web/core/store.ts"
 import { around, plottable, verticalScale } from "../web/core/trend.ts"
 import { controllerAddress, formatPercent, bytesToMegabytes, megabytesToBytes, secondsToMinutes } from "../web/core/utils.ts"
@@ -71,13 +71,11 @@ test("逐层查询，设备聚焦可继承，未点选时不请求明细", t => 
   assert.equal(queryParams().details.secondary, "cdn.example.org")
   assert.equal(queryParams().trend.label, "Browser")
   setMode("summary")
-  assert.equal(layer.value, "ranking")
-  assert.equal(state.analysis.dimension, "host")
-  assert.match(state.runtime.notice, /清除应用筛选/)
+  assert.equal(layer.value, "secondary")
+  assert.equal(state.analysis.dimension, "process")
+  assert.equal(state.analysis.focus, "Browser")
   assert.equal(queryParams().details, null)
-  setDimension("process")
-  assert.equal(state.filters.mode, "detail")
-  useArchiveSummary("device")
+  setDevice("all")
   assert.equal(state.filters.device, "all")
   assert.equal(state.filters.mode, "summary")
 })
@@ -120,7 +118,7 @@ test("未来、历史缺口和零流量分别处理，整日余量只计入合�
     analysis: { dimension: "rule", focus: "MATCH" },
     data: { ...state.data, ranking: [{ label: "MATCH", total: 110 }], trend: [
       { timestamp: start, upload: 10, download: 90, archived: true, archivedDownload: 90 },
-      { timestamp: start + minute, upload: 0, download: 0 },
+      { timestamp: start + minute, upload: 0, download: 0, archived: true },
       { timestamp: start + 2 * minute, upload: 0, download: 10 },
       { timestamp: start + 3 * minute, upload: 0, download: 0 },
     ] },
@@ -137,7 +135,7 @@ test("未来、历史缺口和零流量分别处理，整日余量只计入合�
   assert.deepEqual(m.plotPoints.map(plottable), [true, false, true, false])
   assert.deepEqual(expandToFullUTCDays(start + minute, start + day), { start, endExclusive: start + day })
   const normal = computeDerivedMetrics({
-    ...current, data: { ...current.data, trend: current.data.trend.slice(1) },
+    ...current, data: { ...current.data, trend: current.data.trend.slice(1).map(p => ({ ...p, archived: false })) },
   }, start + 2 * minute)
   assert.equal(normal.averageBytesPerBucket, 5)
   assert.equal(normal.focusShare, null)
@@ -231,4 +229,48 @@ test("清除请求丢失响应时不重试，不把未知结果视为失败或�
   }
   await assert.rejects(createApiClient(() => "mac").clearTraffic(), UnconfirmedWrite)
   assert.deepEqual(requests, [["/api/traffic/logs", "DELETE"]])
+})
+
+test("按服务器账期切换，跨入归档后使用可用粒度，取消套餐恢复今天", t => {
+  setup(t)
+  const cycles = { previous: now - 45 * day, current: now - 14 * day, next: now + 14 * day, zone: "Asia/Shanghai" }
+  applyDeviceCatalog({ ...catalog, cycles, minuteStart: now - 7 * day, hourStart: now - 31 * day }, now)
+  assert.equal(state.filters.range, "current")
+  assert.deepEqual(presetRange("previous"), { start: cycles.previous, endExclusive: cycles.current })
+  setRange("previous", undefined, now)
+  assert.equal(queryParams().trend.utcOffset, 0)
+  assert.equal(queryParams().trend.end, cycles.current - 1)
+  assert.equal(shouldRequestLive(state, now, true), false)
+  setRange("custom", { start: now - 20 * day, endExclusive: now - 20 * day + hour })
+  assert.equal(queryParams().trend.bucket, hour)
+  setRange("custom", { start: now - 36 * day, endExclusive: now - 35 * day })
+  assert.equal(queryParams().trend.bucket, day)
+  applyDeviceCatalog(catalog, now)
+  assert.equal(state.filters.range, "today")
+})
+
+test("空白、过期和精度不足的桶没有零值，已采样的零流量可以绘制", () => {
+  const points = ["unobserved", "expired", "observed", "observed"].map((coverage, i) => ({
+    timestamp: now + minute * i, upload: 0, download: 0, coverage, archived: i === 2, inexact: i === 2,
+  }))
+  const metrics = computeDerivedMetrics({
+    ...state, filters: { start: now, endExclusive: now + hour }, data: { ...state.data, trend: points },
+  }, now + 4 * minute)
+  assert.deepEqual(metrics.plotPoints.map(plottable), [false, false, false, true])
+  assert.equal(metrics.inexact, true)
+  assert.equal(metrics.expired, true)
+  assert.equal(metrics.unavailable, false)
+})
+
+test("从连接明细切换到归档范围时返回关联分布并保留应用", t => {
+  setup(t)
+  applyDeviceCatalog({ ...catalog, minuteStart: now - 7 * day }, now)
+  setDimension("process")
+  setFocus("Browser")
+  setSecondary("example.org")
+  assert.equal(layer.value, "details")
+  setRange("30d", undefined, now)
+  assert.equal(layer.value, "secondary")
+  assert.equal(queryParams().secondary.label, "Browser")
+  assert.equal(queryParams().details, null)
 })

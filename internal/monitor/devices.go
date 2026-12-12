@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"traffic-monitor/internal/replication"
+	"traffic-monitor/internal/storage"
 )
 
 func (s *service) handleDevices(w http.ResponseWriter, r *http.Request) {
@@ -20,6 +21,12 @@ func (s *service) handleDevices(w http.ResponseWriter, r *http.Request) {
 	localControls, _ := s.requestAccess(r)
 	var bufferedEnd int64
 	s.trafficMu.RLock()
+	limits, err := storage.ReadLimits(s.db)
+	if err != nil {
+		s.trafficMu.RUnlock()
+		writeError(w, 500, err)
+		return
+	}
 	for _, entry := range s.aggregateBuffer {
 		bufferedEnd = max(bufferedEnd, entry.BucketEnd)
 	}
@@ -40,7 +47,13 @@ func (s *service) handleDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
+	_, h, d := s.retentionPolicy()
+	s.mu.Lock()
+	cycle := s.plan.cycles(now)
+	s.mu.Unlock()
 	result := devicesResponse{
+		MinuteStart: limits.Minute, HourStart: limits.Hour,
+		Cycles: cycle, HourlyDays: h, DailyDays: d,
 		LocalControls: localControls, RetentionDays: s.currentRetentionDays(), DomainGroupingEnabled: s.currentDomainGroupingEnabled(),
 		HubMode: s.hubMode, LocalDeviceID: deviceID, Devices: make([]deviceInfo, 0),
 	}
@@ -89,6 +102,11 @@ type deviceInfo struct {
 }
 
 type devicesResponse struct {
+	MinuteStart           int64        `json:"minuteStart"`
+	HourStart             int64        `json:"hourStart"`
+	Cycles                *cycles      `json:"cycles,omitempty"`
+	HourlyDays            int          `json:"hourlyDays"`
+	DailyDays             int          `json:"dailyDays"`
 	SamplingStatus        string       `json:"samplingStatus,omitempty"`
 	LocalControls         bool         `json:"localControls"`
 	RetentionDays         int          `json:"retentionDays"`

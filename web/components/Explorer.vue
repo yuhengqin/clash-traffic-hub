@@ -8,7 +8,6 @@ import {
 } from "@tabler/icons-vue"
 import { dimensions, getDirectPolicySummary, layer, metrics, setInteractiveRegion, state } from "../core/store.ts"
 import { refresh } from "../core/dashboard.ts"
-import { isPartialArchiveError } from "../core/api.ts"
 import { useNavigation } from "../core/navigation.ts"
 import { formatBytes, formatPercent } from "../core/utils.ts"
 import { byDevice, primaryName, primaryTitle, secondaryName, secondaryTitle } from "../core/labels.ts"
@@ -27,7 +26,7 @@ const title = computed(() => layer.value === "ranking" ? primaryTitle.value
 const itemLabel = computed(() => layer.value === "ranking" ? dimensions[analysis.dimension] : secondaryTitle.value)
 const name = computed(() => layer.value === "ranking" ? primaryName : secondaryName)
 const rowIcon = computed(() => layer.value === "ranking" ? icons[analysis.dimension] : byDevice.value ? IconDevices : IconWorld)
-const drillable = computed(() => layer.value === "ranking" || filters.mode === "detail")
+const drillable = computed(() => layer.value === "ranking" || (filters.mode === "detail" && filters.start >= runtime.minuteStart && !metrics.value.noDetails))
 const copyable = computed(() => layer.value === "ranking" ? ["process", "host"].includes(analysis.dimension) : !byDevice.value)
 const list = computed(() => layer.value === "ranking" ? state.lists.primary : state.lists.secondary)
 const page = computed(() => layer.value === "details" ? state.lists.detail : list.value)
@@ -56,10 +55,26 @@ const matches = computed(() => {
   const keys = searchKeys.value
   return ordered.value.filter((_, index) => keys[index].includes(keyword))
 })
-const length = computed(() => layer.value === "details" ? data.details.length : matches.value.length)
+const compact = computed(() => layer.value === "ranking" && !term.value &&
+  ["process", "host"].includes(analysis.dimension) && ordered.value.length > 20)
+const other = computed(() => {
+  if (!compact.value || list.value.expanded) return null
+  const tail = ordered.value.slice(20)
+  const bytes = tail.reduce((n, item) => n + item.total, 0)
+  return { count: tail.length, bytes, percent: formatPercent(bytes, total.value) }
+})
+const length = computed(() => layer.value === "details" ? data.details.length : other.value ? 20 : matches.value.length)
+async function toggleAll() {
+  const expand = !list.value.expanded
+  list.value.expanded = expand
+  list.value.page = 0
+  await nextTick()
+  const target = panel.value?.querySelector<HTMLElement>(expand ? "tbody tr:nth-child(21) button.name" : ".show-all")
+  target?.focus()
+}
 const last = computed(() => Math.max(0, Math.ceil(length.value / pageSize) - 1))
 const start = computed(() => page.value.page * pageSize)
-const records = computed(() => matches.value.slice(start.value, start.value + pageSize).map(row => {
+const records = computed(() => matches.value.slice(start.value, Math.min(length.value, start.value + pageSize)).map(row => {
   const text = name.value(row.label)
   const index = term.value ? text.toLowerCase().indexOf(term.value) : -1
   return { ...row, labelText: text, index }
@@ -72,10 +87,9 @@ const pending = computed(() => runtime.pending.has(layer.value))
 const failed = computed(() => runtime.errors[layer.value])
 const empty = computed(() => {
   if (pending.value) return "正在读取" + title.value + "…"
-  if (isPartialArchiveError(failed.value)) return "这个时段只能按整日查看，请在上方调整范围。"
   if (failed.value) return title.value + "读取失败"
   if (runtime.errors.trend && filters.mode === "detail") return "趋势读取失败，无法确认明细是否已过期。"
-  if (metrics.value.archivedOnly && filters.mode === "detail") return "明细已过期，请切换到汇总查看"
+  if (metrics.value.unavailable && !rows.value.length) return metrics.value.expired ? "所选时段已超出保留期" : "所选时段没有可用的采样记录"
   if (layer.value === "details") return "当前时段没有匹配的连接明细。请返回查看其他关联项或调整时间范围。"
   if (rows.value.length) return "当前列表中没有匹配的结果"
   return layer.value === "ranking" ? "所选时段暂无" + dimensions[analysis.dimension] + "记录" : "所选时段暂无关联记录"
@@ -201,9 +215,13 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
     <p v-if="analysis.dimension === 'rule' && layer === 'ranking'" class="rule-note muted">
       占比按已识别规则流量计算。未提供规则的流量仍计入顶部指标。
     </p>
+    <div v-if="compact" class="list-summary row muted">
+      <span>{{ other ? "前 20 项" : "全部" }} · 共 {{ rows.length }} 项 · 合计 {{ formatBytes(total) }}</span>
+      <button class="link show-all" :aria-expanded="!!list.expanded" @click="toggleAll">{{ other ? "查看全部" : "只看前 20 项" }}</button>
+    </div>
     <div v-if="!length" class="empty" role="status" :class="{ pending }">
       {{ empty }}
-      <button v-if="failed && !isPartialArchiveError(failed)" class="link" :disabled="runtime.loading" @click="refresh()">重试{{ title }}</button>
+      <button v-if="failed" class="link" :disabled="runtime.loading" @click="refresh()">重试{{ title }}</button>
       <button v-else-if="!pending && layer !== 'details' && term" class="link" @click="clearSearch">清除搜索</button>
       <button v-else-if="!pending && layer === 'details'" class="link" @click="back()">返回分布</button>
     </div>
@@ -250,6 +268,11 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
         </tr>
       </tbody>
     </table>
+    <button v-if="other" class="plain other" aria-expanded="false" @click="toggleAll">
+      <span>其他 {{ other.count }} 项</span>
+      <span>{{ formatBytes(other.bytes) }} · {{ other.percent }}</span>
+      <IconChevronRight aria-hidden="true" />
+    </button>
     <nav v-if="last" class="pager row" aria-label="列表分页">
       <button class="plain" :disabled="!page.page" @click="changePage(-1)">上一页</button>
       {{ start + 1 }}–{{ Math.min(length, start + pageSize) }} / {{ length }}

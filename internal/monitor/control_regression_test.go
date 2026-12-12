@@ -9,8 +9,6 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	"traffic-monitor/internal/storage"
 )
 
 func TestCollectorAndControlLifecycle(t *testing.T) {
@@ -69,7 +67,7 @@ func TestCollectorAndControlLifecycle(t *testing.T) {
 			a.collectOnce(ctx)
 			var stored int
 			must(a.db.QueryRow("select count(*) from traffic_aggregated").Scan(&stored))
-			if len(a.aggregateBuffer) > 0 || stored != 1 || a.lastSummaryBuild.IsZero() {
+			if len(a.aggregateBuffer) > 0 || stored != 1 || a.lastCleanup.IsZero() {
 				t.Fatalf("hub mode=%v: persisted=%d", hub, stored)
 			}
 		}
@@ -125,11 +123,11 @@ func TestCollectorAndControlLifecycle(t *testing.T) {
 		if len(sum) != 2 || len(det) != 2 || sum[0] != det[0] || sum[1] != det[1] {
 			t.Fatalf("detail=%+v summary=%+v", det, sum)
 		}
-		must(storage.BackfillSummary(h.db, now.UnixMilli()))
-		_, err = h.db.Exec("DELETE FROM traffic_aggregated")
+		must(h.expireTraffic(now.UnixMilli() + 40*summaryBucketSize))
+		archived, err := h.querySummaryProxyStats("sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)
 		must(err)
-		if _, err = h.querySummaryProxyStats("sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1); err == nil {
-			t.Fatal("archived day has no source-to-outbound mapping")
+		if len(archived) != 2 || archived[0] != det[0] || archived[1] != det[1] {
+			t.Fatalf("archived proxy breakdown: %+v", archived)
 		}
 	})
 }

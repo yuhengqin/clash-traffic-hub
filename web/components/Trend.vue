@@ -7,7 +7,6 @@ import { GridComponent } from "echarts/components"
 import { SVGRenderer } from "echarts/renderers"
 import type { Bounds, PlotPoint, Series } from "../core/models.ts"
 import { computeTrend, setInteractiveRegion, setRange, state, zoomToWindow } from "../core/store.ts"
-import { isPartialArchiveError } from "../core/api.ts"
 import { around, intervals, plottable, tick, verticalScale } from "../core/trend.ts"
 import { formatBytes, formatDateTime } from "../core/utils.ts"
 
@@ -21,6 +20,9 @@ const visible = reactive<Record<Series, boolean>>({ total: true, upload: true, d
 const keys = Object.keys(series) as Series[]
 const enabled = computed(() => keys.filter(key => visible[key]))
 const metrics = computed(() => computeTrend())
+function axisTick(at: number, bucket: number) {
+  return metrics.value.utc ? new Date(at).toISOString().slice(5, 10) : tick(at, bucket)
+}
 const points = computed(() => metrics.value.plotPoints.filter(p => !p.future))
 const peak = computed(() => metrics.value.peakPoint)
 const active = ref(-1)
@@ -38,13 +40,15 @@ let touched: number | null = null
 let press: { id: number; index: number; x: number; y: number; mouse: boolean } | null = null
 
 const note = computed(() => {
-  if (selected.value?.archivedOnly) return filters.mode === "detail" ? "明细已过期" : "仅保留日汇总，无法拆分"
+  if (selected.value?.coverage === "expired") return "已超出保留期"
+  if (selected.value?.coverage === "unobserved") return "未采集"
+  if (selected.value?.archivedOnly) return "汇总精度不足，无法拆分"
+  if (selected.value?.coverage === "partial") return "仅统计已采样时段"
   if (selected.value?.archived) return "仅显示可定位的流量"
   return selected.value?.inProgress ? "进行中" : ""
 })
 const empty = computed(() => {
   if (runtime.pending.has("trend")) return "正在读取趋势…"
-  if (isPartialArchiveError(runtime.errors.trend)) return "此时段没有可拆分的趋势"
   if (!data.trend.length && runtime.errors.trend) return "趋势读取失败，请重试"
   if (future.value) return "所选时段尚未开始"
   if (metrics.value.archivedOnly) return "该时段没有可精确绘制的流量"
@@ -52,7 +56,7 @@ const empty = computed(() => {
     if (runtime.hubMode && filters.device === "all" && data.devices.length === 1 && !data.devices[0].lastBucketEnd) {
       return "还没有收到流量。请在采集设备上设置此中心的上报地址。"
     }
-    return "所选时段暂无流量，试试其他时间范围。"
+    return metrics.value.unavailable ? "所选时段没有可用的采样记录。" : "已采样时段没有流量。"
   }
   if (!points.value.length) return "该时段尚未开始"
   return ""
@@ -126,7 +130,7 @@ function draw() {
       type: "category", data: rows.map(p => String(p.timestamp)), boundaryGap: false,
       axisLine: { show: false }, axisTick: { show: false },
       axisLabel: { ...font, interval: tickStep.value - 1,
-        formatter: (ts: string) => tick(+ts, bucket) },
+        formatter: (ts: string) => axisTick(+ts, bucket) },
     },
     yAxis: {
       type: "value", min: 0, max, interval,
@@ -263,7 +267,7 @@ onBeforeUnmount(() => {
   <section id="trendPanel" aria-label="流量趋势">
     <div class="trend-heading row">
       <h2>流量趋势</h2>
-      <span class="muted">每 {{ intervals[metrics.bucketMs] }}</span>
+      <span class="muted">每 {{ intervals[metrics.bucketMs] }}{{ metrics.utc ? " · UTC" : "" }}</span>
       <span class="muted average" v-if="metrics.averageBytesPerBucket !== null">均值 {{ formatBytes(metrics.averageBytesPerBucket) }}</span>
       <span v-if="metrics.hasInProgress" class="muted current">当前时段未结束</span>
       <span v-if="!empty && zoomable" class="muted chart-hint">拖动选择时段</span>
@@ -288,13 +292,13 @@ onBeforeUnmount(() => {
           :style="{ left: marker.left + 'px', top: marker.top + 'px' }" @pointerdown.stop @click.stop="zoom(peak)" @keydown.stop>
         </button>
         <span v-if="marker && peak" class="peak-text" :style="{ left: Math.max(66, Math.min(marker.left, width - 66)) + 'px', top: marker.top + 'px' }">
-          {{ tick(peak.timestamp, metrics.bucketMs) }}　{{ formatBytes(peak.total) }}
+          {{ axisTick(peak.timestamp, metrics.bucketMs) }}　{{ formatBytes(peak.total) }}
         </span>
         <template v-if="selected">
           <div class="cursor" :style="{ transform: 'translateX(' + cursor + 'px)' }"></div>
           <div class="band" v-if="anchor >= 0" :style="{ transform: 'translateX(' + Math.min(cursor, startX) + 'px) scaleX(' + Math.max(2, Math.abs(cursor - startX)) + ')' }"></div>
           <div role="tooltip" id="trendTooltip" aria-live="polite" :style="{ transform: 'translateX(' + Math.max(0, Math.min(width - 174, cursor + (cursor + 186 > width ? -186 : 12))) + 'px)' }">
-            <time>{{ formatDateTime(selected.timestamp) }}</time>
+            <time>{{ metrics.utc ? new Date(selected.timestamp).toISOString().slice(0, 16).replace("T", " ") + " UTC" : formatDateTime(selected.timestamp) }}</time>
             <template v-if="plottable(selected)">
               <div v-for="(label, k) in series" class="row spread" :key="k">{{ label }}<strong>{{ formatBytes(selected[k]) }}</strong></div>
             </template>

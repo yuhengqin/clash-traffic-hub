@@ -55,54 +55,65 @@ CREATE TABLE agent_minutes (
 );
 CREATE INDEX idx_agent_minutes_start ON agent_minutes(bucket_start);
 
-CREATE TABLE traffic_aggregated (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bucket_start INTEGER NOT NULL,
-    bucket_end INTEGER NOT NULL,
-    device_id TEXT NOT NULL DEFAULT 'local',
-    source_ip TEXT NOT NULL,
-    host TEXT NOT NULL,
-    destination_ip TEXT NOT NULL DEFAULT '',
-    process TEXT NOT NULL,
-    outbound TEXT NOT NULL,
-    chains TEXT NOT NULL DEFAULT '[]',
-    rule_group TEXT NOT NULL DEFAULT 'unknown',
-    upload INTEGER NOT NULL,
-    download INTEGER NOT NULL,
-    count INTEGER NOT NULL,
-    -- 本机分钟用 0，远端分钟引用 agent_minutes.id。
-    agent_minute_id INTEGER NOT NULL DEFAULT 0,
-    sync_ver INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, agent_minute_id)
+-- 字符串只保存一次。多个目的地址可共享相同的统计路径。
+CREATE TABLE labels (id INTEGER PRIMARY KEY, value TEXT NOT NULL UNIQUE);
+CREATE TABLE paths (
+    id INTEGER PRIMARY KEY,
+    source INTEGER NOT NULL, host INTEGER NOT NULL, process INTEGER NOT NULL,
+    outbound INTEGER NOT NULL, chains INTEGER NOT NULL, rule INTEGER NOT NULL,
+    UNIQUE(source,host,process,outbound,chains,rule)
 );
+CREATE VIEW attributes AS
+    SELECT p.id AS path_id,s.value AS source_ip,h.value AS host,a.value AS process,
+           o.value AS outbound,c.value AS chains,r.value AS rule_group
+    FROM paths p JOIN labels s ON s.id=p.source JOIN labels h ON h.id=p.host
+    JOIN labels a ON a.id=p.process JOIN labels o ON o.id=p.outbound
+    JOIN labels c ON c.id=p.chains JOIN labels r ON r.id=p.rule;
 
-CREATE TABLE traffic_summary (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bucket_start INTEGER NOT NULL,
-    bucket_end INTEGER NOT NULL,
-    device_id TEXT NOT NULL DEFAULT 'local',
-    dimension TEXT NOT NULL,
-    label TEXT NOT NULL,
-    secondary_label TEXT NOT NULL DEFAULT '',
-    upload INTEGER NOT NULL,
-    download INTEGER NOT NULL,
-    count INTEGER NOT NULL,
-    UNIQUE(device_id, bucket_start, bucket_end, dimension, label, secondary_label)
+CREATE TABLE minutes (
+    bucket_start INTEGER NOT NULL, device_id TEXT NOT NULL,
+    path_id INTEGER NOT NULL, destination INTEGER NOT NULL, agent_minute_id INTEGER NOT NULL,
+    upload INTEGER NOT NULL, download INTEGER NOT NULL, count INTEGER NOT NULL,
+    sync_ver INTEGER NOT NULL, needs_ack INTEGER NOT NULL,
+    PRIMARY KEY(bucket_start,device_id,path_id,destination,agent_minute_id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX pending_upload ON minutes(device_id,sync_ver) WHERE sync_ver>0;
+CREATE VIEW traffic_aggregated AS
+    SELECT m.bucket_start,m.bucket_start+60000 AS bucket_end,m.device_id,m.agent_minute_id,
+           a.*,d.value AS destination_ip,m.upload,m.download,m.count,m.sync_ver
+    FROM minutes m JOIN attributes a USING(path_id) JOIN labels d ON d.id=m.destination;
+
+-- 小时和日按相同路径累计。跨重置时刻的桶拆为两段，保留账期边界。
+CREATE TABLE rollups (
+    grain INTEGER NOT NULL, bucket_start INTEGER NOT NULL, device_id TEXT NOT NULL,
+    path_id INTEGER NOT NULL, upload INTEGER NOT NULL, download INTEGER NOT NULL, count INTEGER NOT NULL,
+    PRIMARY KEY(grain,bucket_start,device_id,path_id)
+) WITHOUT ROWID;
+CREATE TABLE billing_cuts (day INTEGER PRIMARY KEY, cut INTEGER NOT NULL);
+CREATE TABLE retention (
+    id INTEGER PRIMARY KEY CHECK(id=1), minute_start INTEGER NOT NULL,
+    hour_start INTEGER NOT NULL, day_start INTEGER NOT NULL
 );
+INSERT INTO retention VALUES(1,0,0,0);
 
-CREATE INDEX idx_traffic_aggregated_bucket ON traffic_aggregated(bucket_start, bucket_end);
-CREATE INDEX idx_traffic_aggregated_device_bucket ON traffic_aggregated(device_id, bucket_start, bucket_end);
-CREATE INDEX idx_traffic_aggregated_sync_ver ON traffic_aggregated(device_id, sync_ver);
-CREATE INDEX idx_traffic_aggregated_source_ip ON traffic_aggregated(source_ip);
-CREATE INDEX idx_traffic_aggregated_host ON traffic_aggregated(host);
-CREATE INDEX idx_traffic_aggregated_process ON traffic_aggregated(process);
-CREATE INDEX idx_traffic_aggregated_outbound ON traffic_aggregated(outbound);
-CREATE INDEX idx_traffic_aggregated_rule_group ON traffic_aggregated(rule_group);
-
-CREATE INDEX idx_traffic_summary_bucket ON traffic_summary(bucket_start, bucket_end);
-CREATE INDEX idx_traffic_summary_device_bucket ON traffic_summary(device_id, bucket_start, bucket_end);
-CREATE INDEX idx_traffic_summary_dimension_label ON traffic_summary(dimension, label, bucket_start, bucket_end);
-CREATE INDEX idx_traffic_summary_secondary_label ON traffic_summary(dimension, secondary_label, bucket_start, bucket_end);
-
-PRAGMA user_version = 4;
+-- 仅用于累计值去重，不保留可查询的目的地址或路径。
+CREATE TABLE receipts (
+    minute_id INTEGER NOT NULL, fingerprint BLOB NOT NULL,
+    upload INTEGER NOT NULL, download INTEGER NOT NULL, count INTEGER NOT NULL,
+    PRIMARY KEY(minute_id,fingerprint)
+) WITHOUT ROWID;
+-- 超期原始分钟只留位图，避免时钟变更将已删除数据带回当前账期。
+CREATE TABLE retired (
+    device_id TEXT NOT NULL, epoch TEXT NOT NULL, hour INTEGER NOT NULL, mask INTEGER NOT NULL,
+    PRIMARY KEY(device_id,epoch,hour)
+) WITHOUT ROWID;
+-- 每位代表该设备在该分钟有有效采样，不含流量数值。
+CREATE TABLE observations (
+    hour INTEGER NOT NULL, device_id TEXT NOT NULL, mask INTEGER NOT NULL,
+    PRIMARY KEY(hour,device_id)
+) WITHOUT ROWID;
+CREATE TABLE idle_uploads (
+    device_id TEXT NOT NULL, bucket_start INTEGER NOT NULL, sync_ver INTEGER NOT NULL,
+    PRIMARY KEY(device_id,bucket_start), UNIQUE(device_id,sync_ver)
+) WITHOUT ROWID;
+PRAGMA user_version = 5;

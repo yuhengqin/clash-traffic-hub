@@ -1,4 +1,4 @@
-import type { Catalog, Detail, Group, Point, Ranking, Settings, SwitchEvent, SwitchSettings } from "./models.ts"
+import type { Usage, Catalog, Detail, Group, Point, Ranking, Settings, SwitchEvent, SwitchSettings } from "./models.ts"
 
 type Params = Record<string, number | string | undefined>
 interface Options {
@@ -10,10 +10,6 @@ interface Options {
 
 export function isAbortError(err: unknown) {
   return err instanceof Error && err.name === "AbortError"
-}
-
-export function isPartialArchiveError(err: unknown) {
-  return err instanceof Error && /早期记录|完整的 UTC 日期/.test(err.message)
 }
 
 // 连接中断时服务器可能已经提交，尤其不能自动重试清除操作。
@@ -95,6 +91,7 @@ export function createApiClient(getDeviceSource: () => string) {
   return {
     abort,
     fetchCatalog: (live = false) => read<Catalog>("catalog", "devices", { live: live ? 1 : undefined }),
+    fetchUsage: (period: string) => read<Usage | null>("usage", "traffic/plan", { period }),
     fetchAggregate: (params: Params) => read<Ranking[]>("ranking", "traffic/aggregate", params),
     fetchTrend: (params: Params) => read<Point[]>("trend", "traffic/trend", params),
     fetchSecondary: (params: Params) => read<Ranking[]>("secondary", params.group === "device"

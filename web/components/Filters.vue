@@ -18,9 +18,9 @@ const sources = computed(() => {
   const ids = isMultiDeviceMode() ? ["all", ...data.devices.map(d => d.deviceId)] : [runtime.localDeviceId]
   return ids.map(id => ({ value: id, label: deviceName(id) }))
 })
-const quick: Preset[] = ["1h", "today", "yesterday", "7d", "30d"]
-const presets: Preset[] = ["1h", "today", "yesterday", "3d", "7d", "15d", "30d"]
-const custom = computed(() => filters.range === "custom" || !quick.includes(filters.range))
+const quick = computed<Preset[]>(() => runtime.cycles ? ["current", "previous", "today", "7d", "30d"] : ["1h", "today", "yesterday", "7d", "30d"])
+const presets = computed<Preset[]>(() => [...(runtime.cycles ? ["current", "previous"] as const : []), "1h", "today", "yesterday", "3d", "7d", "15d", "30d"])
+const custom = computed(() => filters.range === "custom" || !quick.value.includes(filters.range))
 const menu = ref(false)
 const modal = ref<InstanceType<typeof Modal>>()
 const menuButton = ref<HTMLButtonElement>()
@@ -73,7 +73,7 @@ function submit() {
     </div>
     <div class="segmented" role="group" aria-label="展示模式" :class="{ summary: filters.mode === 'summary' }">
       <button class="plain" data-mode="detail" title="查看应用和连接明细" :aria-pressed="filters.mode === 'detail'" @click="setMode('detail')">细节</button>
-      <button class="plain" data-mode="summary" title="查看长期流量，不含应用和连接明细" :aria-pressed="filters.mode === 'summary'" @click="changeWithUndo(() => setMode('summary'))">汇总</button>
+      <button class="plain" data-mode="summary" title="查看各维度汇总，不含连接明细" :aria-pressed="filters.mode === 'summary'" @click="changeWithUndo(() => setMode('summary'))">汇总</button>
     </div>
   </div>
   <div v-if="filters.range !== 'today' || analysis.focus || (filters.device !== 'all' && isMultiDeviceMode())" class="scope row arrive">

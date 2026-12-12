@@ -4,326 +4,158 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
-	"strings"
 
 	"traffic-monitor/internal/storage"
 )
 
-func (s *service) querySummaryAggregate(dimension string, start, end int64, raw bool, device ...string) ([]aggregatedData, error) {
-	column, err := dimensionColumn(dimension)
-	if err != nil {
-		return nil, err
-	}
-
-	data, err := s.querySummaryByDimension(dimension, start, end, device...)
-	if err != nil {
-		return nil, err
-	}
-	if column == "host" && !raw && s.currentDomainGroupingEnabled() {
-		data = groupHostRows(data)
-	}
-	if column == "rule_group" {
-		data = hideUnknownRuleGroup(data)
-	}
-	return data, nil
+type segment struct {
+	grain, lo, hi int64
+	unplaced      bool
+}
+type selection struct {
+	limits  storage.Limits
+	spans   []segment
+	missing []segment
 }
 
-// A breakdown uses the same labels and predicates for stored days, minutes
-// outside the rollups, and live traffic still in the collector buffer.
-type breakdown struct {
-	dimension, dailyColumn, minuteColumn string
-	dailyFilter, minuteFilter            string
-	args                                 []any
+func (s *selection) append(part segment) {
+	if n := len(s.spans); n > 0 && !part.unplaced {
+		last := &s.spans[n-1]
+		if last.grain == part.grain && last.hi == part.lo && !last.unplaced {
+			last.hi = part.hi
+			return
+		}
+	}
+	s.spans = append(s.spans, part)
 }
 
-func (s *service) querySummaryByDimension(dimension string, start, end int64, device ...string) ([]aggregatedData, error) {
-	d, label, err := summaryDimensionParts(dimension)
+// 排行与趋势采用相同的左闭右开分钟范围。先使用完整的大桶，只在边缘和
+// 跨图表刻度时下探。落在两个刻度之间且已不能拆分的整桶只计入总量。
+func (s *service) selectRange(start, end, first, bucket int64) (selection, error) {
+	var out selection
+	if end < start || start < 0 || end-start > 1462*summaryBucketSize || end > 253402300799999 {
+		return out, errRange
+	}
+	l, err := storage.ReadLimits(s.db)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
-	column, err := dimensionColumn(dimension)
+	out.limits = l
+	lo, hi := max(l.Day, start/minuteMS*minuteMS), end/minuteMS*minuteMS+minuteMS
+	if lo >= hi {
+		return out, nil
+	}
+	rows, err := s.db.Query("SELECT day,cut FROM billing_cuts WHERE day BETWEEN ? AND ?", lo/summaryBucketSize*summaryBucketSize, hi)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
-	return s.summaryBreakdown(breakdown{dimension: d, dailyColumn: label, minuteColumn: column}, start, end, device)
-}
-
-func (s *service) summaryBreakdown(q breakdown, start, end int64, device []string) ([]aggregatedData, error) {
-	s.trafficMu.RLock()
-	defer s.trafficMu.RUnlock()
-	w, err := s.summaryWindow(start, end, device)
-	if err != nil {
-		return nil, err
+	defer rows.Close()
+	cuts := map[int64]int64{}
+	for rows.Next() {
+		var day, cut int64
+		if err = rows.Scan(&day, &cut); err != nil {
+			return out, err
+		}
+		cuts[day] = cut
 	}
-	merged := make(map[string]*aggregatedData)
-	readMinutes := func(lo, hi int64, filter string) error {
-		where, args := deviceFilter(device, filter, q.args)
-		items, err := s.queryByFiltersFromAggregates(q.minuteColumn, where, args, lo, hi)
-		if err != nil {
-			return err
-		}
-		mergeAggregatedDataRows(merged, items)
-		return nil
+	if err = rows.Err(); err != nil {
+		return out, err
 	}
-	if w.first < w.through {
-		rows, err := s.querySummaryRows(q.dimension, q.dailyColumn, q.dailyFilter, q.args, w.first, w.through-1, device...)
-		if err != nil {
-			return nil, err
-		}
-		mergeAggregatedDataRows(merged, rows)
-		lo, err := s.summaryFallbackStart(w.first, w.through-1, device)
-		if err != nil {
-			return nil, err
-		}
-		if lo >= 0 {
-			filter := storage.UncoveredSummaryDay
-			if q.minuteFilter != "" {
-				filter = q.minuteFilter + " AND " + filter
+	for at := lo; at < hi; {
+		day := at / summaryBucketSize * summaryBucketSize
+		cut := cuts[day]
+		for _, grain := range []int64{summaryBucketSize, hourMS, minuteMS} {
+			left := at / grain * grain
+			right := left + grain
+			if cut > at {
+				right = min(right, cut)
+			} else {
+				left = max(left, cut)
 			}
-			if err := readMinutes(lo, w.through-1, filter); err != nil {
-				return nil, err
+			finer := grain == summaryBucketSize && at >= l.Hour || grain == hourMS && at >= l.Minute
+			whole := at == left && right <= hi
+			crosses := bucket > 0 && (max(at, start)-first)/bucket != (min(right-1, end)-first)/bucket
+			if finer && (!whole || crosses) {
+				continue
 			}
+			if !whole {
+				out.missing = append(out.missing, segment{grain, at, min(right, hi), true})
+			} else {
+				out.append(segment{grain, at, right, crosses && grain != minuteMS})
+			}
+			at = right
+			break
 		}
 	}
-	for _, edge := range w.edges {
-		if err := readMinutes(edge[0], edge[1], q.minuteFilter); err != nil {
-			return nil, err
-		}
-	}
-	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(q.minuteColumn, q.minuteFilter, q.args, start, end, device...))
-	return sortedAggregatedDataRows(merged), nil
+	return out, nil
 }
 
-func (s *service) querySummaryRows(dimension, labelColumn, filter string, args []any, start, end int64, device ...string) ([]aggregatedData, error) {
-	deviceWhere, deviceArgs := deviceFilter(device, "", nil)
-	if deviceWhere != "" {
-		filter += " AND " + deviceWhere
-		args = append(append([]any{}, args...), deviceArgs...)
+func (part segment) source() (string, []any) {
+	args := []any{part.lo, part.hi}
+	if part.grain == minuteMS {
+		return "minutes WHERE bucket_start>=? AND bucket_start<?", args
 	}
-	query := `
-		SELECT ` + labelColumn + ` AS label,
-		       COALESCE(SUM(upload), 0) AS upload,
-		       COALESCE(SUM(download), 0) AS download,
-		       COALESCE(SUM(upload + download), 0) AS total,
-		       COALESCE(SUM(count), 0) AS count
-		FROM traffic_summary
-		WHERE dimension = ? AND bucket_end > ? AND bucket_start <= ?` + filter + `
-		GROUP BY ` + labelColumn + `
-		ORDER BY total DESC, label ASC
-	`
+	return "rollups WHERE bucket_start>=? AND bucket_start<? AND grain=?", append(args, part.grain)
+}
 
-	rows, err := s.db.Query(query, append([]any{dimension, start, end}, args...)...)
+// 先按路径 ID 合计，再还原名称。单维度排行只需查一次对应的字典列。
+func (part segment) group(group, filter string, args []any, db *sql.DB) ([]aggregatedData, error) {
+	source, bind := part.source()
+	fields := "device_id,path_id"
+	query := "SELECT " + fields + ",SUM(upload) upload,SUM(download) download,SUM(count) count FROM " + source
+	if filter == "device_id = ?" {
+		query += " AND " + filter
+		bind = append(bind, args...)
+		filter = ""
+	}
+	query += " GROUP BY " + fields
+	from := "(" + query + ") f"
+	if filter != "" {
+		from += " JOIN attributes USING(path_id) WHERE " + filter
+		bind = append(bind, args...)
+	} else if group != "device_id" {
+		field := map[string]string{"source_ip": "source", "host": "host", "process": "process", "outbound": "outbound", "rule_group": "rule"}[group]
+		if field == "" {
+			return nil, fmt.Errorf("unknown group %q", group)
+		}
+		from += " JOIN paths p ON p.id=f.path_id JOIN labels l ON l.id=p." + field
+		group = "l.value"
+	}
+	rows, err := db.Query("SELECT "+group+",SUM(upload),SUM(download),SUM(count) FROM "+from+" GROUP BY 1", bind...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	results := make([]aggregatedData, 0)
+	var result []aggregatedData
 	for rows.Next() {
-		var item aggregatedData
-		if err := rows.Scan(&item.Label, &item.Upload, &item.Download, &item.Total, &item.Count); err != nil {
+		var r aggregatedData
+		if err = rows.Scan(&r.Label, &r.Upload, &r.Download, &r.Count); err != nil {
 			return nil, err
 		}
-		results = append(results, item)
+		r.Total = r.Upload + r.Download
+		result = append(result, r)
 	}
-	return results, rows.Err()
+	return result, rows.Err()
 }
 
 func (s *service) querySummarySecondary(dimension, primary string, start, end int64, device ...string) ([]aggregatedData, error) {
-	q := breakdown{dimension: "source_ip", dailyColumn: "secondary_label", minuteColumn: "host", args: []any{primary}}
 	switch dimension {
-	case "device":
-		q.dailyFilter, q.minuteFilter = " AND device_id = ?", "device_id = ?"
-	case "host", "hostDevice", "subdomain":
-		q.minuteFilter, q.args = s.hostFilterArgs(primary)
-		q.dailyFilter = " AND " + strings.ReplaceAll(q.minuteFilter, "host", "secondary_label")
-		if dimension == "host" {
-			q.dailyColumn, q.minuteColumn = "label", "source_ip"
-		}
+	case "host", "hostDevice":
+		group := "source_ip"
 		if dimension == "hostDevice" {
-			q.dailyColumn, q.minuteColumn = "device_id", "device_id"
+			group = "device_id"
 		}
-	case "sourceIP", "outbound", "rule":
-		q.dimension, _, _ = summaryDimensionParts(dimension)
-		column, _ := dimensionColumn(dimension)
-		q.dailyFilter, q.minuteFilter = " AND label = ?", column+" = ?"
-	default:
-		return nil, fmt.Errorf("unsupported dimension %q", dimension)
+		filter, args := s.hostFilterArgs(primary)
+		return s.queryByFilters(group, filter, args, start, end, device...)
+	case "subdomain":
+		dimension = "host"
 	}
-	return s.summaryBreakdown(q, start, end, device)
+	return s.querySubstats(dimension, primary, start, end, device...)
 }
 
-func summaryDimensionParts(dimension string) (string, string, error) {
-	switch dimension {
-	case "device":
-		return "total", "device_id", nil
-	case "sourceIP":
-		return "source_ip", "label", nil
-	case "host":
-		return "source_ip", "secondary_label", nil
-	case "outbound":
-		return "outbound", "label", nil
-	case "rule":
-		return "rule", "label", nil
-	default:
-		return "", "", fmt.Errorf("unsupported dimension %q", dimension)
+func (s *service) querySummaryProxyStats(dimension, primary, host string, start, end int64, device ...string) ([]aggregatedData, error) {
+	if dimension != "sourceIP" && dimension != "outbound" {
+		return nil, errors.New("unsupported dimension")
 	}
-}
-
-func (s *service) querySummaryProxyStats(dimension, parentLabel, host string, start, end int64, device ...string) ([]aggregatedData, error) {
-	// 按来源和主机汇总的日记录没有节点维度，只能使用完整的分钟明细。
-	if dimension == "sourceIP" {
-		s.trafficMu.RLock()
-		defer s.trafficMu.RUnlock()
-		incomplete, err := s.hasArchivedMinutes(start, end, device)
-		if err != nil {
-			return nil, err
-		}
-		if incomplete {
-			return nil, errors.New("所选日期的分钟明细已过期，无法按来源查看节点。请缩短时间范围。")
-		}
-		return s.queryByFiltersLocked("outbound", "source_ip = ? AND host = ?", []any{parentLabel, host}, start, end, device...)
-	}
-	if dimension != "outbound" {
-		return nil, fmt.Errorf("unsupported dimension %q", dimension)
-	}
-	d, _, _ := summaryDimensionParts(dimension)
-	column, _ := dimensionColumn(dimension)
-	return s.summaryBreakdown(breakdown{dimension: d, dailyColumn: "label", minuteColumn: column,
-		dailyFilter: " AND label = ? AND secondary_label = ?", minuteFilter: column + " = ? AND host = ?", args: []any{parentLabel, host}}, start, end, device)
-}
-
-func (s *service) summaryFallbackStart(start, end int64, device []string) (int64, error) {
-	firstDay, err := storage.SummaryScanStart(s.db, start, end, specificDevice(device))
-	if !firstDay.Valid {
-		return -1, err
-	}
-	return maxInt64(start, firstDay.Int64), err
-}
-
-// Only whole UTC days can be read from traffic_summary. Resolve the two
-// edges from the same minute buckets as the detail view.
-type summaryWindow struct {
-	first, through int64      // complete UTC days, inclusive start and exclusive end
-	edges          [][2]int64 // inclusive minute ranges
-}
-
-var errPartialArchive = errors.New("所选时段的部分早期记录只保留了整日汇总，无法精确拆分。请扩大时间范围以包含完整的 UTC 日期，或选择较近的日期。")
-
-// Retention can expire only part of a day. A single remaining minute
-// does not imply the whole day's detail is still available.
-const archivedMinuteDaysFrom = `
-	FROM traffic_summary d
-	WHERE d.dimension = 'total'
-	  AND d.bucket_start BETWEEN ? AND ?
-	  AND (? = '' OR d.device_id = ?)
-	  AND d.upload + d.download > COALESCE((
-		SELECT SUM(a.upload + a.download)
-		FROM traffic_aggregated a
-		WHERE a.device_id = d.device_id
-		  AND a.bucket_start >= d.bucket_start
-		  AND a.bucket_start < d.bucket_end
-	  ), 0)`
-
-func (s *service) hasArchivedMinutes(start, end int64, device []string) (bool, error) {
-	id := specificDevice(device)
-	var incomplete bool
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1`+archivedMinuteDaysFrom+`)`,
-		start/summaryBucketSize*summaryBucketSize, end, id, id).Scan(&incomplete)
-	return incomplete, err
-}
-
-func loadExpiredBefore(db *sql.DB) (int64, error) {
-	var value string
-	err := db.QueryRow(`SELECT value FROM app_settings WHERE key = 'aggregate_expired_before'`).Scan(&value)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	return strconv.ParseInt(value, 10, 64)
-}
-
-type archiveSpan struct{ start, end int64 }
-
-func (s *service) archivedMinuteSpans(start, end int64, device []string) ([]archiveSpan, error) {
-	expiredBefore, err := loadExpiredBefore(s.db)
-	if err != nil {
-		return nil, err
-	}
-	var retentionCutoff int64
-	if !s.hubMode {
-		nowMS := s.currentTime().UnixMilli()
-		retentionMS := int64(s.currentRetentionDays()) * summaryBucketSize
-		if nowMS > retentionMS+minuteMS {
-			retentionCutoff = (nowMS - retentionMS - 1) / minuteMS * minuteMS
-		}
-	}
-	localID := localDeviceID(s.deviceID)
-	id := specificDevice(device)
-	rows, err := s.db.Query(`
-		SELECT d.device_id, d.bucket_start, (
-			SELECT MIN(a.bucket_start)
-			FROM traffic_aggregated a
-			WHERE a.device_id = d.device_id
-			  AND a.bucket_start >= d.bucket_start
-			  AND a.bucket_start < d.bucket_end
-		)`+archivedMinuteDaysFrom+` ORDER BY d.bucket_start ASC, d.device_id ASC`,
-		start/summaryBucketSize*summaryBucketSize, end, id, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var spans []archiveSpan
-	for rows.Next() {
-		var deviceID string
-		var dayStart int64
-		var minBucketStart sql.NullInt64
-		if err := rows.Scan(&deviceID, &dayStart, &minBucketStart); err != nil {
-			return nil, err
-		}
-		dayEnd := dayStart + summaryBucketSize
-		spanEnd := dayEnd
-		if expiredBefore > dayStart && (!s.hubMode || deviceID == localID || expiredBefore >= dayEnd) {
-			spanEnd = minInt64(dayEnd, expiredBefore)
-		} else {
-			// 旧库和远端设备的日内缺口只能根据该设备保留的分钟推断。
-			if minBucketStart.Valid && minBucketStart.Int64 > dayStart && minBucketStart.Int64 < spanEnd {
-				spanEnd = minBucketStart.Int64
-			}
-			if !s.hubMode && retentionCutoff > dayStart && retentionCutoff < spanEnd {
-				spanEnd = retentionCutoff
-			}
-		}
-		if spanEnd > dayStart {
-			spans = append(spans, archiveSpan{start: dayStart, end: spanEnd})
-		}
-	}
-	return spans, rows.Err()
-}
-
-func (s *service) summaryWindow(start, end int64, device []string) (summaryWindow, error) {
-	const day = summaryBucketSize
-	lo, hi := start/minuteMS*minuteMS, end/minuteMS*minuteMS+minuteMS
-	first, through := (lo+day-1)/day*day, hi/day*day
-	w := summaryWindow{first: first, through: through}
-	if lo < first {
-		w.edges = append(w.edges, [2]int64{lo, minInt64(hi, first) - 1})
-	}
-	if through < hi && through >= first {
-		w.edges = append(w.edges, [2]int64{through, hi - 1})
-	}
-	for _, edge := range w.edges {
-		incomplete, err := s.hasArchivedMinutes(edge[0], edge[1], device)
-		if err != nil {
-			return w, err
-		}
-		if incomplete {
-			return w, errPartialArchive
-		}
-	}
-	return w, nil
+	return s.queryProxyStats(dimension, primary, host, start, end, device...)
 }

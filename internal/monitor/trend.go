@@ -2,19 +2,17 @@ package monitor
 
 import (
 	"errors"
-	"strings"
+	"math/bits"
 )
 
 type trendFilter struct {
-	summary                                   bool
-	offset                                    int64
-	deviceID                                  string
-	minuteFilter, dailyDimension, dailyFilter string
-	args                                      []any
+	offset                 int64
+	deviceID, minuteFilter string
+	args                   []any
 }
 
-func (s *service) trendScope(dimension, label string, summary bool) (trendFilter, error) {
-	q := trendFilter{summary: summary, dailyDimension: "total"}
+func (s *service) trendScope(dimension, label string, _ bool) (trendFilter, error) {
+	var q trendFilter
 	if dimension == "" && label == "" {
 		return q, nil
 	}
@@ -32,149 +30,194 @@ func (s *service) trendScope(dimension, label string, summary bool) (trendFilter
 	if column == "host" {
 		q.minuteFilter, q.args = s.hostFilterArgs(label)
 	}
-	if summary {
-		d, field, err := summaryDimensionParts(dimension)
-		if err != nil {
-			return q, err
-		}
-		q.dailyDimension, q.dailyFilter = d, strings.ReplaceAll(q.minuteFilter, column, field)
-	}
 	return q, nil
 }
 
-type trendDay struct {
-	device string
-	start  int64
-}
+var errRange = errors.New("查询范围无效，请选择四年以内的区间")
 
 func (s *service) queryTrend(start, end, bucket int64, scope trendFilter, device ...string) ([]trendPoint, error) {
 	s.trafficMu.RLock()
 	defer s.trafficMu.RUnlock()
-	// Align to the dashboard's civil clock. A partial first bucket is labelled
-	// with the requested start, and a partial last bucket still gets a point.
 	first := start - ((start%bucket + scope.offset%bucket + bucket) % bucket)
-	points := make([]trendPoint, (end-first)/bucket+1)
-	for i := range points {
-		points[i].Timestamp = maxInt64(start, first+int64(i)*bucket)
-	}
-	add := func(at, up, down int64) {
-		p := &points[(maxInt64(start, at)-first)/bucket]
-		p.Upload += up
-		p.Download += down
-	}
-	// Rebucket minutes instead of moving UTC rollups to local midnight.
-	// Historical totals whose minutes expired are reconciled per device/day.
-	var w summaryWindow
-	var err error
-	dayKeys, groupBy := "'', 0", "slot"
-	coverageDevice := device
-	if scope.deviceID != "" && specificDevice(device) == "" {
-		coverageDevice = []string{scope.deviceID}
-	}
-	if scope.summary {
-		w, err = s.summaryWindow(start, end, coverageDevice)
-		if err != nil {
-			return nil, err
-		}
-		dayKeys = "device_id, (bucket_start/86400000)*86400000 AS utc_day"
-		groupBy = "device_id, utc_day, slot"
-	} else {
-		spans, err := s.archivedMinuteSpans(start, end, coverageDevice)
-		if err != nil {
-			return nil, err
-		}
-		for _, span := range spans {
-			for i := range points {
-				pStart := points[i].Timestamp
-				pEnd := end + 1
-				if i+1 < len(points) {
-					pEnd = points[i+1].Timestamp
-				}
-				if pStart < span.end && pEnd > span.start {
-					points[i].Archived = true
-				}
-			}
-		}
-	}
-	filter, args := deviceFilter(device, scope.minuteFilter, scope.args)
-	if filter != "" {
-		filter = " AND " + filter
-	}
-	rows, err := s.db.Query(`
-		SELECT `+dayKeys+`,
-			(MAX(bucket_start, ?) - ?) / ? AS slot, SUM(upload), SUM(download)
-		FROM traffic_aggregated
-		WHERE bucket_end > ? AND bucket_start BETWEEN ? AND ?`+filter+`
-		GROUP BY `+groupBy, append([]any{start, first, bucket, start, start - minuteMS + 1, end}, args...)...)
+	plan, err := s.selectRange(start, end, first, bucket)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	minutes := make(map[trendDay]trendPoint)
-	for rows.Next() {
-		var key trendDay
-		var slot, up, down int64
-		if err := rows.Scan(&key.device, &key.start, &slot, &up, &down); err != nil {
-			return nil, err
-		}
-		add(first+slot*bucket, up, down)
-		if scope.summary {
-			total := minutes[key]
-			total.Upload += up
-			total.Download += down
-			minutes[key] = total
-		}
+	points := make([]trendPoint, (end-first)/bucket+1)
+	selected := specificDevice(device)
+	if scope.deviceID != "" && selected == "" {
+		selected = scope.deviceID
 	}
-	if err := rows.Err(); err != nil {
+	cov, err := s.observedRange(start, end, selected)
+	if err != nil {
 		return nil, err
 	}
-	if scope.summary && w.first < w.through {
-		filter, args = deviceFilter(device, scope.dailyFilter, scope.args)
-		if filter != "" {
-			filter = " AND " + filter
+	now := s.currentTime().UnixMilli()
+	for i := range points {
+		p := &points[i]
+		p.Timestamp = max(start, first+int64(i)*bucket)
+		hi := min(end+1, first+int64(i+1)*bucket, now+1)
+		if hi <= p.Timestamp {
+			p.Coverage = "future"
+			continue
 		}
-		days, err := s.db.Query(`
-			SELECT device_id,bucket_start,SUM(upload),SUM(download) FROM traffic_summary
-			WHERE dimension=? AND bucket_start>=? AND bucket_start<?`+filter+`
-			GROUP BY device_id,bucket_start`, append([]any{scope.dailyDimension, w.first, w.through}, args...)...)
-		if err != nil {
-			return nil, err
+		p.Coverage = cov.status(p.Timestamp, hi, plan.limits.Day)
+		p.NoDetails = p.Timestamp < plan.limits.Minute
+		switch {
+		case p.Timestamp < plan.limits.Hour:
+			p.Precision = "day"
+		case p.NoDetails:
+			p.Precision = "hour"
+		default:
+			p.Precision = "minute"
 		}
-		defer days.Close()
-		for days.Next() {
-			var key trendDay
-			var up, down int64
-			if err := days.Scan(&key.device, &key.start, &up, &down); err != nil {
-				return nil, err
-			}
-			up -= minutes[key].Upload
-			down -= minutes[key].Download
-			if up < 0 || down < 0 {
-				return nil, errors.New("历史汇总与分钟记录不一致，无法显示准确走势")
-			}
-			if up != 0 || down != 0 {
-				// Keep complete UTC days in the total, but separate the portion
-				// that cannot be assigned to an exact slot on the local chart.
-				add(key.start, up, down)
-				slot := (key.start - first) / bucket
-				p := &points[slot]
-				if bucket < summaryBucketSize || first+(slot+1)*bucket < key.start+summaryBucketSize {
-					p.Archived = true
-					p.ArchivedUpload += up
-					p.ArchivedDownload += down
-				}
-			}
+	}
+	slot := func(at int64) int64 { return (max(start, at) - first) / bucket }
+	mark := func(part segment, inexact bool) {
+		for i := slot(part.lo); i <= slot(min(end, part.hi-1)); i++ {
+			points[i].Archived = true
+			points[i].Inexact = inexact || points[i].Inexact
 		}
-		if err := days.Err(); err != nil {
+	}
+	for _, gap := range plan.missing {
+		mark(gap, true)
+	}
+	filter, args := deviceFilter(device, scope.minuteFilter, scope.args)
+	for _, part := range plan.spans {
+		if part.unplaced {
+			mark(part, false)
+		}
+		if err := s.addTrend(part, filter, args, points, start, first, bucket); err != nil {
 			return nil, err
 		}
 	}
 	if s.includesLocalDevice(device) {
-		for _, entry := range s.aggregateBuffer {
-			if aggregateEntryOverlapsRange(*entry, start, end) && matchesAggregateEntryFilters(*entry, scope.minuteFilter, scope.args) {
-				add(entry.BucketStart, entry.Upload, entry.Download)
+		for _, e := range s.aggregateBuffer {
+			if aggregateEntryOverlapsRange(*e, max(start, plan.limits.Day), end) && matchesAggregateEntryFilters(*e, scope.minuteFilter, scope.args) {
+				p := &points[slot(e.BucketStart)]
+				p.Upload += e.Upload
+				p.Download += e.Download
 			}
 		}
 	}
 	return points, nil
+}
+
+func (s *service) addTrend(part segment, filter string, args []any, points []trendPoint, start, first, bucket int64) error {
+	src, bind := part.source()
+	if filter != "" && filter != "device_id = ?" {
+		src = "(SELECT * FROM " + src + ") JOIN attributes USING(path_id) WHERE " + filter
+	} else if filter != "" {
+		src += " AND " + filter
+	}
+	bind = append(bind, args...)
+	rows, err := s.db.Query(`SELECT (MAX(bucket_start,?)-?)/?,SUM(upload),SUM(download) FROM `+src+" GROUP BY 1",
+		append([]any{start, first, bucket}, bind...)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var slot, up, down int64
+		if err = rows.Scan(&slot, &up, &down); err != nil {
+			return err
+		}
+		p := &points[slot]
+		p.Upload += up
+		p.Download += down
+		if part.unplaced {
+			p.ArchivedUpload += up
+			p.ArchivedDownload += down
+		}
+	}
+	return rows.Err()
+}
+
+// 每台参与采集的设备都需要采样证据。纯接收 Hub 不占用采样分母。
+type coverage map[string]map[int64]uint64
+
+func (s *service) observedRange(start, end int64, device string) (coverage, error) {
+	c := coverage{}
+	if device != "" {
+		c[device] = map[int64]uint64{}
+	}
+	rows, err := s.db.Query(`SELECT device_id,hour,mask FROM observations WHERE hour BETWEEN ? AND ? AND (?='' OR device_id=?)`, start/hourMS*hourMS, end, device, device)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var hour int64
+		var mask uint64
+		if err = rows.Scan(&id, &hour, &mask); err != nil {
+			return nil, err
+		}
+		if c[id] == nil {
+			c[id] = map[int64]uint64{}
+		}
+		c[id][hour] = mask
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	local := localDeviceID(s.deviceID)
+	if device == "" {
+		ids, err := s.db.Query("SELECT device_id FROM devices WHERE device_id<>? OR ?", local, s.currentMihomoSettings().URL != "")
+		if err != nil {
+			return nil, err
+		}
+		defer ids.Close()
+		for ids.Next() {
+			var id string
+			if err = ids.Scan(&id); err != nil {
+				return nil, err
+			}
+			if c[id] == nil {
+				c[id] = map[int64]uint64{}
+			}
+		}
+		if err = ids.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if device == "" || device == local {
+		observe := func(at int64) {
+			if c[local] == nil {
+				c[local] = map[int64]uint64{}
+			}
+			c[local][at/hourMS*hourMS] |= 1 << (at / minuteMS % 60)
+		}
+		for at := range s.observed {
+			observe(at)
+		}
+		for _, e := range s.aggregateBuffer {
+			observe(e.BucketStart)
+		}
+	}
+	return c, nil
+}
+
+func (c coverage) status(start, until, oldest int64) string {
+	if until <= oldest {
+		return "expired"
+	}
+	clipped := start < oldest
+	start = max(start, oldest)
+	var have, want int
+	for at := start / hourMS * hourMS; at < until; at += hourMS {
+		lo, hi := (max(start, at)-at)/minuteMS, (min(until, at+hourMS)-at+minuteMS-1)/minuteMS
+		mask := uint64(1)<<hi - uint64(1)<<lo
+		for _, hours := range c {
+			want += int(hi - lo)
+			have += bits.OnesCount64(hours[at] & mask)
+		}
+	}
+	if have == 0 {
+		return "unobserved"
+	}
+	if clipped || have < want {
+		return "partial"
+	}
+	return "observed"
 }

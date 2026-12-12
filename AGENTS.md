@@ -32,19 +32,25 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 | 启动、退出、环境变量、Windows 托盘 | `application.go`、`config.go`、`platform_*.go` |
 | Mihomo 采集、分钟累计、切换与恢复 | `mihomo.go`、`collector.go`、`buffer.go`、`autoswitch.go`、`restore.go`、`switch_store.go` |
 | HTTP 权限、设备与设置 | `routes.go`、`devices.go`、`settings.go`、`settings_api.go` |
-| 看板查询 | `traffic_api.go`、`query.go`、`details.go`、`summary.go`、`trend.go` |
+| 看板查询 | `traffic_api.go`、`query.go`、`details.go`、`summary.go`、`trend.go`、`billing.go` |
 | Agent 上报和 Hub 接收 | `uploader.go`、`watch.go`、`ingest.go`，两端共用 `internal/replication/` 的协议、校时和在线判定 |
-| SQLite 初始化、日汇总与过期清理 | `internal/storage/` 下的 `database.go`、`schema.sql`、`summary.go`，调度见 `maintenance.go` |
+| SQLite 初始化、分级汇总与过期清理 | `internal/storage/` 下的 `database.go`、`schema.sql`、`summary.go`、`retention.go`，调度见 `maintenance.go` |
 | 看板结构、样式与交互 | `web/index.html`、`web/app.js`、`web/App.vue`，业务逻辑在 `web/core/`，组件和设置在 `web/components/` 与 `web/features/`，样式在 `web/styles/`。检查见 `dashboard_test.go` 和 `tests/` |
 
 ## 必须保持的行为
 
 - **各设备独立采集，只控制自己的 Mihomo**。首个有效快照建立基线，无效快照不能推进基线、触发切换或恢复。切换控制器后丢弃旧请求的结果。切换、跳过和失败都应可追踪。
 - **在 `routes.go` 校验权限**。非 Hub 仅限回环访问。Hub 在局域网允许看板查询和 `POST /api/ingest/buckets`。设置写入、自动切换接口和清除流量仅限本机。远程读取单项 Mihomo 设置时隐藏密钥。相关测试见 `local_security_test.go` 和 `TestHubModeLANSecurity`。
-- **Hub 与 Agent 同步更新**。当前数据库和上报协议均为版本 4。只初始化空库，按当前版本维护，不为历史版本增加迁移或协议兼容分支。
-- **重复上报不能重复计量**。Agent 上报包括当前分钟的累计值，仅在确认响应与批次匹配后推进游标。Hub 按设备、`epoch` 和原始分钟固定首次校时结果，保留规则等维度，对同一条记录的上传量、下载量和次数分别取最大值。
+- **Hub 与 Agent 同步更新**。当前数据库和上报协议均为版本 5。只初始化空库，按当前版本维护，不为历史版本增加迁移或协议兼容分支。
+- **重复上报不能重复计量**。Agent 上报包括当前分钟的累计值，仅在确认响应的摘要、协议、Hub、代次和条数与批次匹配后推进游标。Hub 按设备、`epoch` 和原始分钟固定首次校时结果，保留规则等维度，对同一条记录的上传量、下载量和次数分别取最大值。
 - **区分心跳和流量上报**，分别维护最近联系和最近流量上报时间。Hub 看板可见、查询包含当前时刻且选择全部设备或某台 Agent 时，`GET /api/devices?live=1` 唤醒等待中的 Agent。相关回归测试见 `sync_regression_test.go`。
-- **查询不能重复计入内存和 SQLite 中的同一笔流量**。Hub 在同一事务写入分钟记录并使受影响的日汇总失效，提交后确认上报，后台逐日补建。补建期间查询要能使用分钟记录。同时需要 `maintenanceMu` 和 `trafficMu` 时，按此顺序获取。
+- **查询不能重复计入内存和 SQLite 中的同一笔流量**。Hub 在同一事务更新收据、覆盖标记、仍保留的分钟和分级汇总，提交后确认上报。归档补传只加各计数器的差额。禁止用残存明细重建归档。同时需要 `maintenanceMu` 和 `trafficMu` 时，按此顺序获取。
+
+### 存储和查询契约
+
+- `retention` 的分钟、小时、日下界只前进。查询用 `selectRange` 分解不重叠区间，优先使用足够精确的最大粒度。按设备保留有效采样的分钟位图。趋势返回 `coverage`、`precision`、`noDetails` 和不可拆分边界 `inexact`。仅完整且不能定位到刻度的汇总使用 `archivedUpload`、`archivedDownload`。
+- `GET /api/devices` 提供账期边界和保留策略。`GET /api/traffic/plan?period=current|previous` 覆盖全部设备，未配置时返回 `null`。本机 `PUT /api/settings` 的 `plan` 包含 `quotaBytes`、`resetDay`、`timeZone` 和 `include`，省略保留原设置，显式 `null` 取消。保留设置为 `retentionDays`、`hourlyDays`、`dailyDays`，缩短需 `confirmShortening: true`。单项保留接口使用 `days` 表示分钟层。
+- 在包含基线历史的检出目录运行 `sh tests/benchmark.sh`。脚本将基线 `c46cb2b` 和当前提交导出至临时目录，分别向隔离 Hub 写入 62 天、两台设备、每分钟一条的模拟数据，执行维护和 VACUUM，核对 30 天主机排行与趋势总量，预热一次后报告八轮均值。统计包括写入耗时和 SQLite 页大小，不含 WAL。不要使用真实数据库做基准。
 
 ## 修改与交付
 

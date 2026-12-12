@@ -91,61 +91,60 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 	defer s.trafficMu.Unlock()
 
 	buffer := s.snapshotAggregateEntries(shouldFlush)
-	if len(buffer) == 0 {
+	var idle []int64
+	for start := range s.observed {
+		if shouldFlush(&aggregatedEntry{BucketStart: start, BucketEnd: start + minuteMS}) {
+			idle = append(idle, start)
+		}
+	}
+	if len(buffer) == 0 && len(idle) == 0 {
 		return nil
 	}
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO traffic_aggregated
-		(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
-		 chains, rule_group, upload, download, count, sync_ver, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, agent_minute_id)
-		DO UPDATE SET
-			upload = traffic_aggregated.upload + excluded.upload,
-			download = traffic_aggregated.download + excluded.download,
-			count = traffic_aggregated.count + excluded.count,
-			sync_ver = excluded.sync_ver,
-			updated_at = excluded.updated_at
-	`)
+	writer, err := storage.NewWriter(tx)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
-
 	deviceID := localDeviceID(s.deviceID)
-	nowMS := s.currentTime().UnixMilli()
-	todayStart := nowMS / summaryBucketSize * summaryBucketSize
-	days := make(map[int64]struct{})
 	version := s.syncVer
 	for _, entry := range buffer {
 		version++
-		if _, err := stmt.ExecContext(ctx, deviceID,
-			entry.BucketStart, entry.BucketEnd, entry.SourceIP, entry.Host, entry.DestinationIP,
-			entry.Process, entry.Outbound, entry.Chains, defaultString(entry.RuleGroup, unknownRuleGroup),
-			entry.Upload, entry.Download, entry.Count, version, nowMS,
-		); err != nil {
+		if err := writer.Add(storage.Row{Device: deviceID, Destination: entry.DestinationIP, Start: entry.BucketStart, Version: version, NeedsAck: s.uploadURL != "",
+			Path:   storage.Path{Source: entry.SourceIP, Host: entry.Host, Process: entry.Process, Outbound: entry.Outbound, Chains: entry.Chains, Rule: defaultString(entry.RuleGroup, unknownRuleGroup)},
+			Values: storage.Values{Upload: entry.Upload, Download: entry.Download, Count: entry.Count},
+		}); err != nil {
 			return err
 		}
-		if day := entry.BucketStart / summaryBucketSize * summaryBucketSize; day < todayStart {
-			days[day] = struct{}{}
-		}
 	}
-
-	if err := storage.RebuildSummaryDays(ctx, tx, deviceID, days); err != nil {
-		return err
+	for _, start := range idle {
+		if err := writer.Observe(deviceID, start); err != nil {
+			return err
+		}
+		if s.uploadURL != "" {
+			result, err := tx.Exec("INSERT OR IGNORE INTO idle_uploads VALUES(?,?,?)", deviceID, start, version+1)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			version += n
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 
 	s.syncVer = version
+	for _, start := range idle {
+		delete(s.observed, start)
+	}
 	for key := range buffer {
 		delete(s.aggregateBuffer, key)
 	}
