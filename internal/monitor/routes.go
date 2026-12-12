@@ -180,6 +180,7 @@ func (s *service) routes() http.Handler {
 	mux.HandleFunc("/api/settings/domain-grouping", s.handleDomainGroupingSettings)
 	mux.HandleFunc("/api/settings/direct-traffic-filter", s.handleDirectTrafficFilterSettings)
 	mux.HandleFunc("/api/settings/retention", s.handleRetentionSettings)
+	mux.HandleFunc("/api/auto-switch/replay", s.handleSwitchReplay)
 	mux.HandleFunc("/api/auto-switch/settings", s.handleAutoSwitchSettings)
 	mux.HandleFunc("/api/auto-switch/groups", s.handleAutoSwitchGroups)
 	mux.HandleFunc("/api/auto-switch/events", s.handleAutoSwitchEvents)

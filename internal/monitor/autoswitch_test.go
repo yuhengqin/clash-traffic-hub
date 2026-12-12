@@ -881,8 +881,8 @@ func TestAutoSwitchCooldownSkipsNextMinuteTrigger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listAutoSwitchEvents: %v", err)
 	}
-	if len(events) != 1 {
-		t.Fatalf("expected cooldown to prevent second event, got %d", len(events))
+	if len(events) != 2 || len(events[0].Results) != 1 || events[0].Results[0].Message != "cooldown" || events[0].Results[0].Status != "skipped" {
+		t.Fatalf("expected one action and an explicit cooldown skip, got %+v", events)
 	}
 }
 

@@ -33,6 +33,7 @@ export function toast(text: string) {
 export function applySwitchBadge(config: SwitchSettings) {
   if (typeof config?.enabled !== "boolean") throw new Error("未能读取自动切换状态")
   autoSwitch.enabled = config.enabled
+  autoSwitch.observeOnly = config.observeOnly === true
 }
 
 async function loadBadge() {

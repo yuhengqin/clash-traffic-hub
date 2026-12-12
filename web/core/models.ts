@@ -90,7 +90,16 @@ export interface Snapshot {
 }
 export type Region = keyof Snapshot
 export interface Target { groupName: string; targetProxy: string; enabled: boolean }
+export interface SwitchReplay {
+  start: number; end: number; observedMinutes: number; expiredMinutes: number
+  eligible: number; suppressed: number; totalBytes: number
+  recent: { at: number; host: string; group: string; total: number }[]
+}
 export interface SwitchSettings {
+  observeOnly?: boolean
+  sustainedMinutes?: number
+  process?: string
+  hostSuffix?: string
   enabled: boolean
   thresholdBytesPerMinute: number
   cooldownSeconds: number

@@ -39,7 +39,7 @@ const samplingLabels = {
   unconfigured: "未配置本机采集", waiting: "等待首次采样", baseline: "已连接，等待下次采样",
   active: "最近一次采样成功", denied: "控制器拒绝访问", failed: "最近一次采集失败",
 }
-const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" : autoSwitch.enabled ? "已启用" : "未启用")
+const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" : autoSwitch.enabled ? autoSwitch.observeOnly ? "仅观察" : "已启用" : "未启用")
 </script>
 <template>
   <header class="topbar">

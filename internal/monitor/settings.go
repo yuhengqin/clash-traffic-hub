@@ -74,6 +74,10 @@ func storeInTx(tx *sql.Tx, controller *mihomoSettings, values map[string]string)
 			WHERE COALESCE((SELECT value FROM app_settings WHERE key='mihomo_url'),'') <> ?`, settings.URL); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM app_settings WHERE key='auto_switch_guard'
+ AND COALESCE((SELECT value FROM app_settings WHERE key='mihomo_url'),'')<>?`, settings.URL); err != nil {
+			return err
+		}
 		values["mihomo_url"], values["mihomo_secret"] = settings.URL, settings.Secret
 	}
 	for key, value := range values {
@@ -154,7 +158,10 @@ func (s *service) setMihomoSettingsLocked(settings mihomoSettings) {
 	if settings != s.mihomoSettings {
 		s.controllerGeneration++
 		clear(s.hostMinuteWindows)
-		s.lastAutoSwitchAt, s.lastAutoSwitchMin = 0, 0
+		if settings.URL != s.mihomoSettings.URL {
+			s.lastAutoSwitchAt = 0
+		}
+		s.lastObservedAt = 0
 		s.lastConnections = make(map[string]connectionCounters)
 		s.collectorBaselineReady = false
 		s.samplingStatus = ""
