@@ -1,5 +1,5 @@
 import {
-  state, expandToFullUTCDays, isMultiDeviceMode, setInteractiveRegion, setMode, useArchiveSummary, zoomToWindow,
+  state, expandToFullUTCDays, isMultiDeviceMode, setFocus, setInteractiveRegion, setMode, useArchiveSummary, zoomToWindow,
 } from "../core/store.js"
 import { isPartialArchiveError } from "../core/api.js"
 import { byId, formatBytes, formatDateTime, formatShortTime, patchHTML } from "../core/utils.js"
@@ -15,22 +15,25 @@ function noticeHTML(metrics) {
   if (isPartialArchiveError(runtime.error)) {
     return '部分早期记录只保留了整日汇总，无法精确拆分。 <button data-archive="utc">扩大至完整 UTC 日期</button>'
   }
-  if (metrics.hasArchived && filters.mode === "detail") {
+  const missingFocus = !runtime.loading && !runtime.error && analysis.focus &&
+    !data.ranking.some(row => row.label === analysis.focus)
+  const clear = missingFocus ? ' <button data-archive="clear-focus">清除聚焦</button>' : ""
+  if (metrics.detailArchived) {
+    const message = metrics.archivedOnly ? "所选时段的明细已过期，无法在细节模式统计用量。"
+      : "部分早期明细已过期，当前总量可能不完整。"
     if (analysis.dimension !== "process") {
-      return '部分早期明细已过期，当前总量可能不完整。 <button data-archive="summary">切换到汇总</button>'
+      return `${message} <button data-archive="summary">切换到汇总</button>${clear}`
     }
     const multi = isMultiDeviceMode()
     const reset = multi && filters.device !== "all" ? "改用设备汇总会切回全部设备。" : ""
-    return `部分早期明细已过期。应用维度不支持汇总，应用筛选将被移除。${reset}
+    return `${message}应用维度不支持汇总，应用筛选将被移除。${reset}
       <button data-archive="host">改用主机汇总</button>
-      <button data-archive="device" ${multi ? "" : 'disabled title="单机模式请使用主机汇总"'}>改用设备汇总</button>`
+      <button data-archive="device" ${multi ? "" : 'disabled title="单机模式请使用主机汇总"'}>改用设备汇总</button>${clear}`
   }
-  if (metrics.archivedBytes) return `另有 ${formatBytes(metrics.archivedBytes)} 仅保留日汇总，已计入合计，未绘入走势。`
+  if (metrics.archivedBytes) return `另有 ${formatBytes(metrics.archivedBytes)} 仅保留日汇总，已计入合计，未绘入走势。${clear}`
   if (runtime.loading || runtime.error) return ""
+  if (missingFocus) return `所选时段内没有该聚焦项的记录，请清除聚焦或调整时间范围。${clear}`
   if (!metrics.total && !data.ranking.length) return emptyMessage
-  if (analysis.focus && !data.ranking.some(row => row.label === analysis.focus)) {
-    return '所选时段内没有该聚焦项的记录，请清除聚焦或调整时间范围。'
-  }
   return ""
 }
 
@@ -142,7 +145,8 @@ export function mountTrendChart() {
     const dots = valid(point) ? visible().map(key => `<circle class="${key}" cx="${cx}" cy="${y(point[key])}"
       r="4" fill="var(--series)" stroke="white" stroke-width="1.5"/>`).join("") : ""
     layer.innerHTML = `${band}<line x1="${cx}" x2="${cx}" y1="${top}" y2="${bottom}" stroke="var(--color-primary)" stroke-dasharray="4 3"/>${dots}`
-    const note = point.future ? "尚未开始" : point.archivedOnly ? "仅保留日汇总，无法拆分"
+    const expired = metrics.detailArchived ? "明细已过期，请切换到汇总查看" : "仅保留日汇总，无法拆分"
+    const note = point.future ? "尚未开始" : point.archivedOnly ? expired
       : point.inProgress ? "进行中" : point.archived ? "仅显示可定位的流量" : ""
     const rows = valid(point) ? Object.entries(series).map(([key, name]) =>
       `<div class="row spread"><span>${name}</span><strong>${formatBytes(point[key])}</strong></div>`).join("") : ""
@@ -288,6 +292,7 @@ export function mountTrendChart() {
       const { start, endExclusive } = expandToFullUTCDays(state.filters.start, state.filters.endExclusive)
       zoom(start, endExclusive)
     } else if (action === "summary") setMode("summary")
+    else if (action === "clear-focus") setFocus(null)
     else if (action === "device" || action === "host") useArchiveSummary(action)
   })
   new ResizeObserver(draw).observe(svg)

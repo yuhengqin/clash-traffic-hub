@@ -1,6 +1,7 @@
 import {
   state, setDevice, setDimension, setFocus, clearFilters, getDirectPolicySummary,
-  isMultiDeviceMode, restoreNavigation, restoreOriginalRange, setInteractiveRegion,
+  clearSecondarySelection, isMultiDeviceMode, isSecondaryMissing, restoreNavigation,
+  restoreOriginalRange, setInteractiveRegion,
 } from "../core/store.js"
 import {
   byId, copyText, escapeHTML, formatBytes, formatPercent, highlightMatch, patchHTML, selectCopyTarget, toast,
@@ -12,24 +13,28 @@ const dimensions = { device: "设备", process: "应用", host: "主机", outbou
 const { analysis, filters, data, runtime, settings, mobile } = state
 const byDevice = () => analysis.dimension === "host" && !settings.domainGroupingEnabled
 const secondaryName = label => byDevice() ? deviceName(label) : label
+const latestSecondary = () => runtime.deferredSnapshot?.secondary ?? data.secondary
 const parentLabel = () => analysis.focus ?? analysis.preview
 const mobileLayout = matchMedia("(max-width: 767px)")
 
 function renderKpis(metrics) {
   const { total, peakPoint, averageBytesPerBucket, countCard, focusShare } = metrics
   const loaded = metrics.plotPoints.length > 0
-  for (const name of ["upload", "download", "total"]) {
-    byId(name + "Value").textContent = loaded ? formatBytes(metrics[name]) : "—"
-    if (name !== "total") byId(name + "Note").textContent = total ? `占总量 ${formatPercent(metrics[name], total)}` : ""
-  }
+  const expired = metrics.detailArchived && metrics.archivedOnly
+  const annotate = note => metrics.detailArchived ? [note, "仅含未过期明细"].filter(Boolean).join(" · ") : note
   const average = averageBytesPerBucket === null ? "" : ` · 均值 ${formatBytes(averageBytesPerBucket)}`
   const peak = peakPoint && !metrics.archivedOnly ? `单桶峰值 ${formatBytes(peakPoint.total)}${average}` : ""
-  byId("totalNote").textContent = analysis.focus ? focusShare ?? "" : peak
+  const totalNote = analysis.focus ? focusShare ?? "" : peak
+  for (const name of ["upload", "download", "total"]) {
+    byId(name + "Value").textContent = loaded && !expired ? formatBytes(metrics[name]) : "—"
+    const note = name === "total" ? totalNote : total ? `占总量 ${formatPercent(metrics[name], total)}` : ""
+    byId(name + "Note").textContent = expired ? "明细已过期，请切换到汇总查看" : annotate(note)
+  }
   byId("countLabel").textContent = countCard.label
-  const unavailable = runtime.errors[analysis.focus ? "secondary" : "ranking"] ||
+  const unavailable = expired || runtime.errors[analysis.focus ? "secondary" : "ranking"] ||
     (runtime.loading && !loaded)
   byId("countValue").textContent = unavailable || (!loaded && !data.ranking.length) ? "—" : countCard.value
-  byId("countNote").textContent = countCard.note
+  byId("countNote").textContent = expired ? "无未过期明细" : annotate(countCard.note)
 }
 
 function renderScope() {
@@ -180,10 +185,23 @@ function renderSecondary() {
 
 function renderDetails() {
   if (filters.mode === "summary") return
-  const { dimension, secondary, focus } = analysis
+  const { dimension, secondary, secondarySelected } = analysis
   const host = byDevice() ? parentLabel() : secondary
-  byId("detailBadge").hidden = !secondary
-  byId("detailBadge").textContent = focus ? secondaryName(secondary) : "预览"
+  const badge = byId("detailBadge")
+  badge.hidden = !secondary
+  badge.textContent = secondarySelected ? secondaryName(secondary) : "预览"
+  const distribution = latestSecondary()
+  if (!runtime.loading && !runtime.errors.secondary && isSecondaryMissing(analysis, distribution)) {
+    const first = distribution[0]
+    badge.textContent = "当前时段无记录"
+    pageOf("detail", [])
+    patchHTML(byId("detailCards"), `<div class="empty stack">
+      <p role="status">所选时间范围内「${escapeHTML(secondaryName(secondary))}」没有连接记录。</p>
+      <button data-detail-action="clear">清除当前选择</button>
+      ${first ? `<button data-detail-action="first" data-label="${escapeHTML(first.label)}">改看首项（${escapeHTML(secondaryName(first.label))}）</button>` : ""}
+    </div>`)
+    return
+  }
   const rows = pageOf("detail", data.details)
   const html = rows.map(row => {
     const process = !row.process || row.process === "Unknown" ? "未知" : row.process
@@ -206,7 +224,8 @@ function renderDetails() {
         ${field("代理链路", chain, "未知")}
       </dl></article>`
   }).join("")
-  const message = emptyText("details", secondary ? "当前选择没有连接明细" : "选择关联项查看连接明细")
+  const message = emptyText(runtime.errors.secondary ? "secondary" : "details",
+    secondary ? "当前选择没有连接明细" : "选择关联项查看连接明细")
   patchHTML(byId("detailCards"), html || `<p class="empty">${message}</p>`)
 }
 
@@ -322,12 +341,15 @@ export function mountDrilldown(selectSecondary) {
   }
   byId("allDevicesBtn").addEventListener("click", () => setDevice("all"))
   byId("clearFiltersBtn").addEventListener("click", clearFilters)
-  byId("clearFocusBtn").addEventListener("click", () => {
-    mobile.step = 0
-    setFocus(null)
-  })
+  byId("clearFocusBtn").addEventListener("click", () => setFocus(null))
   byId("searchBtn").addEventListener("click", () => byId("primarySearch").focus())
   section.addEventListener("click", async event => {
+    const action = event.target.closest("[data-detail-action]")
+    if (action) {
+      if (action.dataset.detailAction === "clear") selectSecondary(latestSecondary()[0]?.label, false)
+      else selectSecondary(action.dataset.label)
+      return
+    }
     const copy = event.target.closest(".copy-btn")
     if (copy) {
       const target = copy.parentElement.querySelector(".copy-value")
@@ -364,11 +386,10 @@ export function mountDrilldown(selectSecondary) {
       return
     }
     if (mobile.step > historyDepth) return
-    if (!historyDepth) {
+    if (!historyDepth || (mobile.step === historyDepth && history.state.filters.mode === filters.mode)) {
       if (!pendingNavigation) history.replaceState(navigationState(), "")
       return
     }
-    if (mobile.step === historyDepth && history.state.filters.mode === filters.mode) return
     pendingNavigation = null
     pendingReset = { url: window.location.href, back: false }
     history.go(-historyDepth)
@@ -391,7 +412,7 @@ export function mountDrilldown(selectSecondary) {
       }
       // 保留排行原来的搜索、分页、焦点和滚动位置，返回时沿用刚选择的模式。
       snapshot.filters.mode = filters.mode
-      snapshot.analysis.secondary = null
+      clearSecondarySelection(null, snapshot.analysis)
       history.replaceState(snapshot, "", url)
       if (!back) {
         history.pushState(navigationState(), "")

@@ -1,9 +1,10 @@
 import {
   state, applyDeviceCatalog, applySnapshot, computeDerivedMetrics, queryParams, refreshRange,
-  isLoopbackHost, presetRange, shouldRequestLive, subscribe, summaryMaxDays,
+  clearSecondarySelection, isLoopbackHost, isSecondaryMissing, presetRange,
+  shouldRequestLive, subscribe, summaryMaxDays,
 } from "./core/store.js"
 import { createApiClient, isAbortError, isPartialArchiveError } from "./core/api.js"
-import { byId, formatDateTime } from "./core/utils.js"
+import { byId, escapeHTML, formatDateTime, patchHTML, toast } from "./core/utils.js"
 import { mountTopbar } from "./components/topbar.js"
 import { mountTrendChart } from "./components/trend-chart.js"
 import { mountDrilldown } from "./components/drilldown.js"
@@ -24,6 +25,7 @@ let generation = 0
 let catalogError = null
 let currentScope = null
 let committedWindow = null
+let lastNotice = null
 
 function status(message = "") {
   const banner = byId("statusBanner")
@@ -32,10 +34,23 @@ function status(message = "") {
     const stale = runtime.lastUpdated ? `，上次完整更新于 ${formatDateTime(runtime.lastUpdated)}` : ""
     message = `${failed.join("、")}读取失败${stale}。请调整范围或刷新重试。`
   }
-  const text = message || catalogError || ""
-  if (banner.textContent !== text) banner.textContent = text
-  banner.classList.toggle("error", Boolean(banner.textContent))
+  const error = message || catalogError
+  banner.classList.toggle("error", Boolean(error))
+  const notice = !error && runtime.notice
+  patchHTML(banner, notice
+    ? `<span>${escapeHTML(notice)}</span><button type="button">知道了</button>` : escapeHTML(error))
+  if (lastNotice !== runtime.notice) {
+    if (runtime.notice) toast(runtime.notice)
+    else if (byId("liveToast").textContent === lastNotice) toast("")
+    lastNotice = runtime.notice
+  }
 }
+
+byId("statusBanner").addEventListener("click", event => {
+  if (!event.target.closest("button")) return
+  runtime.notice = null
+  status()
+})
 
 function render(force = false) {
   // 即使曲线处于交互锁中，其他区域也可以显示本轮最新结果。
@@ -127,46 +142,54 @@ async function loadTraffic({ changed = false, reset = false } = {}) {
   }
   const parent = next.focus ?? next.preview
   const parentChanged = previous !== parent
-  if (parentChanged) next.secondary = null
   scoped.analysis = next
   const secondaryParams = queryParams(scoped).secondary
   const rows = secondaryParams ? await readRows("secondary", api.fetchSecondary(secondaryParams), errors) : []
   if (ticket !== generation) return
   if (rows) {
     snapshot.secondary = rows
-    if (filters.mode === "summary") next.secondary = null
-    else if (!next.secondary || (state.mobile.step !== 2 && !rows.some(item => item.label === next.secondary))) {
-      next.secondary = rows[0]?.label ?? null
-    }
-  } else if (parentChanged) snapshot.secondary = []
+    if (filters.mode === "summary") clearSecondarySelection(null, next)
+    else if (!next.secondarySelected || !next.secondary) clearSecondarySelection(rows[0]?.label, next)
 
-  const details = queryParams(scoped).details
-  const records = details ? await readRows("details", api.fetchDetails(details), errors) : []
-  if (ticket !== generation) return
+    // 点选项缺失时保留选择，切回有记录的时段后再查明细。
+    const details = isSecondaryMissing(next, rows) ? null : queryParams(scoped).details
+    const records = details ? await readRows("details", api.fetchDetails(details), errors) : []
+    if (ticket !== generation) return
+    if (records) snapshot.details = records
+  } else if (parentChanged) {
+    snapshot.secondary = []
+    if (!next.secondarySelected) clearSecondarySelection(null, next)
+  }
+
   // 跨窗口时只能整批提交，失败时保留上一轮的选择、分页、数据和时间边界。
   if (rolling && Object.keys(errors).length) return finishRequest(null, errors, false)
   committedWindow = { start, endExclusive }
   Object.assign(filters, committedWindow)
-  if (records) snapshot.details = records
-  else if (parentChanged || next.secondary !== analysis.secondary) snapshot.details = []
   if (parentChanged) state.lists.secondary.page = 0
-  if (parentChanged || next.secondary !== analysis.secondary) state.lists.detail.page = 0
+  if (parentChanged || next.secondary !== analysis.secondary) {
+    snapshot.details ??= []
+    state.lists.detail.page = 0
+  }
   Object.assign(analysis, next)
   finishRequest(snapshot, errors, immediate)
 }
 
-async function selectSecondary(label) {
-  if (filters.mode === "summary" || !label) return
+async function selectSecondary(label, explicit = true) {
+  if (filters.mode === "summary" || (explicit && !label)) return
   const ticket = startRequest()
-  analysis.secondary = label
+  runtime.notice = null
+  if (explicit) Object.assign(analysis, { secondary: label, secondarySelected: true })
+  else clearSecondarySelection(label)
   state.lists.detail.page = 0
   data.details = []
   if (runtime.deferredSnapshot) delete runtime.deferredSnapshot.details
   const errors = { ...runtime.errors }
   delete errors.details
   runtime.errors = errors
+  status()
   renderDrilldown(computeDerivedMetrics(), true)
-  const rows = await readRows("details", api.fetchDetails(queryParams().details), errors)
+  const details = queryParams().details
+  const rows = details ? await readRows("details", api.fetchDetails(details), errors) : []
   if (ticket !== generation) return
   finishRequest({ details: rows ?? [] }, errors, false)
 }
@@ -208,7 +231,9 @@ function afterSettings(reason) {
     refreshRange()
     autoSwitch.loadBadge().then(renderTopbar)
   } else {
-    analysis.focus = analysis.preview = analysis.secondary = null
+    analysis.focus = analysis.preview = null
+    clearSecondarySelection()
+    runtime.notice = null
     state.mobile.step = 0
   }
   renewCatalog()

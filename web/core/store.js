@@ -96,13 +96,13 @@ export const state = {
   filters: { device: "all", range: initialRange, ...presetRange(initialRange), mode: initialMode },
   analysis: {
     dimension: Object.hasOwn(dimensions, savedDimension) ? savedDimension : "device",
-    focus: null, preview: null, secondary: null,
+    focus: null, preview: null, secondary: null, secondarySelected: false,
   },
   lists: { primary: listDefaults(), secondary: listDefaults(), detail: { page: 0 } },
   data: { devices: [], trend: [], ranking: [], secondary: [], details: [] },
   runtime: {
     localDeviceId: null, localControls: false, hubMode: false,
-    loading: false, lastUpdated: null, error: null, errors: {}, originalRangeSnapshot: null,
+    loading: false, lastUpdated: null, error: null, errors: {}, notice: null, originalRangeSnapshot: null,
     interactiveRegions: new Set(), deferredSnapshot: null,
     series: { total: true, upload: true, download: true },
   },
@@ -130,7 +130,8 @@ function notify(reason) {
   for (const listener of subscribers) listener(state, reason)
 }
 
-function queryChanged() {
+function queryChanged(notice = null) {
+  state.runtime.notice = notice
   state.runtime.deferredSnapshot = null
   state.mobile.selectedTimestamp = null
   notify("query")
@@ -261,11 +262,28 @@ function updateSource(device) {
   }
 }
 
-function resetAnalysis(dimension) {
-  Object.assign(state.analysis, { dimension, focus: null, preview: null, secondary: null })
+/** 取消二级点选，恢复首项预览。轮询时只修改待提交的分析快照。 */
+export function clearSecondarySelection(previewFirstLabel = null, analysis = state.analysis) {
+  analysis.secondary = previewFirstLabel
+  analysis.secondarySelected = false
+}
+
+/** 只有用户点选过的二级项才需要在新时段缺失时保留。 */
+export function isSecondaryMissing(analysis, rows) {
+  return Boolean(analysis.secondarySelected && analysis.secondary &&
+    !rows.some(row => row.label === analysis.secondary))
+}
+
+function focusLabel({ dimension, focus }) {
+  return dimension === "process" && (!focus || focus === "Unknown") ? "未知" : focus
+}
+
+function resetAnalysis(dimension, notice = null) {
+  Object.assign(state.analysis, { dimension, focus: null, preview: null })
+  clearSecondarySelection()
   state.lists = { primary: listDefaults(), secondary: listDefaults(), detail: { page: 0 } }
   state.mobile.step = 0
-  queryChanged()
+  queryChanged(notice)
 }
 
 /** 锁定单台设备或切回全部。设备切换清除依赖原范围的所有选择。 */
@@ -280,9 +298,16 @@ export function setMode(mode) {
   if (!["summary", "detail"].includes(mode) || state.filters.mode === mode) return
   state.filters.mode = mode
   preference("mode", mode)
-  const dimension = allowedDimension(state.analysis.dimension)
-  if (dimension !== state.analysis.dimension) return resetAnalysis(dimension)
-  state.analysis.secondary = null
+  const { analysis } = state
+  const dimension = allowedDimension(analysis.dimension)
+  if (mode === "summary" && analysis.dimension === "process") {
+    const notice = analysis.focus !== null
+      ? `汇总模式不支持应用维度，已切换为主机汇总并清除应用筛选「${focusLabel(analysis)}」。`
+      : "汇总模式不支持应用维度，已切换为主机汇总。"
+    return resetAnalysis(dimension, notice)
+  }
+  if (dimension !== analysis.dimension) return resetAnalysis(dimension)
+  clearSecondarySelection()
   state.lists.detail.page = 0
   state.mobile.step = Math.min(1, state.mobile.step)
   queryChanged()
@@ -293,19 +318,29 @@ export function setDimension(dimension) {
   const { analysis, filters } = state
   if (!Object.hasOwn(dimensions, dimension) || dimension === analysis.dimension) return
   if (dimension === "device" && allowedDimension(dimension) !== "device") return
-  if (analysis.dimension === "device" && analysis.focus) updateSource(analysis.focus)
+  let notice = null
+  if (analysis.focus !== null) {
+    if (analysis.dimension === "device") {
+      updateSource(analysis.focus)
+      notice = `已继承设备筛选，切换至${dimensions[dimension]}维度。`
+    } else {
+      notice = `已切换到${dimensions[dimension]}维度；原${dimensions[analysis.dimension]}筛选「${focusLabel(analysis)}」无法跨维度继承，已自动清除。`
+    }
+  }
   if (dimension === "process" && filters.mode === "summary") {
     filters.mode = "detail"
     preference("mode", "detail")
   }
   preference("dimension", dimension)
-  resetAnalysis(dimension)
+  resetAnalysis(dimension, notice)
 }
 
 /** 主动聚焦或传 null 清除。保留一级排行的搜索、排序和分页。 */
 export function setFocus(label) {
   if (label === state.analysis.focus) return
-  Object.assign(state.analysis, { focus: label, preview: null, secondary: null })
+  Object.assign(state.analysis, { focus: label, preview: null })
+  clearSecondarySelection()
+  if (label === null) state.mobile.step = 0
   state.lists.secondary = listDefaults()
   state.lists.detail.page = 0
   queryChanged()
@@ -335,7 +370,7 @@ export function restoreNavigation(snapshot) {
   const { filters, analysis, lists, mobileStep, originalRangeSnapshot } = snapshot
   updateSource(filters.device)
   Object.assign(state.filters, filters)
-  Object.assign(state.analysis, analysis)
+  Object.assign(state.analysis, { secondarySelected: false }, analysis)
   state.lists = lists
   state.mobile.step = mobileStep
   state.runtime.originalRangeSnapshot = originalRangeSnapshot
@@ -389,6 +424,10 @@ function itemCount({ data, analysis, settings }) {
 export function computeDerivedMetrics(current = state, now = Date.now()) {
   const { data, filters, analysis } = current
   const bucketMs = bucketSize(filters.start, filters.endExclusive)
+  // 细节接口用首桶标记整个范围有过期明细，首个有流量的桶之前不能推断为零。
+  const detailArchived = filters.mode === "detail" && data.trend.some(point => point.archived)
+  const firstDetailDataIndex = detailArchived
+    ? data.trend.findIndex(point => point.timestamp <= now && point.upload + point.download > 0) : 0
   // 日汇总余量只标在一个桶上，同一 UTC 日的其他空桶也无法确认是零流量。
   const archivedDays = new Set()
   if (filters.mode === "summary" && bucketMs < DAY) {
@@ -411,7 +450,9 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
     const future = point.timestamp > now
     const endExclusive = Math.min(data.trend[index + 1]?.timestamp ?? filters.endExclusive, point.timestamp + bucketMs)
     const inProgress = !future && now < endExclusive
-    const archivedOnly = total === 0 && (point.archived || archivedDays.has(Math.floor(point.timestamp / DAY) * DAY))
+    const archivedOnly = detailArchived
+      ? !future && (firstDetailDataIndex === -1 || index < firstDetailDataIndex)
+      : total === 0 && (point.archived || archivedDays.has(Math.floor(point.timestamp / DAY) * DAY))
     const plot = { ...point, upload: up, download: down, total, endExclusive, future, inProgress, archivedOnly }
     if (!future && !archivedOnly) {
       hasInProgress ||= inProgress
@@ -433,7 +474,7 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
   }
   return {
     total, upload, download, bucketMs, plotPoints, peakPoint, hasArchived, hasInProgress, archivedBytes,
-    archivedOnly: hasArchived && plottedBytes === 0,
+    detailArchived, archivedOnly: hasArchived && plottedBytes === 0,
     averageBytesPerBucket: !hasArchived && samples ? plottedBytes / samples : null,
     rankingTotal, focusShare, countCard: itemCount(current),
   }
