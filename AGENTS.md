@@ -50,7 +50,8 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 
 - `retention` 的分钟、小时、日下界只前进。查询用 `selectRange` 分解不重叠区间，优先使用足够精确的最大粒度。按设备保留有效采样的分钟位图。趋势返回 `coverage`、`precision`、`noDetails` 和不可拆分边界 `inexact`。仅完整且不能定位到刻度的汇总使用 `archivedUpload`、`archivedDownload`。
 - `GET /api/devices` 提供账期边界和保留策略。`GET /api/traffic/plan?period=current|previous` 覆盖全部设备，未配置时返回 `null`。本机 `PUT /api/settings` 的 `plan` 包含 `quotaBytes`、`resetDay`、`timeZone` 和 `include`，省略保留原设置，显式 `null` 取消。保留设置为 `retentionDays`、`hourlyDays`、`dailyDays`，缩短需 `confirmShortening: true`。单项保留接口使用 `days` 表示分钟层。
-- 在包含基线历史的检出目录运行 `sh tests/benchmark.sh`。脚本将基线 `c46cb2b` 和当前提交导出至临时目录，分别向隔离 Hub 写入 62 天、两台设备、每分钟一条的模拟数据，执行维护和 VACUUM，核对 30 天主机排行与趋势总量，预热一次后报告八轮均值。统计包括写入耗时和 SQLite 页大小，不含 WAL。不要使用真实数据库做基准。
+- 在包含基线历史的检出目录运行 `sh tests/benchmark.sh`。脚本将基线 `c46cb2b` 和当前提交导出至临时目录，分别向隔离 Hub 写入 62 天、两台设备、每分钟一条的模拟数据，执行维护和 VACUUM，核对 30 天主机排行与趋势总量，预热一次后报告四十轮均值与 P95。统计包括写入耗时和 SQLite 页大小，不含 WAL。不要使用真实数据库做基准。
+- `go test ./internal/monitor -run 'TestYearReplay|TestCrashAfterAcknowledgement' -count=1 -v` 在临时目录模拟全年稀疏流量、补传与确认后异常退出。可用 `CTH_REPLAY_SEED=42` 指定可复现序列。
 
 ## 修改与交付
 
