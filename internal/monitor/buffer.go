@@ -106,7 +106,7 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 		(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
 		 chains, rule_group, upload, download, count, sync_ver, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, agent_minute)
+		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, agent_minute_id)
 		DO UPDATE SET
 			upload = traffic_aggregated.upload + excluded.upload,
 			download = traffic_aggregated.download + excluded.download,

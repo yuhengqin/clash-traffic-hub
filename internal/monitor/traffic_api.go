@@ -4,8 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-
-	"traffic-monitor/internal/storage"
 )
 
 func (s *service) handleAggregate(w http.ResponseWriter, r *http.Request) {
@@ -265,6 +263,8 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
 
@@ -275,14 +275,11 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM traffic_logs; DELETE FROM traffic_aggregated;
-        DELETE FROM traffic_summary; DELETE FROM agent_bucket_times; DELETE FROM agent_epoch_minutes`); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	// 只保留新的上报标识，不保存已清空的连接明细或累计值。
-	if _, err := tx.Exec(`INSERT INTO app_settings(key,value) VALUES (?,lower(hex(randomblob(16))))
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value`, storage.EpochKey(localDeviceID(s.deviceID))); err != nil {
+	if _, err := tx.Exec(`DELETE FROM traffic_aggregated;
+		DELETE FROM traffic_summary;
+		DELETE FROM agent_minutes;
+		UPDATE devices SET last_upload_at=0, last_bucket_end=0;
+		UPDATE app_settings SET value=lower(hex(randomblob(16))) WHERE key='upload_epoch'`); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -291,7 +288,8 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.aggregateBuffer = make(map[bucketKey]*aggregatedEntry)
+	// 保留连接基线和单调递增的同步版本，清除前在途的确认不会跳过新分钟。
+	clear(s.aggregateBuffer)
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

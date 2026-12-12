@@ -3,8 +3,6 @@
 package monitor
 
 import (
-	"context"
-	"database/sql"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -21,10 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"traffic-monitor/internal/storage"
-
 	"fyne.io/systray"
-	sqlite3 "github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -35,10 +30,9 @@ var trayIconBytes []byte
 var osExecutable = os.Executable
 
 const (
-	windowsDataDirName     = "data"
-	windowsDatabaseName    = "traffic_monitor.db"
-	windowsLogName         = "traffic-monitor.log"
-	windowsMigratingSuffix = ".migrating"
+	windowsDataDirName  = "data"
+	windowsDatabaseName = "traffic_monitor.db"
+	windowsLogName      = "traffic-monitor.log"
 
 	singletonMutexName  = `Local\TrafficMonitor.Singleton`
 	autostartRunKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
@@ -76,46 +70,6 @@ func resolveExecutablePath() (string, error) {
 		return "", fmt.Errorf("resolve executable path: %w", err)
 	}
 	return abs, nil
-}
-
-// windowsDatabasePath returns the canonical database path next to the
-// executable and, on first run of the new layout, migrates a legacy database
-// found in the working directory without ever deleting it.
-func windowsDatabasePath() (string, error) {
-	dataDir, err := windowsDataDir()
-	if err != nil {
-		return "", err
-	}
-	canonical := filepath.Join(dataDir, windowsDatabaseName)
-
-	if _, err := os.Stat(canonical); err == nil {
-		return canonical, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("stat canonical database: %w", err)
-	}
-
-	legacy, err := filepath.Abs(filepath.Join(windowsDataDirName, windowsDatabaseName))
-	if err != nil {
-		return "", fmt.Errorf("resolve legacy database path: %w", err)
-	}
-	if sameWindowsPath(legacy, canonical) {
-		return canonical, nil
-	}
-
-	if _, err := os.Stat(legacy); err == nil {
-		if err := migrateLegacyWindowsDatabase(legacy, canonical); err != nil {
-			return "", err
-		}
-		return canonical, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("stat legacy database: %w", err)
-	}
-
-	return canonical, nil
-}
-
-func sameWindowsPath(a, b string) bool {
-	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
 // dashboardURLFromAddr builds the URL a local browser can open from the
@@ -349,180 +303,6 @@ func openDashboardFromMetadata(path string, within time.Duration, opener func(st
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-}
-
-// databaseBackupTimeout bounds the SQLite Online Backup used by the legacy
-// database migration. It is a variable so tests can shorten it.
-var databaseBackupTimeout = 10 * time.Second
-
-// migrateLegacyWindowsDatabase snapshots the legacy database into dstPath via
-// the SQLite Online Backup API, so uncheckpointed WAL content is included and
-// concurrent writers observe a consistent snapshot. The legacy file is kept as
-// a manually recoverable backup; this function never deletes it.
-func migrateLegacyWindowsDatabase(srcPath, dstPath string) error {
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		return fmt.Errorf("create data directory: %w", err)
-	}
-
-	migratingPath := dstPath + windowsMigratingSuffix
-	cleanupMigrating := func(cause error) error {
-		if err := os.Remove(migratingPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("remove failed migration temp file %s: %v", migratingPath, err)
-		}
-		return cause
-	}
-
-	if err := backupSQLiteDatabase(srcPath, migratingPath, databaseBackupTimeout); err != nil {
-		return cleanupMigrating(fmt.Errorf("back up legacy database %s: %w", srcPath, err))
-	}
-	if err := quickCheckSQLiteDatabase(migratingPath); err != nil {
-		return cleanupMigrating(err)
-	}
-	if err := syncFile(migratingPath); err != nil {
-		return cleanupMigrating(fmt.Errorf("sync migrated database: %w", err))
-	}
-	if err := os.Rename(migratingPath, dstPath); err != nil {
-		return cleanupMigrating(fmt.Errorf("move migrated database into place: %w", err))
-	}
-
-	log.Printf("migrated legacy database %s to %s; original file kept as backup", srcPath, dstPath)
-	return nil
-}
-
-// backupSQLiteDatabase copies srcPath into dstPath with the Online Backup API.
-// Both databases are private one-shot handles used only during startup, so the
-// raw driver connections are held for the duration of the copy.
-func backupSQLiteDatabase(srcPath, dstPath string, timeout time.Duration) error {
-	srcDB, err := sql.Open("sqlite3", srcPath+"?_busy_timeout=1000")
-	if err != nil {
-		return fmt.Errorf("open source database: %w", err)
-	}
-	defer srcDB.Close()
-
-	dstDB, err := sql.Open("sqlite3", dstPath)
-	if err != nil {
-		return fmt.Errorf("open target database: %w", err)
-	}
-	defer dstDB.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	srcConn, err := srcDB.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire source connection: %w", err)
-	}
-	defer srcConn.Close()
-
-	dstConn, err := dstDB.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire target connection: %w", err)
-	}
-	defer dstConn.Close()
-
-	var srcRaw, dstRaw *sqlite3.SQLiteConn
-	if err := srcConn.Raw(func(driverConn any) error {
-		conn, ok := driverConn.(*sqlite3.SQLiteConn)
-		if !ok {
-			return errors.New("source driver connection is not a sqlite connection")
-		}
-		srcRaw = conn
-		return nil
-	}); err != nil {
-		return fmt.Errorf("access source connection: %w", err)
-	}
-	if err := dstConn.Raw(func(driverConn any) error {
-		conn, ok := driverConn.(*sqlite3.SQLiteConn)
-		if !ok {
-			return errors.New("target driver connection is not a sqlite connection")
-		}
-		dstRaw = conn
-		return nil
-	}); err != nil {
-		return fmt.Errorf("access target connection: %w", err)
-	}
-
-	backup, err := dstRaw.Backup("main", srcRaw, "main")
-	if err != nil {
-		return fmt.Errorf("start sqlite backup: %w", err)
-	}
-
-	deadline := time.Now().Add(timeout)
-	var backupErr error
-	for {
-		done, stepErr := backup.Step(-1)
-		if stepErr != nil {
-			backupErr = stepErr
-			if !storage.IsBusyOrLocked(stepErr) {
-				break
-			}
-			if !time.Now().Before(deadline) {
-				backupErr = errors.New("sqlite backup timed out waiting for the source database")
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-			continue
-		}
-		if done {
-			backupErr = nil
-			break
-		}
-		// Step returned without finishing: the backup restarted because the
-		// source changed, or pages remain. Keep stepping until it completes.
-		if !time.Now().Before(deadline) {
-			backupErr = errors.New("sqlite backup timed out before completing")
-			break
-		}
-	}
-	if finishErr := backup.Finish(); backupErr == nil {
-		backupErr = finishErr
-	}
-	if backupErr != nil {
-		return fmt.Errorf("copy database: %w", backupErr)
-	}
-	return nil
-}
-
-func quickCheckSQLiteDatabase(path string) error {
-	db, err := sql.Open("sqlite3", "file:"+filepath.ToSlash(path)+"?mode=ro")
-	if err != nil {
-		return fmt.Errorf("open migrated database for verification: %w", err)
-	}
-	defer db.Close()
-
-	rows, err := db.Query(`PRAGMA quick_check`)
-	if err != nil {
-		return fmt.Errorf("quick_check migrated database: %w", err)
-	}
-	defer rows.Close()
-
-	var results []string
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			return fmt.Errorf("read quick_check result: %w", err)
-		}
-		results = append(results, line)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read quick_check result: %w", err)
-	}
-	if len(results) != 1 || results[0] != "ok" {
-		return fmt.Errorf("quick_check reported: %s", strings.Join(results, "; "))
-	}
-	return nil
-}
-
-func syncFile(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
 }
 
 const (
@@ -850,10 +630,7 @@ func runPlatform() error {
 	log.SetOutput(logWriter)
 	log.Printf("%s starting (pid %d, session %d)", productName, os.Getpid(), sessionID)
 
-	dbPath, err := windowsDatabasePath()
-	if err != nil {
-		return err
-	}
+	dbPath := filepath.Join(dataDir, windowsDatabaseName)
 
 	app, err := newApplication(cfg, dbPath)
 	if err != nil {

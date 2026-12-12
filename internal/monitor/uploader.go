@@ -138,7 +138,7 @@ func (s *service) checkHub(ctx context.Context, client *http.Client, wait time.D
 		return err
 	}
 	if resp.StatusCode != http.StatusOK || len(data) > 4096 || json.Unmarshal(data, &result) != nil ||
-		result.ServerTimeMS <= 0 || result.HubID == "" || result.WaitMS < 0 || result.WaitMS > wait.Milliseconds()+2000 {
+		result.ProtocolVersion != replication.ProtocolVersion || result.ServerTimeMS <= 0 || result.HubID == "" || result.WaitMS < 0 || result.WaitMS > wait.Milliseconds()+2000 {
 		return errors.New("无法验证 Hub，请检查地址并先升级 Hub")
 	}
 	s.clockOffsetMS = result.Offset(t0, s.currentTime().UnixMilli(), s.clockOffsetMS)
@@ -159,7 +159,7 @@ func (s *service) bindHub(ctx context.Context, device string, hub replication.Hu
 			return err
 		}
 		defer tx.Rollback()
-		if _, err := tx.ExecContext(ctx, "UPDATE app_settings SET value='0' WHERE key IN (?,?)", storage.CursorKey(device), uploadCursorKey); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE app_settings SET value='0' WHERE key=?", storage.CursorKey(device)); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, hub.HubID); err != nil {
@@ -170,7 +170,6 @@ func (s *service) bindHub(ctx context.Context, device string, hub replication.Hu
 		}
 	}
 	s.remoteInstance = hub.HubID
-	s.supportsEpoch = hub.SupportsEpoch
 	return nil
 }
 
@@ -212,9 +211,6 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 		if err != nil {
 			return err
 		}
-		if payload.Epoch != "" && !s.supportsEpoch {
-			return errors.New("Hub 尚不支持清空后独立计量，请先升级 Hub")
-		}
 		deviceID := payload.DeviceID
 		payload.HubID = s.remoteInstance
 		payload.HeartbeatMS = uploadIntervalOrDefault(s.uploadInterval).Milliseconds()
@@ -228,10 +224,8 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 			return nil
 		}
 		value := strconv.FormatInt(batchMax, 10)
-		// Keep the last acknowledged version visible under the standard key.
-		// Resume and retention use the device's own checkpoint.
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO app_settings (key, value) VALUES (?, ?), (?, ?)
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, uploadCursorKey, value, storage.CursorKey(deviceID), value); err != nil {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO app_settings (key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, storage.CursorKey(deviceID), value); err != nil {
 			return fmt.Errorf("save upload cursor: %w", err)
 		}
 		if !payload.More {
@@ -243,14 +237,21 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 
 func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (replication.Batch, int64, error) {
 	device := localDeviceID(s.deviceID)
-	batch := replication.Batch{DeviceID: device, Buckets: make([]replication.Bucket, 0, replication.BatchSize)}
+	batch := replication.Batch{ProtocolVersion: replication.ProtocolVersion, DeviceID: device, Buckets: make([]replication.Bucket, 0, replication.BatchSize)}
 	// 同一 SQLite 读取快照确保清空前的行不会携带清空后的标识。
-	rows, err := s.db.QueryContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return replication.Batch{}, 0, err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx, "SELECT value FROM app_settings WHERE key='upload_epoch'").Scan(&batch.Epoch); err != nil {
+		return replication.Batch{}, 0, fmt.Errorf("读取上报标识失败: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, `
 		SELECT bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
-		       chains, rule_group, upload, download, count, sync_ver,
-               COALESCE((SELECT value FROM app_settings WHERE key=?),'')
+		       chains, rule_group, upload, download, count, sync_ver
 		FROM traffic_aggregated WHERE device_id = ? AND sync_ver > ? ORDER BY sync_ver ASC LIMIT ?
-	`, storage.EpochKey(device), device, cursor, replication.BatchSize+1)
+	`, device, cursor, replication.BatchSize+1)
 	if err != nil {
 		return replication.Batch{}, 0, err
 	}
@@ -264,7 +265,7 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 		}
 		var b replication.Bucket
 		if err := rows.Scan(&b.BucketStart, &b.BucketEnd, &b.SourceIP, &b.Host, &b.DestinationIP, &b.Process,
-			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax, &batch.Epoch); err != nil {
+			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax); err != nil {
 			return replication.Batch{}, 0, err
 		}
 		b.AgentBucketStart = b.BucketStart

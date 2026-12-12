@@ -16,7 +16,7 @@ These instructions apply to the entire repository. If a deeper directory later g
 - `main.go` 只负责嵌入资源、注入编译默认值及启动应用。
 - `internal/monitor/` 按职责组织生命周期、平台入口、Mihomo 采集、自动切换、API、查询、Hub 接收与 Agent 上传。测试位于同包。
 - `internal/replication/` 负责协议类型、批次校验、时钟对齐、在线判定和看板唤醒。
-- `internal/storage/` 负责 SQLite 打开、版本 3 事务迁移和日汇总维护。升级先 Hub 后 Agent。
+- `internal/storage/` 负责 SQLite 版本 4 空库初始化和日汇总维护。拒绝打开旧库或接收旧协议上报。首次切换先停旧 Agent，启用新库时先 Hub 后 Agent。
 - `web/index.html`, `web/styles.css`, `web/app.js`: embedded UI structure, styling, dynamic device selector, and API calls.
 - `README.md`: user-facing behavior and operational expectations. Update when behavior materially changes.
 

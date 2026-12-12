@@ -2,10 +2,11 @@ package monitor
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -82,6 +83,8 @@ func TestRejectInvalidAcknowledgement(t *testing.T) {
 			var bad map[string]any
 			if json.Unmarshal([]byte(body), &bad) == nil {
 				bad["hubId"] = payload["hubId"]
+				bad["protocolVersion"] = payload["protocolVersion"]
+				bad["epoch"] = payload["epoch"]
 				_ = json.NewEncoder(w).Encode(bad)
 			} else {
 				fmt.Fprint(w, body)
@@ -128,7 +131,8 @@ func TestHeartbeatAndWatch(t *testing.T) {
 		t.Fatal("missing heartbeat must remain unknown")
 	}
 	first := now.UnixMilli()
-	beat := replication.Batch{DeviceID: "mac", HeartbeatMS: 120000, Buckets: []replication.Bucket{syncTestBucket(first, 10)}}
+	beat := syncTestBatch(t, hub, "mac", syncTestBucket(first, 10))
+	beat.HeartbeatMS = 120000
 	readSyncResponse[replication.Ack](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", beat))
 	now = now.Add(6 * time.Minute)
 	hub.now = func() time.Time { return now }
@@ -210,7 +214,7 @@ func TestFirstBindingWithPartialHubAndExactBatches(t *testing.T) {
 	h := newSyncTestService(t, "hub", true, now)
 	a := newSyncTestService(t, "mac", false, now)
 	ctx := context.Background()
-	mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac"}, now.UnixMilli()))
+	mustOK(t, h.ingestBuckets(ctx, syncTestBatch(t, h, "mac"), now.UnixMilli()))
 	for day := 1; day <= 2; day++ {
 		logs := make([]trafficLog, replication.BatchSize)
 		for i := range logs {
@@ -242,42 +246,6 @@ func TestFirstBindingWithPartialHubAndExactBatches(t *testing.T) {
 	}
 }
 
-func TestUpgradeV2ReplaysAlignedAndMergedMinutes(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v2.db")
-	db, err := sql.Open("sqlite3", path)
-	mustOK(t, err)
-	_, err = db.Exec(`PRAGMA user_version=2;
-    CREATE TABLE agent_bucket_times(device_id TEXT,agent_bucket_start INTEGER,bucket_start INTEGER,PRIMARY KEY(device_id,agent_bucket_start));
-    INSERT INTO agent_bucket_times VALUES('mac',60000,120000),('mac',120000,120000),('mac',180000,240000);
-    CREATE TABLE traffic_aggregated (
-        id INTEGER PRIMARY KEY, bucket_start INTEGER,bucket_end INTEGER,device_id TEXT,source_ip TEXT,
-        host TEXT,destination_ip TEXT,process TEXT,outbound TEXT,chains TEXT,rule_group TEXT,
-        upload INTEGER,download INTEGER,count INTEGER,sync_ver INTEGER,updated_at INTEGER
-    );
-    INSERT INTO traffic_aggregated VALUES
-        (1,120000,180000,'mac','ip','a','','app','proxy','[]','match',10,0,1,0,1),
-        (2,120000,180000,'mac','ip','b','','app','proxy','[]','match',20,0,1,0,2),
-        (3,240000,300000,'mac','ip','b','','app','proxy','[]','match',30,0,1,0,3);`)
-	mustOK(t, err)
-	mustOK(t, db.Close())
-	db, err = openDatabaseForDevice(path, "hub")
-	mustOK(t, err)
-	defer db.Close()
-	h := newTestServiceOnDB(db)
-	h.deviceID, h.hubMode = "hub", true
-	var buckets []replication.Bucket
-	for i, host := range []string{"a", "b", "b"} {
-		tick := int64(i+1) * minuteMS
-		buckets = append(buckets, replication.Bucket{BucketStart: tick, BucketEnd: tick + minuteMS, AgentBucketStart: tick, Host: host, SourceIP: "ip", Outbound: "proxy", Process: "app", RuleGroup: "match", Upload: int64(i+1) * 10, Count: 1})
-	}
-	mustOK(t, h.ingestBuckets(context.Background(), replication.Batch{DeviceID: "mac", Buckets: buckets}, time.Now().UnixMilli()))
-	var count, total int
-	mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload) FROM traffic_aggregated").Scan(&count, &total))
-	if count != 3 || total != 60 {
-		t.Fatalf("%d rows, %d bytes", count, total)
-	}
-}
-
 func TestPollingLimits(t *testing.T) {
 	t.Setenv("TRAFFIC_MONITOR_UPLOAD_INTERVAL", "")
 	for raw, want := range map[string]time.Duration{"": 15 * time.Second, "1m": time.Minute, "5s": 5 * time.Second, "2s": 0, "2m": 0, "invalid": 0} {
@@ -286,69 +254,6 @@ func TestPollingLimits(t *testing.T) {
 		if (err != nil) != (want == 0) || (want != 0 && (cfg.PollInterval != want || cfg.UploadInterval != 2*time.Minute)) {
 			t.Fatalf("poll %q: %s %s %v", raw, cfg.PollInterval, cfg.UploadInterval, err)
 		}
-	}
-}
-
-func TestLegacyReplayKeepsMergedRuleAndTotal(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now().UTC().Truncate(24 * time.Hour)
-	start := now.Add(-time.Hour).UnixMilli()
-	a, b := syncTestBucket(start, 100), syncTestBucket(start, 10)
-	a.AgentBucketStart, b.AgentBucketStart = start-minuteMS, start
-	a.RuleGroup, b.RuleGroup = "A", "B"
-	batch := replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{a, b}}
-	path := filepath.Join(t.TempDir(), "hub.db")
-	db, err := openDatabaseForDevice(path, "hub")
-	mustOK(t, err)
-	h := newTestServiceOnDB(db)
-	h.hubMode, h.deviceID = true, "hub"
-	// 旧版留下最后命中的 B 标签和 A、B 中的最大累计值。
-	old := b
-	old.Upload, old.Download = a.Upload, a.Download
-	mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{old}}, now.UnixMilli()))
-	_, err = db.Exec(`INSERT INTO agent_bucket_times(device_id,agent_bucket_start,bucket_start)
-        VALUES('mac',?,?); ALTER TABLE agent_bucket_times DROP COLUMN legacy_merged; PRAGMA user_version=2;`, a.AgentBucketStart, start)
-	mustOK(t, err)
-	mustOK(t, db.Close())
-	for i := 0; i < 2; i++ {
-		db, err = openDatabaseForDevice(path, "hub")
-		mustOK(t, err)
-		h = newTestServiceOnDB(db)
-		h.hubMode, h.deviceID = true, "hub"
-		for j := 0; j < 2; j++ {
-			mustOK(t, h.ingestBuckets(ctx, batch, now.UnixMilli()))
-		}
-		// 同一校时落点下，新主机首次分批上传，重启后合批重放。
-		a.Host, b.Host = "new.example", "new.example"
-		if i == 0 {
-			for _, row := range []replication.Bucket{a, b} {
-				mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{row}}, now.UnixMilli()))
-			}
-		} else {
-			mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{a, b}}, now.UnixMilli()))
-		}
-		mustOK(t, storage.BackfillSummary(db, now.UnixMilli()))
-		var n, upload, daily int
-		var rule string
-		mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload),MIN(rule_group) FROM traffic_aggregated WHERE host=?", old.Host).Scan(&n, &upload, &rule))
-		mustOK(t, db.QueryRow("SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'").Scan(&daily))
-		if n != 1 || upload != 100 || daily != 210 || rule != "B" {
-			t.Fatalf("reopen %d: rows=%d upload=%d daily=%d rule=%s", i, n, upload, daily, rule)
-		}
-		mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload) FROM traffic_aggregated WHERE host='new.example'").Scan(&n, &upload))
-		if n != 2 || upload != 110 {
-			t.Fatalf("new host replay: rows=%d upload=%d", n, upload)
-		}
-		mustOK(t, db.Close())
-	}
-	fresh := newSyncTestService(t, "hub", true, now)
-	for i := 0; i < 2; i++ {
-		mustOK(t, fresh.ingestBuckets(ctx, batch, now.UnixMilli()))
-	}
-	var total int
-	mustOK(t, fresh.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&total))
-	if total != 110 {
-		t.Fatalf("fresh total=%d", total)
 	}
 }
 
@@ -363,7 +268,9 @@ func TestHubResumesInterruptedRollupOnStart(t *testing.T) {
 	midnight := now.UnixMilli() - summaryBucketSize
 	for _, device := range []string{"east", "west", "north"} {
 		rows := []replication.Bucket{syncTestBucket(midnight-minuteMS, 100), syncTestBucket(midnight, 30)}
-		mustOK(t, h.ingestBuckets(context.Background(), replication.Batch{DeviceID: device, More: true, Buckets: rows}, now.UnixMilli()))
+		batch := syncTestBatch(t, h, device, rows...)
+		batch.More = true
+		mustOK(t, h.ingestBuckets(context.Background(), batch, now.UnixMilli()))
 	}
 	mustOK(t, db.Close())
 	app, err := newApplication(cfg, path)
@@ -448,7 +355,7 @@ func TestQueuedIngestInvalidatesSummaryBuiltAcrossMidnight(t *testing.T) {
 	midnight := time.Now().UTC().Truncate(24 * time.Hour)
 	h := newSyncTestService(t, "hub", true, midnight)
 	b := syncTestBucket(midnight.UnixMilli()-minuteMS, 10)
-	batch := replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{b}}
+	batch := syncTestBatch(t, h, "mac", b)
 	received := midnight.Add(-time.Second).UnixMilli()
 	mustOK(t, h.ingestBuckets(ctx, batch, received))
 	mustOK(t, storage.BackfillSummary(h.db, midnight.UnixMilli()))
@@ -462,76 +369,6 @@ func TestQueuedIngestInvalidatesSummaryBuiltAcrossMidnight(t *testing.T) {
 	}
 }
 
-// 旧 v3 对合并分钟和同一落点的未偏移分钟都曾使用 agent_minute=0。
-func TestReplayAfterIntermediateV3(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now().UTC().Truncate(24 * time.Hour)
-	start := now.Add(-time.Hour).UnixMilli()
-	row := func(offset int64, host, rule string, n int64) replication.Bucket {
-		b := syncTestBucket(start, n)
-		b.AgentBucketStart = start + offset*minuteMS
-		b.Host, b.RuleGroup, b.Download = host, rule, 0
-		return b
-	}
-	for _, tc := range []struct {
-		name     string
-		offset   int64
-		newRows  []replication.Bucket
-		existing bool
-		want     int
-	}{
-		{"two rules", -1, []replication.Bucket{row(-1, "new", "A", 10), row(0, "new", "B", 100)}, true, 210},
-		{"unshifted", -2, []replication.Bucket{row(0, "new", "C", 20)}, true, 120},
-		{"new unshifted same rule", -2, []replication.Bucket{row(0, "old", "B", 20)}, false, 120},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "v3.db")
-			db, err := openDatabaseForDevice(path, "hub")
-			mustOK(t, err)
-			old := []replication.Bucket{row(tc.offset, "old", "A", 100), row(tc.offset+1, "old", "B", 10)}
-			for _, b := range old {
-				_, err = db.Exec("INSERT INTO agent_bucket_times(device_id,agent_bucket_start,bucket_start,legacy_merged) VALUES('mac',?,?,1)", b.AgentBucketStart, start)
-				mustOK(t, err)
-			}
-			seed := []replication.Bucket{row(0, "old", "B", 100)}
-			if tc.existing {
-				seed = append(seed, tc.newRows...)
-			}
-			for _, b := range seed[1:] {
-				_, err = db.Exec("INSERT OR IGNORE INTO agent_bucket_times(device_id,agent_bucket_start,bucket_start) VALUES('mac',?,?)", b.AgentBucketStart, start)
-				mustOK(t, err)
-			}
-			for _, b := range seed {
-				_, err = db.Exec(`INSERT INTO traffic_aggregated(device_id,bucket_start,bucket_end,source_ip,host,destination_ip,process,outbound,chains,rule_group,upload,download,count,agent_minute)
-                    VALUES('mac',?,?,?,?,?,?,?,'[]',?,?,0,2,0)`, b.BucketStart, b.BucketEnd, b.SourceIP, b.Host, b.DestinationIP, b.Process, b.Outbound, b.RuleGroup, b.Upload)
-				mustOK(t, err)
-			}
-			_, err = db.Exec("ALTER TABLE agent_bucket_times DROP COLUMN split_unshifted")
-			mustOK(t, err)
-			mustOK(t, db.Close())
-			for i := 0; i < 2; i++ {
-				db, err = openDatabaseForDevice(path, "hub")
-				mustOK(t, err)
-				h := newTestServiceOnDB(db)
-				h.hubMode, h.deviceID = true, "hub"
-				for j := 0; j < 3; j++ {
-					for _, rows := range [][]replication.Bucket{tc.newRows, old} {
-						mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", Buckets: rows}, now.UnixMilli()))
-					}
-				}
-				mustOK(t, storage.BackfillSummary(db, now.UnixMilli()))
-				var n, total, daily int
-				mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload) FROM traffic_aggregated").Scan(&n, &total))
-				mustOK(t, db.QueryRow("SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'").Scan(&daily))
-				mustOK(t, db.Close())
-				if n != 1+len(tc.newRows) || total != tc.want || daily != tc.want {
-					t.Fatalf("reopen %d: rows=%d total=%d daily=%d", i, n, total, daily)
-				}
-			}
-		})
-	}
-}
-
 func TestSummaryWorkerRetriesAfterSQLiteWriteConflict(t *testing.T) {
 	now := time.Now().UTC().Truncate(24 * time.Hour)
 	h := newSyncTestService(t, "hub", true, now)
@@ -539,7 +376,9 @@ func TestSummaryWorkerRetriesAfterSQLiteWriteConflict(t *testing.T) {
 	row := syncTestBucket(now.UnixMilli()-minuteMS, 15)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", More: true, Buckets: []replication.Bucket{row}}, now.UnixMilli()))
+	batch := syncTestBatch(t, h, "mac", row)
+	batch.More = true
+	mustOK(t, h.ingestBuckets(ctx, batch, now.UnixMilli()))
 	// 固定一个独立写事务，第二个连接能读到分钟，但暂时不能写汇总。
 	h.db.SetMaxOpenConns(2)
 	lock, err := h.db.Begin()
@@ -584,5 +423,151 @@ func TestSummaryWorkerRetriesAfterSQLiteWriteConflict(t *testing.T) {
 			t.Fatalf("worker stopped after conflict: total=%d", sum)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestHubRejectsOldUploadsAndHeartbeatsBeforeWriting(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	h := newSyncTestService(t, "hub", true, now)
+	handler := h.routes()
+	valid := syncTestBatch(t, h, "mac", syncTestBucket(now.UnixMilli(), 100))
+	for _, tc := range []struct {
+		name   string
+		change func(*replication.Batch)
+		want   int
+	}{
+		{"old agent after clear", func(b *replication.Batch) { b.ProtocolVersion = 0 }, 400},
+		{"old heartbeat", func(b *replication.Batch) { b.ProtocolVersion = 0; b.Buckets = nil }, 400},
+		{"wrong protocol", func(b *replication.Batch) { b.ProtocolVersion++ }, 400},
+		{"missing hub", func(b *replication.Batch) { b.HubID = "" }, 400},
+		{"changed hub", func(b *replication.Batch) { b.HubID = "other" }, 409},
+		{"missing epoch", func(b *replication.Batch) { b.Epoch = "" }, 400},
+		{"missing origin", func(b *replication.Batch) { b.Buckets[0].AgentBucketStart = 0 }, 400},
+		{"misaligned", func(b *replication.Batch) { b.Buckets[0].AgentBucketStart++ }, 400},
+		{"missing rule", func(b *replication.Batch) { b.Buckets[0].RuleGroup = "" }, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := valid
+			b.Buckets = append([]replication.Bucket(nil), valid.Buckets...)
+			tc.change(&b)
+			if r := syncTestRequest(t, handler, "POST", "/api/ingest/buckets", b); r.Code != tc.want {
+				t.Fatalf("status=%d want %d", r.Code, tc.want)
+			}
+		})
+	}
+	var writes int
+	mustOK(t, h.db.QueryRow(`SELECT (SELECT COUNT(*) FROM devices WHERE device_id='mac')
+		+ (SELECT COUNT(*) FROM agent_minutes) + (SELECT COUNT(*) FROM traffic_aggregated)`).Scan(&writes))
+	if writes != 0 {
+		t.Fatal("invalid batch changed hub state")
+	}
+}
+
+func TestCollidingMinutesAndRulesAfterReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.db")
+	now := time.Now().UTC().Truncate(24 * time.Hour)
+	start := now.UnixMilli() - minuteMS
+	a, b, c := syncTestBucket(start, 80), syncTestBucket(start, 20), syncTestBucket(start, 20)
+	a.AgentBucketStart = start - minuteMS
+	a.RuleGroup, b.RuleGroup, c.RuleGroup = "A", "A", "B"
+	for i := 0; i < 2; i++ {
+		db, err := storage.OpenHub(path, "hub")
+		mustOK(t, err)
+		h := newTestServiceOnDB(db)
+		h.deviceID, h.hubMode = "hub", true
+		post := func(rows ...replication.Bucket) {
+			payload := syncTestBatch(t, h, "mac", rows...)
+			ack := readSyncResponse[replication.Ack](t, syncTestRequest(t, h.routes(), "POST", "/api/ingest/buckets", payload))
+			if !ack.Confirms(payload) {
+				t.Fatal("missing confirmation")
+			}
+		}
+		if i == 0 {
+			post(a, b)
+			mustOK(t, storage.BackfillSummary(db, now.UnixMilli()))
+			post(c)
+		}
+		// 重试的偏移跨过 UTC 午夜，旧累计值晚到，另一个规则仍在同一落点。
+		stale := a
+		stale.Upload, stale.Download, stale.Count = 1, 2, 1
+		for _, row := range []*replication.Bucket{&a, &b, &c} {
+			row.BucketStart += minuteMS
+			row.BucketEnd += minuteMS
+		}
+		post(c, b, a, stale, c)
+		mustOK(t, storage.BackfillSummary(db, now.UnixMilli()))
+		var rows, origins, upload, download, samples, daily, ruleA int
+		mustOK(t, db.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT agent_minute_id), SUM(upload), SUM(download), SUM(count)
+			FROM traffic_aggregated WHERE bucket_start=?`, start).Scan(&rows, &origins, &upload, &download, &samples))
+		mustOK(t, db.QueryRow(`SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'`).Scan(&daily))
+		mustOK(t, db.QueryRow(`SELECT SUM(upload) FROM traffic_summary WHERE dimension='rule' AND label='A'`).Scan(&ruleA))
+		mustOK(t, db.Close())
+		if rows != 3 || origins != 2 || upload != 120 || download != 240 || samples != 6 || daily != 120 || ruleA != 100 {
+			t.Fatalf("round %d: rows=%d origins=%d up=%d down=%d count=%d daily=%d A=%d", i, rows, origins, upload, download, samples, daily, ruleA)
+		}
+	}
+}
+
+func TestAgentClearWithPendingAckAndOfflineRestart(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(24 * time.Hour)
+	start := now.Add(-2 * time.Minute)
+	h := newSyncTestService(t, "hub", true, start)
+	path := filepath.Join(t.TempDir(), "agent.db")
+	open := func() *service {
+		app, err := newApplication(config{ListenAddr: "127.0.0.1:0", DeviceID: "mac", UploadURL: "http://127.0.0.1:1"}, path)
+		mustOK(t, err)
+		mustOK(t, app.listener.Close())
+		app.cancel()
+		app.svc.now = func() time.Time { return start }
+		return app.svc
+	}
+	a := open()
+	sample := func(n int64) {
+		mustOK(t, a.processConnections(ctx, &connectionsResponse{UploadTotal: n,
+			Connections: []connection{testConnection("c", []string{"P"}, n, 0)}}))
+	}
+	sample(100)
+	// Hub 已提交首批。确认到达前清除本机数据，同一连接又上传了 20 字节。
+	a.uploadClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		r.RemoteAddr = "127.0.0.1:50000"
+		rec := httptest.NewRecorder()
+		h.routes().ServeHTTP(rec, r)
+		if r.Method == http.MethodPost {
+			readSyncResponse[map[string]bool](t, syncTestRequest(t, a.routes(), "DELETE", "/api/traffic/logs", nil))
+			sample(120)
+			mustOK(t, a.flushAggregateBuffer())
+		}
+		return rec.Result(), nil
+	})}
+	mustOK(t, a.syncOnce(ctx))
+	a.uploadClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("offline")
+	})}
+	start = start.Add(time.Minute)
+	sample(125)
+	if a.syncOnce(ctx) == nil {
+		t.Fatal("expected network error")
+	}
+	mustOK(t, a.db.Close())
+	a = open()
+	defer a.db.Close()
+	h.now = a.now
+	connectSyncTestAgent(t, a, h.routes())
+	mustOK(t, a.syncOnce(ctx))
+	mustOK(t, a.syncOnce(ctx))
+	cursor, err := a.loadUploadCursor(ctx)
+	mustOK(t, err)
+	if cursor != 3 {
+		t.Fatalf("unexpected cursor %d", cursor)
+	}
+	for svc, want := range map[*service]int{a: 25, h: 125} {
+		mustOK(t, storage.BackfillSummary(svc.db, now.UnixMilli()))
+		var up, daily int
+		mustOK(t, svc.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&up))
+		mustOK(t, svc.db.QueryRow("SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'").Scan(&daily))
+		if up != want || daily != want {
+			t.Fatalf("%s: up=%d daily=%d want=%d", svc.deviceID, up, daily, want)
+		}
 	}
 }

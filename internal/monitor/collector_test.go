@@ -36,11 +36,11 @@ func TestProcessConnectionsBuffersAggregatesWithoutPersistingRawLogs(t *testing.
 	}
 
 	var rawCount int
-	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM traffic_logs`).Scan(&rawCount); err != nil {
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name='traffic_logs'`).Scan(&rawCount); err != nil {
 		t.Fatalf("count traffic_logs: %v", err)
 	}
 	if rawCount != 0 {
-		t.Fatalf("expected no raw logs to be persisted, got %d", rawCount)
+		t.Fatalf("expected no raw logs table, got %d", rawCount)
 	}
 
 	if len(svc.aggregateBuffer) != 1 {

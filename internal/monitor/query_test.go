@@ -411,9 +411,6 @@ func TestQueryTrendIncludesBufferedData(t *testing.T) {
 func TestHandleLogsClearsAggregatesAndBuffer(t *testing.T) {
 	svc := newTestService(t)
 
-	insertTestLogs(t, svc.db, []trafficLog{
-		{Timestamp: 1000, SourceIP: "192.168.1.2", Host: "a.com", Process: "chrome", Outbound: "NodeA", Upload: 100, Download: 200},
-	})
 	insertTestAggregates(t, svc.db, []aggregatedEntry{
 		{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "a.com", Process: "chrome", Outbound: "NodeA", Chains: `["DIRECT"]`, Upload: 100, Download: 200, Count: 1},
 	})
@@ -433,14 +430,6 @@ func TestHandleLogsClearsAggregatesAndBuffer(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("unexpected status: %d body=%s", rec.Code, rec.Body.String())
-	}
-
-	var rawCount int
-	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM traffic_logs`).Scan(&rawCount); err != nil {
-		t.Fatalf("count traffic_logs: %v", err)
-	}
-	if rawCount != 0 {
-		t.Fatalf("expected traffic_logs to be empty, got %d rows", rawCount)
 	}
 
 	var aggregateCount int
@@ -990,7 +979,7 @@ func TestRuleDimensionHidesUnknownButShowsMatch(t *testing.T) {
 		{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "old.example.com", Outbound: "DIRECT", Chains: `["DIRECT"]`, RuleGroup: "unknown", Upload: 500, Download: 700, Count: 1},
 	})
 
-	// Detail mode: legacy "unknown" is hidden; real catch-all "match" stays.
+	// Detail mode: "unknown" is hidden; real catch-all "match" stays.
 	rows, err := svc.queryAggregate("rule", 0, 60_000, false)
 	if err != nil {
 		t.Fatalf("queryAggregate(rule): %v", err)
@@ -1003,7 +992,7 @@ func TestRuleDimensionHidesUnknownButShowsMatch(t *testing.T) {
 		t.Fatalf("expected geosite:telegram + match, got %+v", rows)
 	}
 	if _, ok := byLabel[unknownRuleGroup]; ok {
-		t.Fatalf("legacy unknown group should be hidden, got %+v", rows)
+		t.Fatalf("unknown group should be hidden, got %+v", rows)
 	}
 	if m, ok := byLabel["match"]; !ok || m.Upload != 50 {
 		t.Fatalf("real match group should be shown, got %+v", rows)
@@ -1033,7 +1022,7 @@ func TestRuleDimensionHidesUnknownButShowsMatch(t *testing.T) {
 		t.Fatalf("expected geoip:CN + match in summary, got %+v", summaryRows)
 	}
 	if _, ok := summaryByLabel[unknownRuleGroup]; ok {
-		t.Fatalf("legacy unknown group should be hidden in summary, got %+v", summaryRows)
+		t.Fatalf("unknown group should be hidden in summary, got %+v", summaryRows)
 	}
 	if m, ok := summaryByLabel["match"]; !ok || m.Upload != 7 {
 		t.Fatalf("real match group should be shown in summary, got %+v", summaryRows)

@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"traffic-monitor/internal/replication"
 	"traffic-monitor/internal/storage"
 )
 
@@ -118,7 +117,7 @@ func TestCollectorAndControlLifecycle(t *testing.T) {
 		a, b := syncTestBucket(start, 10), syncTestBucket(start, 20)
 		a.Outbound = "P1"
 		b.Outbound = "P2"
-		must(h.ingestBuckets(ctx, replication.Batch{DeviceID: "sample", Buckets: []replication.Bucket{a, b}}, now.UnixMilli()))
+		must(h.ingestBuckets(ctx, syncTestBatch(t, h, "sample", a, b), now.UnixMilli()))
 		det, err := h.queryProxyStats("sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)
 		must(err)
 		sum, err := h.querySummaryProxyStats("sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)

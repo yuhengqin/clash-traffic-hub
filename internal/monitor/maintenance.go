@@ -79,9 +79,6 @@ func (s *service) expireTraffic(nowMS int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM traffic_logs`); err != nil {
-		return err
-	}
 
 	summaryCutoff := nowMS - 4*retentionMS
 	deleteAggregates := `DELETE FROM traffic_aggregated WHERE bucket_end < ?`
@@ -92,10 +89,7 @@ func (s *service) expireTraffic(nowMS int64) error {
 		firstRetainedDay := (summaryCutoff - 1) / summaryBucketSize * summaryBucketSize
 		deleteAggregates = `DELETE FROM traffic_aggregated WHERE bucket_start < ?`
 		args[0] = firstRetainedDay
-		if _, err := tx.Exec(`DELETE FROM agent_bucket_times WHERE bucket_start < ?`, firstRetainedDay); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM agent_epoch_minutes WHERE bucket_start < ?`, firstRetainedDay); err != nil {
+		if _, err := tx.Exec(`DELETE FROM agent_minutes WHERE bucket_start < ?`, firstRetainedDay); err != nil {
 			return err
 		}
 	}
@@ -104,7 +98,7 @@ func (s *service) expireTraffic(nowMS int64) error {
 		deleteAggregates += ` AND sync_ver <= COALESCE((
 			SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = ? || traffic_aggregated.device_id
 		), 0)`
-		args = append(args, uploadCursorKey+":")
+		args = append(args, storage.CursorPrefix)
 	}
 	if _, err := tx.Exec(deleteAggregates, args...); err != nil {
 		return err

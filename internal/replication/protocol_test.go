@@ -23,14 +23,14 @@ func TestClockOffsetExcludesLongPoll(t *testing.T) {
 }
 
 func TestAcknowledgementIdentityAndHeartbeat(t *testing.T) {
-	b := Batch{HubID: "left", DeviceID: "device"}
+	b := Batch{ProtocolVersion: ProtocolVersion, Epoch: "0123456789abcdef0123456789abcdef", HubID: "left", DeviceID: "device"}
 	if b.Validate("device") == nil {
 		t.Fatal("hub must not accept itself as an agent")
 	}
 	if err := b.Validate("center"); err != nil {
 		t.Fatal(err)
 	}
-	a := Ack{HubID: "right", OK: true}
+	a := Ack{ProtocolVersion: ProtocolVersion, Epoch: b.Epoch, HubID: "right", OK: true}
 	if a.Confirms(b) {
 		t.Fatal("wrong Hub confirmed heartbeat")
 	}
@@ -38,7 +38,7 @@ func TestAcknowledgementIdentityAndHeartbeat(t *testing.T) {
 	if !a.Confirms(b) {
 		t.Fatal("heartbeat not acknowledged")
 	}
-	b.Buckets = []Bucket{{BucketStart: minuteMS, BucketEnd: minuteMS * 2}}
+	b.Buckets = []Bucket{{AgentBucketStart: minuteMS, RuleGroup: "match", BucketStart: minuteMS, BucketEnd: minuteMS * 2}}
 	if a.Confirms(b) {
 		t.Fatal("heartbeat confirmed a non-empty batch")
 	}
@@ -61,7 +61,7 @@ func TestWaitingForDashboardCanBeCanceled(t *testing.T) {
 }
 
 func TestUploadEpochRequiresOriginalMinuteAndMatchingAck(t *testing.T) {
-	b := Batch{HubID: "hub", DeviceID: "mac", Epoch: "ae669e01000000000000000000000000", Buckets: []Bucket{{BucketStart: minuteMS, BucketEnd: 2 * minuteMS}}}
+	b := Batch{ProtocolVersion: ProtocolVersion, HubID: "hub", DeviceID: "mac", Epoch: "ae669e01000000000000000000000000", Buckets: []Bucket{{RuleGroup: "match", BucketStart: minuteMS, BucketEnd: 2 * minuteMS}}}
 	if b.Validate("hub") == nil {
 		t.Fatal("missing agent minute")
 	}
@@ -69,7 +69,7 @@ func TestUploadEpochRequiresOriginalMinuteAndMatchingAck(t *testing.T) {
 	if err := b.Validate("hub"); err != nil {
 		t.Fatal(err)
 	}
-	a := Ack{OK: true, HubID: "hub", Accepted: 1}
+	a := Ack{ProtocolVersion: ProtocolVersion, OK: true, HubID: "hub", Accepted: 1}
 	if a.Confirms(b) {
 		t.Fatal("confirmed different epoch")
 	}

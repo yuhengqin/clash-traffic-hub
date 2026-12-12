@@ -78,9 +78,7 @@ func (s *service) queryAggregate(dimension string, start, end int64, raw bool, d
 	return rows, nil
 }
 
-// hideUnknownRuleGroup drops rows whose matched rule was never recorded
-// (legacy data and connections without rule info) from the 规则 view. A real
-// catch-all MATCH rule is labelled "match" and is still shown.
+// 仅隐藏缺少命中规则的连接。
 func hideUnknownRuleGroup(rows []aggregatedData) []aggregatedData {
 	out := make([]aggregatedData, 0, len(rows))
 	for _, row := range rows {

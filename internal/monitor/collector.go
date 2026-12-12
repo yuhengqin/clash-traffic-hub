@@ -187,9 +187,7 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 	return nil
 }
 
-// unknownRuleGroup marks traffic whose matched rule was not recorded (legacy
-// rows and connections without rule info). It is hidden from the 规则 view,
-// unlike a real catch-all MATCH rule which is labelled "match" and shown.
+// 未返回规则的连接不显示在规则视图中，实际命中的 MATCH 仍正常显示。
 const unknownRuleGroup = "unknown"
 
 // ruleGroupLabel derives a display group from the Clash rule that matched a

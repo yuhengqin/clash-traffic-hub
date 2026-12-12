@@ -2,7 +2,6 @@ package monitor
 
 import (
 	"database/sql"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -59,40 +58,6 @@ func testConnection(id string, chains []string, upload, download int64) connecti
 	conn.Metadata.DestinationIP = "1.1.1.1"
 	conn.Metadata.Process = "chrome"
 	return conn
-}
-
-func insertTestLogs(t *testing.T, db *sql.DB, logs []trafficLog) {
-	t.Helper()
-
-	for _, entry := range logs {
-		chainsRaw, err := json.Marshal(entry.Chains)
-		if err != nil {
-			t.Fatalf("marshal chains: %v", err)
-		}
-
-		ruleGroup := entry.RuleGroup
-		if ruleGroup == "" {
-			ruleGroup = unknownRuleGroup
-		}
-
-		_, err = db.Exec(
-			`INSERT INTO traffic_logs (timestamp, source_ip, host, destination_ip, process, outbound, chains, rule_group, upload, download)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			entry.Timestamp,
-			entry.SourceIP,
-			entry.Host,
-			entry.DestinationIP,
-			entry.Process,
-			entry.Outbound,
-			string(chainsRaw),
-			ruleGroup,
-			entry.Upload,
-			entry.Download,
-		)
-		if err != nil {
-			t.Fatalf("insert log: %v", err)
-		}
-	}
 }
 
 func insertTestAggregates(t *testing.T, db *sql.DB, entries []aggregatedEntry) {

@@ -6,7 +6,7 @@
 
 ## Docker Compose
 
-在安装了 Docker 和 Compose 的主机上执行以下命令。已有部署请保留原来的 `.env` 和 `data` 目录。
+在安装了 Docker 和 Compose 的主机上执行以下命令。已有部署请先阅读[升级说明](./README.md#数据保留与升级)。
 
 ```bash
 git clone https://github.com/yuhengqin/clash-traffic-hub.git
@@ -43,7 +43,7 @@ docker run -d --name traffic-monitor --restart unless-stopped \
 
 访问 `http://127.0.0.1:8080/health` 返回 `{"status":"ok"}` 表示看板服务可用。打开「数据来源」确认 Agent 已经上报。若首页返回 403，检查 `TRAFFIC_MONITOR_HUB_MODE=true`、访问地址与 `TRAFFIC_MONITOR_LAN_HOST` 是否匹配。
 
-更新前按[升级说明](./README.md#数据保留与升级)备份配置和完整数据目录。先更新 Hub，再更新各台 Agent。首次启动会迁移到 SQLite 版本 3。使用 Compose 更新时执行以下命令。
+首次切换到数据库版本 4 时，先退出所有旧 Agent，再停止旧容器。保留原来的 `.env`，为 `/data` 挂载一个新的空目录，并重新配置仅保存在旧库的设置。程序遇到旧库会拒绝启动，旧 Agent 也无法继续上报。先启动新版 Hub，再启动使用新库的新版 Agent。后续更新时继续挂载已有的版本 4 数据目录。使用 Compose 更新时执行以下命令。
 
 ```bash
 git pull --ff-only

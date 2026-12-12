@@ -12,7 +12,6 @@ import (
 const (
 	minuteMS               = int64(time.Minute / time.Millisecond)
 	defaultUploadInterval  = 2 * time.Minute
-	uploadCursorKey        = "upload_last_synced_ver"
 	productName            = "Clash Traffic Hub"
 	defaultListenAddr      = "127.0.0.1:18080"
 	defaultPollInterval    = 15 * time.Second

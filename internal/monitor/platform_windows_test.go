@@ -36,45 +36,6 @@ func overrideExecutableError(t *testing.T) {
 	t.Cleanup(func() { osExecutable = previous })
 }
 
-func createLegacySQLiteDatabase(t *testing.T, path string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("create legacy directory: %v", err)
-	}
-	db, err := sql.Open("sqlite3", path)
-	if err != nil {
-		t.Fatalf("open legacy database: %v", err)
-	}
-	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
-		t.Fatalf("create legacy table: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO items (value) VALUES ('legacy-row')`); err != nil {
-		t.Fatalf("insert legacy row: %v", err)
-	}
-}
-
-func openSQLiteDatabase(t *testing.T, path string) *sql.DB {
-	t.Helper()
-	db, err := sql.Open("sqlite3", path)
-	if err != nil {
-		t.Fatalf("open %s: %v", path, err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return db
-}
-
-func countItemsRows(t *testing.T, path string, wantValue string) int {
-	t.Helper()
-	db := openSQLiteDatabase(t, path)
-	defer db.Close()
-	var count int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM items WHERE value = ?`, wantValue).Scan(&count); err != nil {
-		t.Fatalf("count rows in %s: %v", path, err)
-	}
-	return count
-}
-
 func TestWindowsDataDirAnchorsToExecutable(t *testing.T) {
 	exeDir := t.TempDir()
 	overrideExecutable(t, filepath.Join(exeDir, "sub", "traffic-monitor.exe"))
@@ -87,212 +48,15 @@ func TestWindowsDataDirAnchorsToExecutable(t *testing.T) {
 	if got != want {
 		t.Fatalf("expected data dir %q, got %q", want, got)
 	}
+	if gotPath, wantPath := filepath.Join(got, windowsDatabaseName), filepath.Join(exeDir, "sub", "data", "traffic_monitor.db"); gotPath != wantPath {
+		t.Fatalf("expected database path %q, got %q", wantPath, gotPath)
+	}
 }
 
 func TestWindowsDataDirFailsWithoutExecutable(t *testing.T) {
 	overrideExecutableError(t)
 	if _, err := windowsDataDir(); err == nil {
 		t.Fatal("expected error when the executable path cannot be resolved")
-	}
-}
-
-func TestWindowsDatabasePathPrefersExistingCanonical(t *testing.T) {
-	root := t.TempDir()
-	overrideExecutable(t, filepath.Join(root, "app", "traffic-monitor.exe"))
-	chdirForTest(t, root)
-
-	canonicalDir := filepath.Join(root, "app", "data")
-	if err := os.MkdirAll(canonicalDir, 0o755); err != nil {
-		t.Fatalf("create canonical dir: %v", err)
-	}
-	canonical := filepath.Join(canonicalDir, windowsDatabaseName)
-	createLegacySQLiteDatabase(t, canonical)
-
-	legacyPath := filepath.Join(root, "data", windowsDatabaseName)
-	createLegacySQLiteDatabase(t, legacyPath)
-	legacyInfo, err := os.Stat(legacyPath)
-	if err != nil {
-		t.Fatalf("stat legacy: %v", err)
-	}
-
-	got, err := windowsDatabasePath()
-	if err != nil {
-		t.Fatalf("windowsDatabasePath: %v", err)
-	}
-	if got != canonical {
-		t.Fatalf("expected canonical path %q, got %q", canonical, got)
-	}
-	if _, err := os.Stat(filepath.Join(root, "app", "data", windowsDatabaseName+windowsMigratingSuffix)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected no migrating temp file, got %v", err)
-	}
-	stillThere, err := os.Stat(legacyPath)
-	if err != nil || !stillThere.ModTime().Equal(legacyInfo.ModTime()) {
-		t.Fatalf("legacy database must remain untouched: %v", err)
-	}
-}
-
-func TestWindowsDatabasePathMigratesLegacyDatabase(t *testing.T) {
-	root := t.TempDir()
-	overrideExecutable(t, filepath.Join(root, "app", "traffic-monitor.exe"))
-	chdirForTest(t, root)
-
-	legacyPath := filepath.Join(root, "data", windowsDatabaseName)
-	createLegacySQLiteDatabase(t, legacyPath)
-
-	got, err := windowsDatabasePath()
-	if err != nil {
-		t.Fatalf("windowsDatabasePath: %v", err)
-	}
-	canonical := filepath.Join(root, "app", "data", windowsDatabaseName)
-	if got != canonical {
-		t.Fatalf("expected canonical path %q, got %q", canonical, got)
-	}
-	if countItemsRows(t, canonical, "legacy-row") != 1 {
-		t.Fatal("migrated database must contain the legacy rows")
-	}
-	if countItemsRows(t, legacyPath, "legacy-row") != 1 {
-		t.Fatal("legacy database must be preserved as backup")
-	}
-	if _, err := os.Stat(canonical + windowsMigratingSuffix); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected migrating temp file to be gone, got %v", err)
-	}
-}
-
-func TestWindowsDatabasePathWithoutAnyDatabase(t *testing.T) {
-	root := t.TempDir()
-	overrideExecutable(t, filepath.Join(root, "app", "traffic-monitor.exe"))
-	chdirForTest(t, root)
-
-	got, err := windowsDatabasePath()
-	if err != nil {
-		t.Fatalf("windowsDatabasePath: %v", err)
-	}
-	canonical := filepath.Join(root, "app", "data", windowsDatabaseName)
-	if got != canonical {
-		t.Fatalf("expected canonical path %q, got %q", canonical, got)
-	}
-	if _, err := os.Stat(canonical); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("resolver must not create the database, got %v", err)
-	}
-}
-
-func TestWindowsDatabasePathExecutableFailure(t *testing.T) {
-	overrideExecutableError(t)
-	if _, err := windowsDatabasePath(); err == nil {
-		t.Fatal("expected error when executable cannot be resolved")
-	}
-}
-
-func TestMigrateLegacyWindowsDatabaseKeepsUncheckpointedWAL(t *testing.T) {
-	root := t.TempDir()
-	src := filepath.Join(root, "legacy.db")
-	dst := filepath.Join(root, "canonical", windowsDatabaseName)
-
-	srcDB := openSQLiteDatabase(t, src)
-	if _, err := srcDB.Exec(`PRAGMA journal_mode=WAL`); err != nil {
-		t.Fatalf("enable WAL: %v", err)
-	}
-	if _, err := srcDB.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
-		t.Fatalf("create table: %v", err)
-	}
-	if _, err := srcDB.Exec(`INSERT INTO items (value) VALUES ('wal-row')`); err != nil {
-		t.Fatalf("insert row: %v", err)
-	}
-	// srcDB stays open: the committed row lives in the -wal file only.
-
-	if err := migrateLegacyWindowsDatabase(src, dst); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if countItemsRows(t, dst, "wal-row") != 1 {
-		t.Fatal("migrated database must include uncheckpointed WAL content")
-	}
-	var stillThere int
-	if err := srcDB.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&stillThere); err != nil || stillThere != 1 {
-		t.Fatalf("source database must remain readable: %v (rows=%d)", err, stillThere)
-	}
-}
-
-func TestMigrateLegacyWindowsDatabaseWithConcurrentWriter(t *testing.T) {
-	root := t.TempDir()
-	src := filepath.Join(root, "legacy.db")
-	dst := filepath.Join(root, "canonical", windowsDatabaseName)
-
-	srcDB := openSQLiteDatabase(t, src)
-	if _, err := srcDB.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
-		t.Fatalf("create table: %v", err)
-	}
-	if _, err := srcDB.Exec(`INSERT INTO items (value) VALUES ('first')`); err != nil {
-		t.Fatalf("insert first row: %v", err)
-	}
-
-	stop := make(chan struct{})
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			if _, err := srcDB.Exec(fmt.Sprintf(`INSERT INTO items (value) VALUES ('writer-%d')`, i)); err != nil {
-				t.Logf("background writer stopped: %v", err)
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-
-	err := migrateLegacyWindowsDatabase(src, dst)
-	close(stop)
-	<-writerDone
-	if err != nil {
-		t.Fatalf("migrate with concurrent writer: %v", err)
-	}
-	if countItemsRows(t, dst, "first") != 1 {
-		t.Fatal("migrated database must contain data committed before the backup")
-	}
-}
-
-func TestMigrateLegacyWindowsDatabaseBusyTimesOutWithoutCreatingTarget(t *testing.T) {
-	root := t.TempDir()
-	src := filepath.Join(root, "legacy.db")
-	dst := filepath.Join(root, "canonical", windowsDatabaseName)
-
-	srcDB := openSQLiteDatabase(t, src)
-	if _, err := srcDB.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
-		t.Fatalf("create table: %v", err)
-	}
-	if _, err := srcDB.Exec(`INSERT INTO items (value) VALUES ('locked')`); err != nil {
-		t.Fatalf("insert row: %v", err)
-	}
-
-	// Hold an exclusive lock on a dedicated connection for the whole attempt.
-	lockConn, err := srcDB.Conn(context.Background())
-	if err != nil {
-		t.Fatalf("acquire lock connection: %v", err)
-	}
-	if _, err := lockConn.ExecContext(context.Background(), `BEGIN EXCLUSIVE`); err != nil {
-		lockConn.Close()
-		t.Fatalf("acquire exclusive lock: %v", err)
-	}
-	defer func() {
-		_, _ = lockConn.ExecContext(context.Background(), `ROLLBACK`)
-		_ = lockConn.Close()
-	}()
-
-	previousTimeout := databaseBackupTimeout
-	databaseBackupTimeout = 400 * time.Millisecond
-	t.Cleanup(func() { databaseBackupTimeout = previousTimeout })
-
-	if err := migrateLegacyWindowsDatabase(src, dst); err == nil {
-		t.Fatal("expected migration to fail while the source stays locked")
-	}
-	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("target database must not be created on failure, got %v", err)
-	}
-	if _, err := os.Stat(dst + windowsMigratingSuffix); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("migrating temp file must be cleaned up, got %v", err)
 	}
 }
 
@@ -518,24 +282,6 @@ func TestRotatingLogWriterNotifiesOnRotationFailureAndKeepsWriting(t *testing.T)
 	if !strings.HasPrefix(string(content), "first\n") || !strings.Contains(string(content), "after-failure\n") || !strings.HasSuffix(string(content), "still-alive\n") {
 		t.Fatal("log content must be preserved and appended after the failed rotation")
 	}
-}
-
-// chdirForTest changes the process working directory for the duration of the
-// test. testing.T.Chdir needs go1.24, but the module targets go1.21.
-func chdirForTest(t *testing.T, dir string) {
-	t.Helper()
-	previous, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd: %v", err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatalf("chdir to %s: %v", dir, err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chdir(previous); err != nil {
-			t.Fatalf("restore working directory: %v", err)
-		}
-	})
 }
 
 type fakeAddr struct {
