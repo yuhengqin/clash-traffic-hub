@@ -22,6 +22,9 @@ import (
 var collectorShutdownTimeout = 5 * time.Second
 
 type service struct {
+	providers            map[string]*replication.ProviderSnapshot
+	providerChanged      chan struct{}
+	providerUnavailable  bool
 	staticFS             fs.FS
 	staticOnce           sync.Once
 	staticAssets         staticAssetManifest
@@ -86,6 +89,7 @@ type application struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	collectorDone chan struct{}
+	providersDone chan struct{}
 	uploaderDone  chan struct{}
 	serverErr     chan error
 	shutdownOnce  sync.Once
@@ -150,6 +154,7 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	svc := &service{
 		deviceID:              cfg.DeviceID,
 		sampled:               make(chan struct{}, 1),
+		providerChanged:       make(chan struct{}, 1),
 		hubMode:               cfg.HubMode,
 		uploadURL:             cfg.UploadURL,
 		uploadInterval:        cfg.UploadInterval,
@@ -195,6 +200,8 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 }
 
 func (a *application) start() {
+	a.providersDone = make(chan struct{})
+	go func() { defer close(a.providersDone); a.svc.runProviders(a.ctx) }()
 	collectorDone := a.collectorDone
 	go func() {
 		defer close(collectorDone)
@@ -248,7 +255,7 @@ func (a *application) shutdownApplication() error {
 	for _, worker := range []struct {
 		name string
 		done <-chan struct{}
-	}{{"collector", a.collectorDone}, {"uploader", a.uploaderDone}} {
+	}{{"providers", a.providersDone}, {"collector", a.collectorDone}, {"uploader", a.uploaderDone}} {
 		if worker.done == nil {
 			continue
 		}

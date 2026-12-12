@@ -35,6 +35,11 @@ async function checkDashboard(browser, origin, viewport) {
       assert.equal(aggregate.status(), 200)
       assert.equal(await page.title(), "Clash Traffic Hub")
       await page.locator('footer a[href="/LICENSE"]').waitFor({ state: "visible" })
+      await page.locator("#trendChartWrap svg").first().waitFor({ state: "attached" })
+      const bytes = await page.evaluate(() => [...performance.getEntriesByType("navigation"), ...performance.getEntriesByType("resource")]
+        .filter(e => !new URL(e.name).pathname.startsWith("/api/"))
+        .reduce((sum, e) => sum + e.encodedBodySize, 0))
+      assert.ok(bytes > 0 && bytes <= 300 * 1024, "实际首屏静态资源传输 " + bytes + " 字节")
     }
     assert.deepEqual(assetTypes, new Set(["stylesheet", "script"]))
     assert.deepEqual(errors, [])

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"traffic-monitor/internal/replication"
 	"traffic-monitor/internal/storage"
 )
 
@@ -157,6 +158,12 @@ func (s *service) setMihomoSettings(settings mihomoSettings) {
 func (s *service) setMihomoSettingsLocked(settings mihomoSettings) {
 	if settings != s.mihomoSettings {
 		s.controllerGeneration++
+		s.setProvidersLocked(localDeviceID(s.deviceID), &replication.ProviderSnapshot{Fetched: s.currentTime().UnixMilli(), Items: []replication.ProviderUsage{}})
+		s.providerUnavailable = false
+		select {
+		case s.providerChanged <- struct{}{}:
+		default:
+		}
 		clear(s.hostMinuteWindows)
 		if settings.URL != s.mihomoSettings.URL {
 			s.lastAutoSwitchAt = 0

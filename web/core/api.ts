@@ -90,6 +90,7 @@ export function createApiClient(getDeviceSource: () => string) {
 
   return {
     abort, read, write,
+    refreshProviders: <T>() => latest("providers", signal => request<T>("subscriptions/providers", { method: "POST", signal })),
     fetchCatalog: (live = false) => read<Catalog>("catalog", "devices", { live: live ? 1 : undefined }),
     fetchUsage: (period: string) => read<Usage | null>("usage", "traffic/plan", { period }),
     fetchAggregate: (params: Params) => read<Ranking[]>("ranking", "traffic/aggregate", params),

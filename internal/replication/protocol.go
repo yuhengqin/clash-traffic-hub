@@ -45,16 +45,17 @@ type Bucket struct {
 }
 
 type Batch struct {
-	ProtocolVersion int      `json:"protocolVersion"`
-	Epoch           string   `json:"epoch"`
-	HubID           string   `json:"hubId"`
-	HeartbeatMS     int64    `json:"heartbeatMs,omitempty"`
-	More            bool     `json:"more,omitempty"`
-	DeviceID        string   `json:"deviceId"`
-	DisplayName     string   `json:"displayName"`
-	ClientSentAtMS  int64    `json:"clientSentAtMs"`
-	ClockOffsetMS   int64    `json:"clockOffsetMs"`
-	Buckets         []Bucket `json:"buckets"`
+	Providers       *ProviderSnapshot `json:"providers,omitempty"`
+	ProtocolVersion int               `json:"protocolVersion"`
+	Epoch           string            `json:"epoch"`
+	HubID           string            `json:"hubId"`
+	HeartbeatMS     int64             `json:"heartbeatMs,omitempty"`
+	More            bool              `json:"more,omitempty"`
+	DeviceID        string            `json:"deviceId"`
+	DisplayName     string            `json:"displayName"`
+	ClientSentAtMS  int64             `json:"clientSentAtMs"`
+	ClockOffsetMS   int64             `json:"clockOffsetMs"`
+	Buckets         []Bucket          `json:"buckets"`
 }
 
 func (b Batch) Digest() string {
@@ -104,6 +105,9 @@ func (b Batch) Validate(local string) error {
 	}
 	if _, err := hex.DecodeString(b.Epoch); err != nil {
 		return errors.New("invalid upload epoch")
+	}
+	if b.Providers != nil && !b.Providers.Valid() {
+		return errors.New("invalid subscription snapshot")
 	}
 	if len(b.Buckets) > BatchSize {
 		return errors.New("upload batch too large")
