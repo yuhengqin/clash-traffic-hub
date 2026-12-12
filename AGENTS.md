@@ -1,81 +1,58 @@
-# AGENTS.md
+# Clash Traffic Hub 开发约定
 
-## Repository Scope
+适用于整个仓库。子目录有更具体的 `AGENTS.md` 或 `AGENTS.override.md` 时，按该目录的约定执行。安装、配置和数据保留见 [README](./README.md)，容器部署见 [Docker 指南](./README.docker.md)。
 
-These instructions apply to the entire repository. If a deeper directory later gets its own `AGENTS.md` or `AGENTS.override.md`, that file should narrow or override these rules for work in that subtree.
+## 开发与验证
 
-## Project Overview
-
-- `traffic-monitor` is a Go service that polls Mihomo `/connections`, aggregates traffic into SQLite, and serves an embedded web UI.
-- 同一 Go 程序支持 Hub 和 Push Agent。每台设备独立采集并持久化，Agent 通过 `POST /api/ingest/buckets` 上报包含当前分钟的累计值。默认采样间隔为 15 秒，后台上报和空闲心跳间隔为 2 分钟。Hub 看板可见并查询当前时段时通过 `/api/devices?live=1` 唤醒等待中的 Agent。局域网支持查询与接收上报，控制项和所有设置写入只对本机开放。
-- The Go backend embeds `web/`; changes to `web/` require rebuilding the Go binary.
-- There is no frontend build step in this repository. The UI is plain static assets under `web/` embedded by Go.
-
-## Important Files
-
-- `main.go` 只负责嵌入资源、注入编译默认值及启动应用。
-- `internal/monitor/` 按职责组织生命周期、平台入口、Mihomo 采集、自动切换、API、查询、Hub 接收与 Agent 上传。测试位于同包。
-- `internal/replication/` 负责协议类型、批次校验、时钟对齐、在线判定和看板唤醒。
-- `internal/storage/` 负责 SQLite 版本 4 空库初始化和日汇总维护。拒绝打开旧库或接收旧协议上报。首次切换先停旧 Agent，启用新库时先 Hub 后 Agent。
-- `web/index.html`, `web/styles.css`, `web/app.js`: embedded UI structure, styling, dynamic device selector, and API calls.
-- `README.md`: user-facing behavior and operational expectations. Update when behavior materially changes.
-
-## Working Agreements
-
-- Keep changes surgical. Do not refactor unrelated areas while fixing one issue.
-- Preserve independent per-device Go collectors, embedded static frontend, and local SQLite persistence; never start a second collector against an existing database. Agents push to the central Hub while keeping Mihomo configuration and auto-switch controls local to each device.
-- `main.go` supports injecting `defaultDeviceID` and `defaultUploadURL` via `-ldflags -X` at build time; runtime environment variables (`TRAFFIC_MONITOR_DEVICE_ID`, `TRAFFIC_MONITOR_UPLOAD_URL`) still override compiled defaults.
-- Prefer extending existing patterns in `internal/monitor/`, `internal/replication/`, `internal/storage/`, and the current frontend files over introducing new layers or frameworks.
-- Do not add Node-based tooling, frontend bundlers, or new production dependencies unless explicitly requested.
-- Avoid changing persisted behavior, API payloads, or database defaults unless the task requires it. When you do, update tests.
-
-## UI and Frontend Rules
-
-- Treat `web/index.html`, `web/styles.css`, and `web/app.js` as a tightly coupled unit.
-- Favor small HTML changes and CSS-first fixes before adding new JavaScript complexity.
-- Keep the UI dense and operational rather than marketing-styled. This project is a monitoring console.
-- Preserve mobile behavior when adjusting desktop layouts.
-
-## Backend Rules
-
-- Keep Mihomo-facing behavior explicit and observable. Prefer clear logging around auto-switch or restore behavior over opaque control flow.
-- Keep SQLite schema and query changes backward-compatible when possible.
-- Reuse existing helpers and response patterns instead of adding parallel abstractions.
-
-## Validation
-
-- Run `go test ./...` after code changes.
-- Run `node --check web/app.js` for JavaScript changes. Go SQLite builds require CGO and a C compiler.
-- If you change HTTP handlers, persistence rules, multi-device sync, or auto-switch behavior, add or update tests in the corresponding Go package.
-- If you change UI copy or layout, sanity-check the affected HTML/CSS/JS together and avoid leaving mismatched labels or dead selectors.
-
-## Commit Scope
-
-- Do not commit unrelated untracked files such as local notes, temporary docs, or `.claude/` contents unless the user explicitly asks for them.
-- Keep commits grouped by user-visible outcome, not by file type.
-
-## Release Versioning
-
-- Keep the release tag and the page footer version in sync.
-- When bumping a release, update the footer version string in `web/index.html`.
-- Use the same version string for the git tag, prefixed with `v`.
-
-## Useful Commands
+从仓库根目录运行。Go 版本见 [go.mod](./go.mod)，SQLite 需要启用 CGO 并安装 C 编译器。看板是嵌入 Go 程序的静态资源，无前端构建步骤。
 
 ```bash
 go test ./...
-go build -o traffic-monitor .
-# Cross-compile Windows GUI tray binary from macOS with embedded Hub defaults:
-CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc \
-  go build -ldflags="-s -w -H=windowsgui -X main.defaultDeviceID=windows -X main.defaultUploadURL=http://192.168.0.105:18080" \
-  -o traffic-monitor-windows-amd64.exe .
+go vet ./...
+CGO_ENABLED=1 go build -o traffic-monitor .
 ```
 
-## Local Deployment Snapshot (2026-12-12)
+- 代码改动后运行全量 Go 测试。改动 HTTP、持久化、同步或自动切换时，在对应包补正常、失败和边界用例。涉及共享状态、后台任务或退出流程时，加跑 `go test -race ./...`。
+- 改动 JavaScript 后运行 `node --check web/app.js`。修改 `web/` 后重新构建 Go 程序，用新二进制检查受影响的交互、桌面和手机布局。涉及权限或设备选择时，分别验证本机、局域网、全部设备和单设备视图。
+- 手动联调使用临时工作目录、独立端口和模拟数据。macOS / Linux 从工作目录读取 `data/`，Windows 从 EXE 旁读取，Docker 使用 `/data`。**禁止用现有数据库启动第二个采集器。** 检查启动环境，避免测试进程连接真实控制器或向实际 Hub 上报。
+- 仅改文档时，核对引用路径、章节锚点、命令、环境变量和默认值。涉及启动或部署的示例要说明成功的判据。
 
-以下是本次重构前的部署记录。这里的频率、接口权限和数据库版本只描述当时的运行实例，源码变更不会自动升级它们。
+## 代码入口
 
-- **Central Hub — Lenovo (`lenovo_r720`, `192.168.0.105`, Ubuntu 22.04, 24/7)**: Runs `traffic-monitor-lan.service` as a systemd user service in `~/.local/share/traffic-monitor-lan`, listening on `0.0.0.0:18080` with `TRAFFIC_MONITOR_HUB_MODE=true`, `TRAFFIC_MONITOR_DEVICE_ID=lenovo`, `TRAFFIC_MONITOR_LAN_HOST=192.168.0.105`, `MIHOMO_URL=http://127.0.0.1:9090`, and `credentials.env`. Serves the unified LAN dashboard at `http://192.168.0.105:18080/` and stores SQLite (`user_version = 2`) in `~/.local/share/traffic-monitor-lan/data/traffic_monitor.db` (verified on 2026-12-12 with `lenovo`: 76,339, `mac`: 3,120, `windows`: 349,056 minute buckets plus daily summaries; pre-hub backup at `~/.local/share/traffic-monitor-lan/backup-20261211/`). Over LAN, Hub mode allows static UI, `/health`, `/api/time`, `/api/devices`, `/api/traffic/*` (GET), `POST /api/ingest/buckets`, and `PUT` on `/api/settings/domain-grouping` & `/api/settings/retention`; non-loopback `GET /api/settings/mihomo` redacts `secret`, and sensitive control endpoints (`PUT /api/settings/mihomo`, `PUT /api/settings/direct-traffic-filter`, `PUT /api/auto-switch/settings`, `DELETE /api/traffic/logs`) remain loopback-only (`403` over LAN).
-- **Mac Agent (`/Users/laoq/Project/clash-traffic-monitor`, Apple Silicon macOS)**: Runs `./traffic-monitor` listening on `127.0.0.1:18080` against local FlClash (`external-controller` at `127.0.0.1:9090` with empty secret; mixed proxy on `7890`), launched with `TRAFFIC_MONITOR_DEVICE_ID=mac`, `TRAFFIC_MONITOR_UPLOAD_URL=http://192.168.0.105:18080`, `TRAFFIC_MONITOR_UPLOAD_INTERVAL=30s`, and `filter_direct_traffic=true`. Uses isolated local SQLite `./data/traffic_monitor.db` (pre-separation Windows DB backup at `./data/windows-backup-20261211/`). Currently started manually in the background (`launchd` autostart has not yet been configured).
-- **Windows Agent (`D:\chat\clash-traffic-monitor`)**: Runs the compiled GUI tray binary (`traffic-monitor-windows-amd64.exe` with embedded `defaultDeviceID=windows` and `defaultUploadURL=http://192.168.0.105:18080`, requiring no runtime env vars), serving its local control UI on `127.0.0.1:18081` with database/logs in `data\` and current-user `TrafficMonitor` Run autostart. Verified on 2026-12-12 running and syncing historical and live traffic into Lenovo. Pre-migration backup remains in `unified-backup-20261108-195352/`.
-- **Sync, Controls & Operational Notes**: All collectors poll Mihomo every 5 seconds and filter `DIRECT` traffic in current deployments. Uploaders flush completed 1-minute buckets before each upload cycle (independent of the 10-minute idle flush), track acknowledged `sync_ver` via `upload_last_synced_ver` with `30s -> 5m` backoff on outage, align timestamps to nearest minute via `GET /api/time` when clock drift exceeds ±15s (using `agent_bucket_times` on the Hub to prevent retry splitting), and ingest via monotonic `MAX` upsert plus immediate historical-day `traffic_summary` rebuilds. Local settings and auto-switch controls stay hidden on the Hub UI over LAN and must be adjusted on each device's loopback dashboard. If Lenovo's IP changes, update `TRAFFIC_MONITOR_LAN_HOST` on Lenovo, `TRAFFIC_MONITOR_UPLOAD_URL` on Mac, and either set `TRAFFIC_MONITOR_UPLOAD_URL` or rebuild the Windows EXE. Never expose controller secrets, credentials files, databases, or browsing history in commits or logs; note that changes in source do not auto-update running binaries on Mac, Windows, or Lenovo.
+下表中省略目录的 Go 文件均位于 `internal/monitor/`。
+
+| 任务 | 入口 |
+| --- | --- |
+| 资源嵌入、编译默认值 | `./main.go` |
+| 启动、退出、环境变量、Windows 托盘 | `application.go`、`config.go`、`platform_*.go` |
+| Mihomo 采集、分钟累计、切换与恢复 | `mihomo.go`、`collector.go`、`buffer.go`、`autoswitch.go`、`restore.go`、`switch_store.go` |
+| HTTP 权限、设备与设置 | `routes.go`、`devices.go`、`settings.go`、`settings_api.go` |
+| 看板查询 | `traffic_api.go`、`query.go`、`details.go`、`summary.go`、`trend.go` |
+| Agent 上报和 Hub 接收 | `uploader.go`、`watch.go`、`ingest.go`，两端共用 `internal/replication/` 的协议、校时和在线判定 |
+| SQLite 初始化、日汇总与过期清理 | `internal/storage/` 下的 `database.go`、`schema.sql`、`summary.go`，调度见 `maintenance.go` |
+| 看板结构、样式与交互 | `web/index.html`、`web/styles.css`、`web/app.js`，相关检查见 `dashboard_test.go` |
+
+## 必须保持的行为
+
+- **各设备独立采集，只控制自己的 Mihomo**。首个有效快照建立基线，无效快照不能推进基线、触发切换或恢复。切换控制器后丢弃旧请求的结果。切换、跳过和失败都应可追踪。
+- **在 `routes.go` 校验权限**。非 Hub 仅限回环访问。Hub 在局域网允许看板查询和 `POST /api/ingest/buckets`。设置写入、自动切换接口和清除流量仅限本机。远程读取单项 Mihomo 设置时隐藏密钥。相关测试见 `local_security_test.go` 和 `TestHubModeLANSecurity`。
+- **Hub 与 Agent 同步更新**。当前数据库和上报协议均为版本 4。只初始化空库，按当前版本维护，不为历史版本增加迁移或协议兼容分支。
+- **重复上报不能重复计量**。Agent 上报包括当前分钟的累计值，仅在确认响应与批次匹配后推进游标。Hub 按设备、`epoch` 和原始分钟固定首次校时结果，保留规则等维度，对同一条记录的上传量、下载量和次数分别取最大值。
+- **区分心跳和流量上报**，分别维护最近联系和最近流量上报时间。Hub 看板可见、查询包含当前时刻且选择全部设备或某台 Agent 时，`GET /api/devices?live=1` 唤醒等待中的 Agent。相关回归测试见 `sync_regression_test.go`。
+- **查询不能重复计入内存和 SQLite 中的同一笔流量**。Hub 在同一事务写入分钟记录并使受影响的日汇总失效，提交后确认上报，后台逐日补建。补建期间查询要能使用分钟记录。同时需要 `maintenanceMu` 和 `trafficMu` 时，按此顺序获取。
+
+## 修改与交付
+
+- 改动聚焦当前任务，复用现有包和响应模式。看板保持紧凑，优先用 HTML 和 CSS 解决布局问题。未经明确要求不引入新的生产依赖、Node 工具链或前端打包器。
+- 用户可见行为变化时同步更新 README。改动容器配置时一并核对 `.env.example`、`docker-compose.yml`、`Dockerfile` 和 Docker 指南。按用户可见结果组织提交，排除无关改动、凭据、数据库和真实流量记录。
+- 发布流程见 [build.yml](./.github/workflows/build.yml) 和 [release.yml](./.github/workflows/release.yml)。发布时保持 `web/index.html` 页脚与 Git 标签的版本号一致，标签使用 `v` 前缀。部署状态以目标实例为准，个人地址、凭据和机器快照不写入仓库。
+
+### 从 macOS 交叉构建 Windows 托盘版
+
+需要 MinGW-w64。下面用示例地址演示如何嵌入设备 ID 和上报地址。运行时的非空环境变量 `TRAFFIC_MONITOR_DEVICE_ID` 和 `TRAFFIC_MONITOR_UPLOAD_URL` 优先。
+
+```bash
+CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc \
+  go build -ldflags="-s -w -H=windowsgui -X main.defaultDeviceID=windows -X main.defaultUploadURL=http://192.168.1.10:18080" \
+  -o traffic-monitor-windows-amd64.exe .
+```
