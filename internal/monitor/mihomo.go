@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -191,10 +192,50 @@ func (s *service) fetchConnections(ctx context.Context, settings mihomoSettings)
 		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
-	var payload connectionsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	return decodeConnections(resp.Body)
+}
+
+// 只有完整快照能更新基线。空数组表示连接全部关闭，缺失或 null 无法证明这一点。
+func decodeConnections(r io.Reader) (*connectionsResponse, error) {
+	var snapshot struct {
+		UploadTotal   *int64 `json:"uploadTotal"`
+		DownloadTotal *int64 `json:"downloadTotal"`
+		Connections   []struct {
+			connection
+			Upload   *int64 `json:"upload"`
+			Download *int64 `json:"download"`
+		} `json:"connections"`
+	}
+	decoder := json.NewDecoder(r)
+	if err := decoder.Decode(&snapshot); err != nil {
 		return nil, err
 	}
-
-	return &payload, nil
+	if decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return nil, errors.New("连接快照包含多余内容")
+	}
+	if snapshot.Connections == nil {
+		return nil, errors.New("缺少有效的 connections 数组")
+	}
+	valid := func(counter *int64) bool { return counter != nil && *counter >= 0 }
+	if !valid(snapshot.UploadTotal) || !valid(snapshot.DownloadTotal) {
+		return nil, errors.New("连接快照缺少有效的总流量计数")
+	}
+	payload := &connectionsResponse{
+		UploadTotal: *snapshot.UploadTotal, DownloadTotal: *snapshot.DownloadTotal,
+		Connections: make([]connection, len(snapshot.Connections)),
+	}
+	seen := make(map[string]struct{}, len(snapshot.Connections))
+	for i, row := range snapshot.Connections {
+		if strings.TrimSpace(row.ID) == "" || !valid(row.Upload) || !valid(row.Download) {
+			return nil, fmt.Errorf("第 %d 条连接缺少有效标识或流量计数", i+1)
+		}
+		if _, exists := seen[row.ID]; exists {
+			return nil, errors.New("连接快照包含重复标识")
+		}
+		seen[row.ID] = struct{}{}
+		conn := row.connection
+		conn.Upload, conn.Download = *row.Upload, *row.Download
+		payload.Connections[i] = conn
+	}
+	return payload, nil
 }

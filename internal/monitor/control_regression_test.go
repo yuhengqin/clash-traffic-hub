@@ -174,3 +174,58 @@ func TestDashboardSettingsAreAtomic(t *testing.T) {
 	s.hubMode = false
 	put(mihomoSettings{}, 400)
 }
+
+func TestInvalidSnapshotsKeepLastValidConnectionBaseline(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Minute)
+	sample := func(up int) string {
+		return fmt.Sprintf(`{"uploadTotal":%d,"downloadTotal":0,"connections":[{"id":"long","upload":%d,"download":0,"chains":["G"],"metadata":{"host":"test.example"}}]}`, up, up)
+	}
+	for _, bad := range []string{
+		`{}`, `null`, `{"uploadTotal":1120,"downloadTotal":0}`,
+		`{"uploadTotal":1120,"downloadTotal":0,"connections":null}`,
+		`{"uploadTotal":null,"downloadTotal":0,"connections":[]}`,
+		`{"uploadTotal":1120,"downloadTotal":0,"connections":[{"id":"long","download":0}]}`,
+		`{"uploadTotal":1120,"downloadTotal":0,"connections":[{"id":"long","upload":-1,"download":0}]}`,
+		`{"uploadTotal":1120,"downloadTotal":0,"connections":[null]}`,
+		sample(1100) + " {}",
+	} {
+		t.Run(bad, func(t *testing.T) {
+			a := newSyncTestService(t, "mac", false, now)
+			a.setMihomoSettings(mihomoSettings{URL: "http://mock.example"})
+			mustOK(t, saveAutoSwitchSettings(a.db, autoSwitchSettings{Enabled: true, ThresholdBytesPerMinute: 50, GroupTargets: []autoSwitchGroupTarget{{GroupName: "G", Enabled: true, TargetProxy: "B"}}}))
+			var body string
+			a.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != "/connections" {
+					t.Fatalf("unexpected control request %s", r.URL.Path)
+				}
+				rec := httptest.NewRecorder()
+				fmt.Fprint(rec, body)
+				return rec.Result(), nil
+			})}
+			collect := func(value string) { body = value; a.collectOnce(ctx) }
+			collect(bad)
+			if a.collectorBaselineReady {
+				t.Fatal("invalid first sample established a baseline")
+			}
+			collect(sample(1120))
+			collect(bad)
+			if a.lastConnections["long"].Upload != 1120 || a.lastUploadTotal != 1120 {
+				t.Fatal("lost valid baseline")
+			}
+			collect(sample(1130))
+			mustOK(t, a.flushAggregateBuffer())
+			var total int
+			mustOK(t, a.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&total))
+			events, err := listAutoSwitchEvents(a.db, 10)
+			mustOK(t, err)
+			if total != 10 || len(events) != 0 {
+				t.Fatalf("upload=%d events=%d", total, len(events))
+			}
+			collect(`{"uploadTotal":1130,"downloadTotal":0,"connections":[]}`)
+			if len(a.lastConnections) != 0 {
+				t.Fatal("valid empty snapshot did not retire connection")
+			}
+		})
+	}
+}
