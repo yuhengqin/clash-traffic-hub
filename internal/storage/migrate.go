@@ -58,6 +58,17 @@ func migrateDeviceSchema(db *sql.DB, deviceID string) error {
 	`); err != nil {
 		return err
 	}
+	// 升级前的未偏移映射可能已经以零键写入旧合并落点。
+	// 新建映射显式声明会避开该零键，不改写已有分钟或猜测其来源。
+	var hasSplit bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_bucket_times') WHERE name='split_unshifted')").Scan(&hasSplit); err != nil {
+		return err
+	}
+	if !hasSplit {
+		if _, err := tx.Exec("ALTER TABLE agent_bucket_times ADD COLUMN split_unshifted INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
 	if version < 3 {
 		// v2 的多对一映射已失去逐行来源。只有这类旧分钟沿用合并语义，避免回放时复制历史行。
 		var hasMerged bool

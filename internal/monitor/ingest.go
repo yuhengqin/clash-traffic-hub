@@ -98,9 +98,13 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 			lastBucketEnd = max(lastBucketEnd, b.BucketEnd)
 			chains := defaultString(strings.TrimSpace(b.Chains), "[]")
 			ruleGroup := defaultString(strings.TrimSpace(b.RuleGroup), unknownRuleGroup)
-			// v2 以不含规则的键合并碰撞分钟。重放时沿用旧行的标签和 MAX 语义。
-			// 无原始分钟、无规则的旧请求也不能覆盖已有规则。
-			if slot.merged || (b.AgentBucketStart == 0 && ruleGroup == unknownRuleGroup) {
+			if slot.merged || slot.legacyUnshifted {
+				slot.origin, ruleGroup, err = slot.replayKey(ctx, tx, payload.DeviceID, b, chains, ruleGroup)
+				if err != nil {
+					return err
+				}
+			} else if b.AgentBucketStart == 0 && ruleGroup == unknownRuleGroup {
+				// 无原始分钟、无规则的旧请求不能覆盖已有规则。
 				err := tx.QueryRowContext(ctx, `
 					SELECT rule_group FROM traffic_aggregated
 					WHERE device_id=? AND bucket_start=? AND bucket_end=? AND source_ip=? AND host=?
@@ -108,10 +112,7 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 					ORDER BY rule_group=? DESC, id LIMIT 1`,
 					payload.DeviceID, b.BucketStart, b.BucketEnd, b.SourceIP, b.Host,
 					b.DestinationIP, b.Process, b.Outbound, chains, unknownRuleGroup).Scan(&ruleGroup)
-				if errors.Is(err, sql.ErrNoRows) {
-					// 只有命中旧合并行的维度需要兼容。新主机等仍按原始分钟独立计量。
-					slot.origin = b.AgentBucketStart
-				} else if err != nil {
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
 			}
@@ -161,8 +162,43 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 }
 
 type minutePlacement struct {
-	start, origin int64
-	merged        bool
+	start, origin           int64
+	merged, legacyUnshifted bool
+}
+
+// 旧 v3 在校时碰撞处可能留下多条零键。先使用完全匹配的正键，再匹配同规则零键。
+// 只有唯一的 v2 合并候选才允许沿用不同规则的标签。
+func (p minutePlacement) replayKey(ctx context.Context, tx *sql.Tx, device string, b replication.Bucket, chains, rule string) (int64, string, error) {
+	rows, err := tx.QueryContext(ctx, `
+        SELECT agent_minute,rule_group FROM traffic_aggregated
+        WHERE device_id=? AND bucket_start=? AND bucket_end=? AND source_ip=? AND host=?
+            AND destination_ip=? AND process=? AND outbound=? AND chains=?
+            AND (agent_minute=0 OR (agent_minute=? AND rule_group=?))
+        ORDER BY agent_minute DESC, rule_group=? DESC LIMIT 2`,
+		device, b.BucketStart, b.BucketEnd, b.SourceIP, b.Host, b.DestinationIP, b.Process, b.Outbound, chains, b.AgentBucketStart, rule, rule)
+	if err != nil {
+		return 0, "", err
+	}
+	defer rows.Close()
+	var candidate string
+	var n int
+	for rows.Next() {
+		var origin int64
+		if err := rows.Scan(&origin, &candidate); err != nil {
+			return 0, "", err
+		}
+		if candidate == rule {
+			return origin, rule, nil
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, "", err
+	}
+	if p.merged && n == 1 {
+		return 0, candidate, nil
+	}
+	return b.AgentBucketStart, rule, nil
 }
 
 // 每个原始分钟首次落库后固定校时结果，重试沿用同一位置和计量标识。
@@ -181,16 +217,17 @@ func placeMinute(ctx context.Context, tx *sql.Tx, device, epoch string, b replic
             RETURNING bucket_start,-id`, device, epoch, b.AgentBucketStart, b.BucketStart).Scan(&p.start, &p.origin)
 		return p, err
 	}
-	var reserved bool
+	var reserved, split bool
 	err := tx.QueryRowContext(ctx, `
-        INSERT INTO agent_bucket_times (device_id, agent_bucket_start, bucket_start)
-        VALUES (?, ?, ?)
+        INSERT INTO agent_bucket_times (device_id, agent_bucket_start, bucket_start, split_unshifted)
+        VALUES (?, ?, ?, 1)
         ON CONFLICT(device_id, agent_bucket_start) DO UPDATE SET bucket_start = agent_bucket_times.bucket_start
-        RETURNING bucket_start, legacy_merged, EXISTS (
+        RETURNING bucket_start, legacy_merged, split_unshifted, EXISTS (
             SELECT 1 FROM agent_bucket_times AS old
             WHERE old.device_id = ?1 AND old.bucket_start = ?2 AND old.legacy_merged = 1
-        )`, device, b.AgentBucketStart, b.BucketStart).Scan(&p.start, &p.merged, &reserved)
+        )`, device, b.AgentBucketStart, b.BucketStart).Scan(&p.start, &p.merged, &split, &reserved)
 	// 旧合并行占用 0，后来恰好未偏移到这个落点的新分钟也需保留原始身份。
+	p.legacyUnshifted = !split && !p.merged && reserved && b.AgentBucketStart == p.start
 	if !p.merged && (b.AgentBucketStart != p.start || reserved) {
 		p.origin = b.AgentBucketStart
 	}

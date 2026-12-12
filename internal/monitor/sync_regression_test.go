@@ -460,3 +460,73 @@ func TestQueuedIngestInvalidatesSummaryBuiltAcrossMidnight(t *testing.T) {
 		t.Fatalf("stale rollup: %+v", rows)
 	}
 }
+
+// 旧 v3 对合并分钟和同一落点的未偏移分钟都曾使用 agent_minute=0。
+func TestReplayAfterIntermediateV3(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(24 * time.Hour)
+	start := now.Add(-time.Hour).UnixMilli()
+	row := func(offset int64, host, rule string, n int64) replication.Bucket {
+		b := syncTestBucket(start, n)
+		b.AgentBucketStart = start + offset*minuteMS
+		b.Host, b.RuleGroup, b.Download = host, rule, 0
+		return b
+	}
+	for _, tc := range []struct {
+		name     string
+		offset   int64
+		newRows  []replication.Bucket
+		existing bool
+		want     int
+	}{
+		{"two rules", -1, []replication.Bucket{row(-1, "new", "A", 10), row(0, "new", "B", 100)}, true, 210},
+		{"unshifted", -2, []replication.Bucket{row(0, "new", "C", 20)}, true, 120},
+		{"new unshifted same rule", -2, []replication.Bucket{row(0, "old", "B", 20)}, false, 120},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "v3.db")
+			db, err := openDatabaseForDevice(path, "hub")
+			mustOK(t, err)
+			old := []replication.Bucket{row(tc.offset, "old", "A", 100), row(tc.offset+1, "old", "B", 10)}
+			for _, b := range old {
+				_, err = db.Exec("INSERT INTO agent_bucket_times(device_id,agent_bucket_start,bucket_start,legacy_merged) VALUES('mac',?,?,1)", b.AgentBucketStart, start)
+				mustOK(t, err)
+			}
+			seed := []replication.Bucket{row(0, "old", "B", 100)}
+			if tc.existing {
+				seed = append(seed, tc.newRows...)
+			}
+			for _, b := range seed[1:] {
+				_, err = db.Exec("INSERT OR IGNORE INTO agent_bucket_times(device_id,agent_bucket_start,bucket_start) VALUES('mac',?,?)", b.AgentBucketStart, start)
+				mustOK(t, err)
+			}
+			for _, b := range seed {
+				_, err = db.Exec(`INSERT INTO traffic_aggregated(device_id,bucket_start,bucket_end,source_ip,host,destination_ip,process,outbound,chains,rule_group,upload,download,count,agent_minute)
+                    VALUES('mac',?,?,?,?,?,?,?,'[]',?,?,0,2,0)`, b.BucketStart, b.BucketEnd, b.SourceIP, b.Host, b.DestinationIP, b.Process, b.Outbound, b.RuleGroup, b.Upload)
+				mustOK(t, err)
+			}
+			_, err = db.Exec("ALTER TABLE agent_bucket_times DROP COLUMN split_unshifted")
+			mustOK(t, err)
+			mustOK(t, db.Close())
+			for i := 0; i < 2; i++ {
+				db, err = openDatabaseForDevice(path, "hub")
+				mustOK(t, err)
+				h := newTestServiceOnDB(db)
+				h.hubMode, h.deviceID = true, "hub"
+				for j := 0; j < 3; j++ {
+					for _, rows := range [][]replication.Bucket{tc.newRows, old} {
+						mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", Buckets: rows}, now.UnixMilli()))
+					}
+				}
+				mustOK(t, storage.BackfillSummary(db, now.UnixMilli()))
+				var n, total, daily int
+				mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload) FROM traffic_aggregated").Scan(&n, &total))
+				mustOK(t, db.QueryRow("SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'").Scan(&daily))
+				mustOK(t, db.Close())
+				if n != 1+len(tc.newRows) || total != tc.want || daily != tc.want {
+					t.Fatalf("reopen %d: rows=%d total=%d daily=%d", i, n, total, daily)
+				}
+			}
+		})
+	}
+}
