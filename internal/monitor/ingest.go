@@ -42,6 +42,10 @@ func (s *service) handleIngestBuckets(w http.ResponseWriter, r *http.Request) {
 	}
 	nowMS := s.currentTime().UnixMilli()
 	expired, err := s.acceptBatch(r.Context(), payload, nowMS)
+	if errors.Is(err, errMeterOrder) {
+		writeError(w, 400, err)
+		return
+	}
 	if err != nil {
 		log.Printf("ingest buckets for %s: %v", payload.DeviceID, err)
 		writeError(w, http.StatusInternalServerError, errors.New("could not save traffic buckets"))

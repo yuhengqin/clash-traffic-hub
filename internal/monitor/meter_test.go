@@ -87,6 +87,7 @@ func TestMeterRollbackAndPlacement(t *testing.T) {
 	batch.Buckets[0].BucketStart += minuteMS
 	batch.Buckets[0].BucketEnd += minuteMS
 	batch.Buckets[0].Meter.ControllerUp = 123
+	batch.Buckets[0].Meter.Samples = 2
 	mustOK(t, hub.ingestBuckets(ctx, batch, now.UnixMilli()))
 	b.AgentBucketStart -= minuteMS
 	mustOK(t, hub.ingestBuckets(ctx, syncTestBatch(t, hub, "mac", b), now.UnixMilli()))
@@ -156,4 +157,49 @@ func TestMeterValidationAndCapability(t *testing.T) {
 	if a.syncOnce(context.Background()) == nil {
 		t.Fatal("missing capability accepted")
 	}
+}
+
+func TestRejectMeterOverflowBeforeAdvancing(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Minute)
+	a := newSyncTestService(t, "a", false, now)
+	a.filterDirectTraffic = true
+	sample := func(up int64) error {
+		return a.processConnections(ctx, &connectionsResponse{UploadTotal: 5, Connections: []connection{testConnection("d", []string{"DIRECT"}, up, 0), testConnection("e", []string{"DIRECT"}, up, 0)}})
+	}
+	if sample(1<<62) == nil || a.lastUploadTotal != 0 || len(a.meters) != 0 || len(a.lastConnections) != 0 {
+		t.Fatal("overflow advanced baseline")
+	}
+	mustOK(t, sample(replication.MaxMinuteBytes/2))
+	for i := 0; i < 2; i++ {
+		if sample(replication.MaxMinuteBytes/2+1) == nil || a.lastConnections["d"].Upload != replication.MaxMinuteBytes/2 {
+			t.Fatal("cumulative overflow advanced baseline")
+		}
+		mustOK(t, a.flushAggregateBuffer())
+	}
+}
+func TestRejectContradictoryMeterSnapshots(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	h := newSyncTestService(t, "hub", true, now)
+	b := syncTestBucket(now.UnixMilli(), 0)
+	b.Count = 0
+	b.ObservedOnly = true
+	b.Meter = &replication.Meter{Samples: 1, LinkedUp: 10, DirectUp: 10}
+	post := func(code int) {
+		result := syncTestRequest(t, h.routes(), "POST", "/api/ingest/buckets", syncTestBatch(t, h, "mac", b))
+		if result.Code != code {
+			t.Fatalf("expected %d got %d", code, result.Code)
+		}
+	}
+	post(200)
+	post(200)
+	b.Meter = &replication.Meter{Samples: 1, LinkedUp: 10, UnknownUp: 10}
+	post(400)
+	b.Meter.Samples = 2
+	post(400)
+	b.Meter.DirectUp = 10
+	b.Meter.LinkedUp = 20
+	post(200)
+	b.Meter = &replication.Meter{Samples: 1, LinkedUp: 10, DirectUp: 10}
+	post(200)
 }
