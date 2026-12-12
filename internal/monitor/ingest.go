@@ -85,12 +85,14 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 		defer stmt.Close()
 
 		type placement struct {
-			start  int64
-			merged bool
+			start    int64
+			merged   bool
+			reserved bool
 		}
 		bucketStarts := make(map[int64]placement)
 		for _, b := range payload.Buckets {
 			var origin int64
+			var legacyMerged bool
 			if b.AgentBucketStart > 0 {
 				slot, found := bucketStarts[b.AgentBucketStart]
 				if !found {
@@ -100,28 +102,34 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 						INSERT INTO agent_bucket_times (device_id, agent_bucket_start, bucket_start)
 						VALUES (?, ?, ?)
 						ON CONFLICT(device_id, agent_bucket_start) DO UPDATE SET bucket_start = agent_bucket_times.bucket_start
-						RETURNING bucket_start, legacy_merged
-					`, payload.DeviceID, b.AgentBucketStart, b.BucketStart).Scan(&slot.start, &slot.merged)
+						RETURNING bucket_start, legacy_merged, EXISTS (
+                            SELECT 1 FROM agent_bucket_times AS old
+                            WHERE old.device_id = ?1 AND old.bucket_start = ?2 AND old.legacy_merged = 1
+                        )
+					`, payload.DeviceID, b.AgentBucketStart, b.BucketStart).Scan(&slot.start, &slot.merged, &slot.reserved)
 					if err != nil {
 						return err
 					}
 					bucketStarts[b.AgentBucketStart] = slot
 				}
 				b.BucketStart, b.BucketEnd = slot.start, slot.start+minuteMS
-				if !slot.merged && b.AgentBucketStart != slot.start {
+				// 旧合并行占用 0，后来恰好未偏移到这个落点的新分钟也需保留原始身份。
+				legacyMerged = slot.merged
+				if !legacyMerged && (b.AgentBucketStart != slot.start || slot.reserved) {
 					origin = b.AgentBucketStart
 				}
 			}
 			lastBucketEnd = max(lastBucketEnd, b.BucketEnd)
 			chains := defaultString(strings.TrimSpace(b.Chains), "[]")
 			ruleGroup := defaultString(strings.TrimSpace(b.RuleGroup), unknownRuleGroup)
-			// 未带原始分钟的旧上报没有规则身份，避免旧的未知规则覆盖已知规则。
-			if b.AgentBucketStart == 0 && ruleGroup == unknownRuleGroup {
+			// v2 以不含规则的键合并碰撞分钟。重放时沿用旧行的标签和 MAX 语义。
+			// 无原始分钟、无规则的旧请求也不能覆盖已有规则。
+			if legacyMerged || (b.AgentBucketStart == 0 && ruleGroup == unknownRuleGroup) {
 				err := tx.QueryRowContext(ctx, `
-                    SELECT rule_group FROM traffic_aggregated
-                    WHERE device_id=? AND bucket_start=? AND bucket_end=? AND source_ip=? AND host=?
-                        AND destination_ip=? AND process=? AND outbound=? AND chains=? AND agent_minute=0
-                    ORDER BY rule_group=? DESC LIMIT 1`,
+					SELECT rule_group FROM traffic_aggregated
+					WHERE device_id=? AND bucket_start=? AND bucket_end=? AND source_ip=? AND host=?
+					    AND destination_ip=? AND process=? AND outbound=? AND chains=? AND agent_minute=0
+					ORDER BY rule_group=? DESC, id LIMIT 1`,
 					payload.DeviceID, b.BucketStart, b.BucketEnd, b.SourceIP, b.Host,
 					b.DestinationIP, b.Process, b.Outbound, chains, unknownRuleGroup).Scan(&ruleGroup)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {

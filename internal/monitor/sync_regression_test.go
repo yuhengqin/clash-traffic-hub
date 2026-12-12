@@ -275,3 +275,52 @@ func TestPollingLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyReplayKeepsMergedRuleAndTotal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(24 * time.Hour)
+	start := now.Add(-time.Hour).UnixMilli()
+	a, b := syncTestBucket(start, 100), syncTestBucket(start, 10)
+	a.AgentBucketStart, b.AgentBucketStart = start-minuteMS, start
+	a.RuleGroup, b.RuleGroup = "A", "B"
+	batch := replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{a, b}}
+	path := filepath.Join(t.TempDir(), "hub.db")
+	db, err := openDatabaseForDevice(path, "hub")
+	mustOK(t, err)
+	h := newTestServiceOnDB(db)
+	h.hubMode, h.deviceID = true, "hub"
+	// 旧版留下最后命中的 B 标签和 A、B 中的最大累计值。
+	old := b
+	old.Upload, old.Download = a.Upload, a.Download
+	mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{old}}, now.UnixMilli()))
+	_, err = db.Exec(`INSERT INTO agent_bucket_times(device_id,agent_bucket_start,bucket_start)
+        VALUES('mac',?,?); ALTER TABLE agent_bucket_times DROP COLUMN legacy_merged; PRAGMA user_version=2;`, a.AgentBucketStart, start)
+	mustOK(t, err)
+	mustOK(t, db.Close())
+	for i := 0; i < 2; i++ {
+		db, err = openDatabaseForDevice(path, "hub")
+		mustOK(t, err)
+		h = newTestServiceOnDB(db)
+		h.hubMode, h.deviceID = true, "hub"
+		for j := 0; j < 2; j++ {
+			mustOK(t, h.ingestBuckets(ctx, batch, now.UnixMilli()))
+		}
+		var n, upload, daily int
+		var rule string
+		mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload),MIN(rule_group) FROM traffic_aggregated").Scan(&n, &upload, &rule))
+		mustOK(t, db.QueryRow("SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'").Scan(&daily))
+		if n != 1 || upload != 100 || daily != 100 || rule != "B" {
+			t.Fatalf("reopen %d: rows=%d upload=%d daily=%d rule=%s", i, n, upload, daily, rule)
+		}
+		mustOK(t, db.Close())
+	}
+	fresh := newSyncTestService(t, "hub", true, now)
+	for i := 0; i < 2; i++ {
+		mustOK(t, fresh.ingestBuckets(ctx, batch, now.UnixMilli()))
+	}
+	var total int
+	mustOK(t, fresh.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&total))
+	if total != 110 {
+		t.Fatalf("fresh total=%d", total)
+	}
+}
