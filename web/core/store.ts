@@ -130,7 +130,7 @@ export const state = reactive({
     domainGroupingEnabled: false, filterDirectTraffic: null as boolean | null, retentionDays: 7,
     hourlyDays: 31, dailyDays: 63, plan: null as Settings["plan"],
   },
-  autoSwitch: { open: false, enabled: null as boolean | null },
+  autoSwitch: { open: false, observeOnly: false, enabled: null as boolean | null },
 })
 
 function queryChanged(notice = "") {

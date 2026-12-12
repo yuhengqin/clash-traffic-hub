@@ -19,7 +19,7 @@ func (s *service) evaluateAutoRestore(ctx context.Context, nowMS int64) error {
 	if err != nil {
 		return err
 	}
-	if !settings.RestoreEnabled || settings.RestoreQuietMinutes <= 0 {
+	if settings.Enabled && settings.ObserveOnly || !settings.RestoreEnabled || settings.RestoreQuietMinutes <= 0 {
 		return nil
 	}
 

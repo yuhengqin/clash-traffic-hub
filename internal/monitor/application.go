@@ -59,7 +59,8 @@ type service struct {
 	lastUploadTotal        int64
 	lastDownloadTotal      int64
 	lastAutoSwitchAt       int64
-	lastAutoSwitchMin      int64
+
+	lastObservedAt         int64
 	lastCleanup            time.Time
 	lastVacuum             time.Time
 	lastCheckpoint         time.Time
@@ -164,6 +165,9 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		hostMinuteWindows: make(map[string]*hostTrafficWindow),
 	}
 
+	if err := svc.loadSwitchGuard(); err != nil {
+		return closeDBOnError(err)
+	}
 	if err := svc.loadPolicy(); err != nil {
 		return closeDBOnError(err)
 	}

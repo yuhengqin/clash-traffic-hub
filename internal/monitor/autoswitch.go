@@ -2,8 +2,11 @@ package monitor
 
 import (
 	"context"
-	"fmt"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"log"
+	"strconv"
 	"strings"
 )
 
@@ -11,6 +14,7 @@ type hostTrafficWindow struct {
 	BucketStart int64
 	BucketEnd   int64
 	TotalBytes  int64
+	Streak      int64
 }
 
 func (s *service) evaluateAutoSwitch(ctx context.Context, logs []trafficLog, nowMS int64) error {
@@ -27,44 +31,92 @@ func (s *service) evaluateAutoSwitch(ctx context.Context, logs []trafficLog, now
 		return nil
 	}
 
-	triggerHost, triggerGroup, triggerTotal, bucketStart, bucketEnd := s.updateHostMinuteWindows(
-		logs,
-		nowMS,
-		settings.ThresholdBytesPerMinute,
-		enabledTargets,
-	)
-	if triggerHost == "" {
+	s.mu.Lock()
+	hit := s.trackMinute(logs, nowMS, settings, enabledTargets)
+	last := s.lastAutoSwitchAt
+	if settings.ObserveOnly {
+		last = s.lastObservedAt
+	}
+	s.mu.Unlock()
+	if hit.Host == "" || last/minuteMS == nowMS/minuteMS {
 		return nil
 	}
-
-	log.Printf("自动切换达到阈值，累计 %d 字节", triggerTotal)
-
-	if reason, suppressed := s.autoSwitchSuppressionReason(bucketStart, nowMS, settings.CooldownSeconds); suppressed {
-		log.Printf("自动切换已跳过，原因 %s", reason)
+	target := enabledTargets[hit.Group]
+	event := autoSwitchEvent{TriggeredAt: nowMS, Host: hit.Host, TotalBytes: hit.Total, WindowStart: hit.At, WindowEnd: hit.At + minuteMS}
+	result := autoSwitchExecutionResult{GroupName: hit.Group, TargetProxy: target.TargetProxy}
+	if inCooldown(last, nowMS, settings.CooldownSeconds) {
+		result.Status = "skipped"
+		result.Message = "cooldown"
+		event.Results = []autoSwitchExecutionResult{result}
+		return insertAutoSwitchEvent(s.db, event)
+	}
+	if settings.ObserveOnly {
+		result.Status = "observed"
+		event.Results = []autoSwitchExecutionResult{result}
+		if err := insertAutoSwitchEvent(s.db, event); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.lastObservedAt = nowMS
+		s.mu.Unlock()
 		return nil
 	}
-
-	results, execErr := s.executeAutoSwitch(ctx, settings, enabledTargets[triggerGroup], nowMS, triggerHost, triggerTotal)
-	event := autoSwitchEvent{
-		TriggeredAt: nowMS,
-		Host:        triggerHost,
-		TotalBytes:  triggerTotal,
-		WindowStart: bucketStart,
-		WindowEnd:   bucketEnd,
-		Results:     results,
-	}
-	if execErr != nil {
-		event.Error = execErr.Error()
-	}
-	if err := insertAutoSwitchEvent(s.db, event); err != nil {
+	// 控制器的写入不能与 SQLite 同时提交。先记录执行意图，进程中断后
+	// 保留「结果待核对」并继续遵守冷却时间，避免重复切换。
+	id, err := s.reserveSwitch(event, result)
+	if err != nil {
 		return err
 	}
-
 	s.mu.Lock()
 	s.lastAutoSwitchAt = nowMS
-	s.lastAutoSwitchMin = bucketStart
 	s.mu.Unlock()
+	results, execErr := s.executeAutoSwitch(ctx, settings, target, nowMS, hit.Host, hit.Total)
+	if execErr != nil {
+		event.Error = "controller request failed"
+	}
+	raw, err := json.Marshal(results)
+	if err != nil {
+		return err
+	}
+	if _, err = s.db.Exec("UPDATE auto_switch_events SET results_json=?,error=? WHERE id=?", string(raw), event.Error, id); err != nil {
+		return errors.Join(execErr, err)
+	}
 	return execErr
+}
+
+func (s *service) reserveSwitch(event autoSwitchEvent, result autoSwitchExecutionResult) (int64, error) {
+	result.Status = "pending"
+	raw, err := json.Marshal([]autoSwitchExecutionResult{result})
+	if err != nil {
+		return 0, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	row, err := tx.Exec("INSERT INTO auto_switch_events(triggered_at,host,total_bytes,window_start,window_end,results_json) VALUES(?,?,?,?,?,?)", event.TriggeredAt, event.Host, event.TotalBytes, event.WindowStart, event.WindowEnd, string(raw))
+	if err != nil {
+		return 0, err
+	}
+	id, err := row.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec("INSERT INTO app_settings VALUES('auto_switch_guard',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", strconv.FormatInt(event.TriggeredAt, 10)); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+func (s *service) loadSwitchGuard() error {
+	err := s.db.QueryRow("SELECT value FROM app_settings WHERE key='auto_switch_guard'").Scan(&s.lastAutoSwitchAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+func inCooldown(last, now, seconds int64) bool {
+	return last > 0 && seconds > 0 && (now-last)/1000 < seconds
 }
 
 func enabledAutoSwitchTargets(settings autoSwitchSettings) map[string]autoSwitchGroupTarget {
@@ -92,71 +144,53 @@ func firstMatchingAutoSwitchGroup(chains []string, enabledTargets map[string]aut
 	return autoSwitchGroupTarget{}, false
 }
 
-func (s *service) updateHostMinuteWindows(
-	logs []trafficLog,
-	nowMS int64,
-	threshold int64,
-	enabledTargets map[string]autoSwitchGroupTarget,
-) (string, string, int64, int64, int64) {
-	bucketStart := (nowMS / 60000) * 60000
-	bucketEnd := bucketStart + 60000
-	if threshold <= 0 {
-		return "", "", 0, bucketStart, bucketEnd
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.windowStart != bucketStart {
-		clear(s.hostMinuteWindows)
-		s.windowStart = bucketStart
+// 同一快照内先累计所有连接。多项同时越线时取分钟总量最大的一项，再按名称稳定排序。
+func (s *service) trackMinute(logs []trafficLog, now int64, settings autoSwitchSettings, targets map[string]autoSwitchGroupTarget) ruleHit {
+	at := now / minuteMS * minuteMS
+	if s.windowStart != at {
+		for k, w := range s.hostMinuteWindows {
+			if w.BucketStart+minuteMS != at || w.TotalBytes < settings.ThresholdBytesPerMinute {
+				delete(s.hostMinuteWindows, k)
+			}
+		}
+		s.windowStart = at
 	}
 	if s.hostMinuteWindows == nil {
-		s.hostMinuteWindows = make(map[string]*hostTrafficWindow)
+		s.hostMinuteWindows = map[string]*hostTrafficWindow{}
 	}
-
+	var hit ruleHit
+	var crossed []ruleHit
 	for _, entry := range logs {
-		total := entry.Upload + entry.Download
-		if total <= 0 {
+		if !matchesSwitch(entry, settings) {
 			continue
 		}
-
-		target, ok := firstMatchingAutoSwitchGroup(entry.Chains, enabledTargets)
+		target, ok := firstMatchingAutoSwitchGroup(entry.Chains, targets)
 		if !ok {
 			continue
 		}
-
-		windowKey := fmt.Sprintf("%s\x00%s", entry.Host, target.GroupName)
-		window := s.hostMinuteWindows[windowKey]
-		if window == nil || window.BucketStart != bucketStart {
-			window = &hostTrafficWindow{
-				BucketStart: bucketStart,
-				BucketEnd:   bucketEnd,
-			}
-			s.hostMinuteWindows[windowKey] = window
+		key := entry.Host + "\x00" + target.GroupName
+		w := s.hostMinuteWindows[key]
+		if w == nil {
+			w = &hostTrafficWindow{}
+			s.hostMinuteWindows[key] = w
 		}
-
-		previousTotal := window.TotalBytes
-		window.TotalBytes += total
-		if previousTotal < threshold && window.TotalBytes >= threshold && s.lastAutoSwitchMin != bucketStart {
-			return entry.Host, target.GroupName, window.TotalBytes, bucketStart, bucketEnd
+		if w.BucketStart != at {
+			*w = hostTrafficWindow{BucketStart: at, BucketEnd: at + minuteMS, Streak: w.Streak + 1}
+		}
+		prev := w.TotalBytes
+		w.TotalBytes += entry.Upload + entry.Download
+		if prev >= settings.ThresholdBytesPerMinute || w.TotalBytes < settings.ThresholdBytesPerMinute || w.Streak < settings.SustainedMinutes {
+			continue
+		}
+		crossed = append(crossed, ruleHit{At: at, Host: entry.Host, Group: target.GroupName})
+	}
+	for _, candidate := range crossed {
+		candidate.Total = s.hostMinuteWindows[candidate.Host+"\x00"+candidate.Group].TotalBytes
+		if candidate.precedes(hit) {
+			hit = candidate
 		}
 	}
-
-	return "", "", 0, bucketStart, bucketEnd
-}
-
-func (s *service) autoSwitchSuppressionReason(bucketStart, nowMS, cooldownSeconds int64) (string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.lastAutoSwitchMin == bucketStart {
-		return "same_bucket", true
-	}
-	if cooldownSeconds > 0 && s.lastAutoSwitchAt > 0 && nowMS < s.lastAutoSwitchAt+cooldownSeconds*1000 {
-		return "cooldown", true
-	}
-	return "", false
+	return hit
 }
 
 func (s *service) executeAutoSwitch(

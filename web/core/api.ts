@@ -1,9 +1,9 @@
-import type { Usage, Catalog, Detail, Group, Point, Ranking, Settings, SwitchEvent, SwitchSettings } from "./models.ts"
+import type { Usage, Catalog, Detail, Group, Point, Ranking, Settings, SwitchEvent, SwitchReplay, SwitchSettings } from "./models.ts"
 
 type Params = Record<string, number | string | undefined>
 interface Options {
   params?: Params
-  method?: "GET" | "PUT" | "DELETE"
+  method?: "GET" | "PUT" | "POST" | "DELETE"
   payload?: unknown
   signal?: AbortSignal
 }
@@ -102,6 +102,8 @@ export function createApiClient(getDeviceSource: () => string) {
     clearTraffic: () => write<{ ok: boolean }>("traffic/logs", "DELETE"),
     fetchBadge: () => read<SwitchSettings>("autoSwitch", switchPath),
     saveSwitch: (payload: SwitchSettings) => write<SwitchSettings>(switchPath, "PUT", payload),
+    replaySwitch: (settings: SwitchSettings, days: number) => latest("replay", signal =>
+      request<SwitchReplay>("auto-switch/replay", { method: "POST", payload: { settings, days }, signal })),
     fetchGroups: () => read<Group[]>("groups", "auto-switch/groups"),
     fetchEvents: () => read<SwitchEvent[]>("events", "auto-switch/events"),
   }

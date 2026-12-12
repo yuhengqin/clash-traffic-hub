@@ -189,14 +189,25 @@ func validateAutoSwitchSettings(settings autoSwitchSettings) error {
 	if settings.Enabled && settings.ThresholdBytesPerMinute <= 0 {
 		return errors.New("thresholdBytesPerMinute must be greater than 0 when auto switch is enabled")
 	}
-	if settings.CooldownSeconds < 0 {
-		return errors.New("cooldownSeconds must be 0 or greater")
+	if settings.SustainedMinutes < 0 || settings.SustainedMinutes > 60 || len(settings.Process) > 512 || len(settings.HostSuffix) > 253 ||
+		strings.TrimSpace(settings.Process) != settings.Process || strings.TrimSpace(settings.HostSuffix) != settings.HostSuffix ||
+		strings.ContainsAny(settings.HostSuffix, "/ *") || settings.HostSuffix == "." || strings.HasPrefix(settings.HostSuffix, ".") || len(settings.GroupTargets) > 256 {
+		return errors.New("连续分钟数须在 1 至 60 之间，应用名和域名请使用完整名称")
+	}
+	if settings.CooldownSeconds < 0 || settings.CooldownSeconds > 365*24*3600 {
+		return errors.New("冷却时间应在 0 至 365 天之间")
 	}
 	if settings.RestoreQuietMinutes < 0 {
 		return errors.New("restoreQuietMinutes must be 0 or greater")
 	}
 
+	seen := map[string]bool{}
 	for _, target := range settings.GroupTargets {
+		name := strings.TrimSpace(target.GroupName)
+		if seen[name] || name != target.GroupName {
+			return errors.New("请检查重复的策略组或首尾空格")
+		}
+		seen[name] = true
 		if strings.TrimSpace(target.GroupName) == "" {
 			return errors.New("groupName is required")
 		}
@@ -218,8 +229,10 @@ func (s *service) handleAutoSwitchSettings(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusOK, settings)
 	case http.MethodPut:
 		var payload autoSwitchSettings
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			writeError(w, http.StatusBadRequest, errors.New("invalid json body"))
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&payload) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+			writeError(w, http.StatusBadRequest, errors.New("请检查自动切换设置的格式"))
 			return
 		}
 		if err := validateAutoSwitchSettings(payload); err != nil {
@@ -243,6 +256,10 @@ func (s *service) handleAutoSwitchSettings(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
+		s.mu.Lock()
+		clear(s.hostMinuteWindows)
+		s.lastObservedAt = 0
+		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, payload)
 	default:
 		writeMethodNotAllowed(w)
