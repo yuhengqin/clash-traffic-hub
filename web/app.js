@@ -165,6 +165,7 @@ const state = {
     seq: 0,
     groupsReady: false,
     draftTargets: null,
+    editedFields: new Set(),
     enabled: false,
     thresholdBytesPerMinute: 0,
     cooldownSeconds: 0,
@@ -674,12 +675,18 @@ function mergeAutoSwitchGroups(groups, groupTargets) {
   })
 }
 
-function syncAutoSwitchForm() {
-  elements.autoSwitchEnabled.checked = Boolean(state.autoSwitch.enabled)
-  elements.autoRestoreEnabled.checked = Boolean(state.autoSwitch.restoreEnabled)
-  elements.autoSwitchThreshold.value = bytesToMegabytes(state.autoSwitch.thresholdBytesPerMinute)
-  elements.autoSwitchCooldown.value = secondsToMinutes(state.autoSwitch.cooldownSeconds)
-  elements.autoRestoreQuietMinutes.value = Number(state.autoSwitch.restoreQuietMinutes || 0)
+function syncAutoSwitchForm(editedFields) {
+  function fill(field, value) {
+    if (editedFields?.has(field)) return
+    if (field.type === "checkbox") field.checked = Boolean(value)
+    else field.value = value
+  }
+
+  fill(elements.autoSwitchEnabled, state.autoSwitch.enabled)
+  fill(elements.autoRestoreEnabled, state.autoSwitch.restoreEnabled)
+  fill(elements.autoSwitchThreshold, bytesToMegabytes(state.autoSwitch.thresholdBytesPerMinute))
+  fill(elements.autoSwitchCooldown, secondsToMinutes(state.autoSwitch.cooldownSeconds))
+  fill(elements.autoRestoreQuietMinutes, Number(state.autoSwitch.restoreQuietMinutes || 0))
   renderAutoSwitchGroups()
   renderAutoSwitchEvents()
 }
@@ -829,7 +836,7 @@ async function refreshAutoSwitchData() {
     state.autoSwitch.events = Array.isArray(events) ? events : []
     state.autoSwitch.groups = mergeAutoSwitchGroups(groups, state.autoSwitch.draftTargets)
     if (initialLoad) {
-      syncAutoSwitchForm()
+      syncAutoSwitchForm(state.autoSwitch.editedFields)
     } else {
       renderAutoSwitchGroups()
       renderAutoSwitchEvents()
@@ -894,6 +901,7 @@ function openAutoSwitchPanel() {
   if (!canUseLocalControls()) return
   state.autoSwitchOpen = true
   state.autoSwitch.draftTargets = null
+  state.autoSwitch.editedFields.clear()
   state.settingsOpen = false
   syncAutoSwitchForm()
   syncSettingsUI()
@@ -1641,6 +1649,10 @@ elements.settingsCloseBtn.addEventListener("click", closeSettingsPanel)
 elements.settingsModal.addEventListener("click", handleModalClose)
 elements.autoSwitchBtn.addEventListener("click", openAutoSwitchPanel)
 elements.autoSwitchForm.addEventListener("submit", saveAutoSwitchSettings)
+// 首次读取和失败重试期间仍可编辑。响应只填入本次打开后未修改的字段。
+elements.autoSwitchForm.addEventListener("input", (event) => {
+  if (state.autoSwitch.draftTargets === null) state.autoSwitch.editedFields.add(event.target)
+})
 elements.autoSwitchEnabled.addEventListener("change", () => {
   applyAutoSwitchDefaults()
 })
