@@ -2,25 +2,120 @@ package monitor
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 )
 
+type staticAsset struct {
+	content     []byte
+	contentType string
+	etag        string
+}
+
+type staticAssetManifest map[string]staticAsset
+
+func (s *service) assetFS() fs.FS {
+	if s.staticFS != nil {
+		return s.staticFS
+	}
+	return webAssets
+}
+
+func (s *service) staticManifest() staticAssetManifest {
+	s.staticOnce.Do(func() {
+		s.staticAssets, s.staticErr = loadStaticManifest(s.assetFS())
+	})
+	return s.staticAssets
+}
+
+func loadStaticManifest(root fs.FS) (staticAssetManifest, error) {
+	if root == nil {
+		return nil, nil
+	}
+	web, err := fs.Sub(root, "web")
+	if err != nil {
+		return nil, err
+	}
+	assets := make(staticAssetManifest)
+	err = fs.WalkDir(web, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		content, err := fs.ReadFile(web, name)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(content)
+		assets["/"+name] = staticAsset{
+			content:     content,
+			contentType: staticContentType(name, content),
+			etag:        fmt.Sprintf("\"%x\"", sum[:16]),
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if index, ok := assets["/index.html"]; ok {
+		assets["/"] = index
+	}
+	return assets, nil
+}
+
+func staticContentType(name string, content []byte) string {
+	ext := strings.ToLower(path.Ext(name))
+	switch ext {
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".json":
+		return "application/json; charset=utf-8"
+	}
+	if mediaType := mime.TypeByExtension(ext); mediaType != "" {
+		return mediaType
+	}
+	return http.DetectContentType(content)
+}
+
+func (assets staticAssetManifest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeMethodNotAllowed(w)
+		return
+	}
+	asset, ok := assets[r.URL.Path]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", asset.contentType)
+	w.Header().Set("ETag", asset.etag)
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeContent(w, r, r.URL.Path, time.Time{}, bytes.NewReader(asset.content))
+}
+
 func (s *service) routes() http.Handler {
 	mux := http.NewServeMux()
-	staticFS, err := fs.Sub(webAssets, "web")
-	if err != nil {
-		panic(err)
-	}
-	fileServer := http.FileServer(http.FS(staticFS))
 	mux.HandleFunc("/LICENSE", s.handleLicense)
-	mux.Handle("/", fileServer)
+	mux.Handle("/", s.staticManifest())
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/api/devices", s.handleDevices)
 	if s.hubMode {
@@ -46,8 +141,15 @@ func (s *service) routes() http.Handler {
 	return s.withCORS(mux)
 }
 
+type headResponseWriter struct{ http.ResponseWriter }
+
+func (headResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+
 func (s *service) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w = headResponseWriter{w}
+		}
 		if _, allowed := s.requestAccess(r); !allowed {
 			http.Error(w, "local access only", http.StatusForbidden)
 			return
@@ -59,16 +161,27 @@ func (s *service) withCORS(next http.Handler) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
+		// 在 ServeMux 规范化路径并重定向之前拒绝目录和穿越路径。
+		if !validRequestPath(r.URL.Path) {
+			http.NotFound(w, r)
 			return
 		}
-		if s.hubMode && r.Method == http.MethodHead {
-			r = r.Clone(r.Context())
-			r.Method = http.MethodGet
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/health" || r.URL.Path == "/LICENSE" {
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if s.hubMode && r.Method == http.MethodHead {
+				r = r.Clone(r.Context())
+				r.Method = http.MethodGet
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func validRequestPath(p string) bool {
+	return p == "/" || (strings.HasPrefix(p, "/") && fs.ValidPath(p[1:]) && p != "/.")
 }
 
 // 反向代理或容器端口映射可能让浏览器地址与服务端看到的来源不一致。
@@ -90,7 +203,7 @@ func (s *service) requestAccess(r *http.Request) (local, allowed bool) {
 		// rebinding cannot turn an untrusted hostname into an allowed Host.
 		trustedHost := isLoopbackHost(host) || (host != "" && host == lanHost) ||
 			(lanHost == "" && net.ParseIP(host).IsPrivate())
-		lanAllowed = (remoteIP.IsLoopback() || remoteIP.IsPrivate()) && trustedHost && hubLANRequestAllowed(r)
+		lanAllowed = (remoteIP.IsLoopback() || remoteIP.IsPrivate()) && trustedHost && s.hubLANRequestAllowed(r)
 	}
 	return loopback, err == nil && (loopback || lanAllowed)
 }
@@ -99,15 +212,19 @@ func isLoopbackHost(host string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
-func hubLANRequestAllowed(r *http.Request) bool {
+func (s *service) hubLANRequestAllowed(r *http.Request) bool {
 	path := r.URL.Path
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		switch path {
-		case "/", "/index.html", "/app.js", "/styles.css", "/favicon.svg", "/LICENSE", "/health", "/api/time", "/api/devices":
+		case "/LICENSE", "/health", "/api/time", "/api/devices":
 			return true
 		}
-		return strings.HasPrefix(path, "/api/traffic/") || strings.HasPrefix(path, "/api/settings/")
+		if path == "/api" || strings.HasPrefix(path, "/api/") {
+			return validRequestPath(path) && (strings.HasPrefix(path, "/api/traffic/") || strings.HasPrefix(path, "/api/settings/"))
+		}
+		_, ok := s.staticManifest()[path]
+		return ok
 	case http.MethodPost:
 		return path == "/api/ingest/buckets"
 	default:
@@ -121,7 +238,12 @@ func (s *service) handleLicense(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	content, err := fs.ReadFile(webAssets, "LICENSE")
+	root := s.assetFS()
+	if root == nil {
+		http.Error(w, "license unavailable", http.StatusInternalServerError)
+		return
+	}
+	content, err := fs.ReadFile(root, "LICENSE")
 	if err != nil {
 		http.Error(w, "license unavailable", http.StatusInternalServerError)
 		return

@@ -147,6 +147,7 @@ func connectSyncTestAgent(t *testing.T, agent *service, handler http.Handler) {
 		t.Fatal(err)
 	}
 	t.Logf("loopback listener unavailable, exercising HTTP handlers with an in-process transport: %v", err)
+	agent.uploadURL = "http://127.0.0.1:0"
 	agent.uploadClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		r.RemoteAddr = "127.0.0.1:50000"
 		rec := httptest.NewRecorder()
@@ -448,7 +449,10 @@ func TestHubModeLANSecurity(t *testing.T) {
 		want         int
 	}{
 		{"GET", "/", "", 200},
-		{"HEAD", "/app.js", "", 200},
+		{"HEAD", "/index.html", "", 200},
+		{"GET", "/core/", "", 403},
+		{"GET", "/styles/", "", 403},
+		{"GET", "/nonexistent.js", "", 403},
 		{"GET", "/api/devices", "", 200},
 		{"HEAD", "/api/time", "", 200},
 		{"GET", "/api/time", "", 200},
@@ -472,6 +476,9 @@ func TestHubModeLANSecurity(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		if rec.Code != tc.want {
 			t.Errorf("%s %s: got %d, want %d (%s)", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+		if tc.method == "HEAD" && rec.Body.Len() != 0 {
+			t.Errorf("HEAD %s 返回了 %d 字节正文", tc.path, rec.Body.Len())
 		}
 		if tc.path == "/api/devices" && readSyncResponse[devicesResponse](t, rec).LocalControls {
 			t.Fatal("LAN clients must not see local controls")

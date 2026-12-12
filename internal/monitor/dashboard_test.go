@@ -1,418 +1,20 @@
 package monitor
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/xml"
+	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
-
-func TestEmbeddedDashboardRefreshAndControls(t *testing.T) {
-	content, err := fs.ReadFile(webAssets, "web/index.html")
-	if err != nil {
-		t.Fatalf("read embedded index.html: %v", err)
-	}
-
-	html := string(content)
-	if !strings.Contains(html, `href="/styles.css"`) {
-		t.Fatalf("expected embedded index.html to load external stylesheet")
-	}
-	if !strings.Contains(html, `src="/app.js"`) {
-		t.Fatalf("expected embedded index.html to load external app script")
-	}
-	if !strings.Contains(html, `id="statusBanner"`) || !strings.Contains(html, `id="dashboardShell"`) {
-		t.Fatalf("expected embedded index.html to preserve dashboard shell regions")
-	}
-
-	scriptContent, err := fs.ReadFile(webAssets, "web/app.js")
-	if err != nil {
-		t.Fatalf("read embedded app.js: %v", err)
-	}
-
-	script := string(scriptContent)
-	if !strings.Contains(script, `elements.refreshBtn.addEventListener("click", loadData)`) {
-		t.Fatalf("expected manual refresh handler to remain available")
-	}
-	if !strings.Contains(script, `elements.range.addEventListener("change", () => {`) {
-		t.Fatalf("expected range change handler to exist")
-	}
-	if !strings.Contains(script, "if (Number(elements.range.value) !== -1) updateCustomInputs()") {
-		t.Fatalf("expected preset range change to keep custom inputs in sync")
-	}
-	if !strings.Contains(script, `elements.start.addEventListener("change", () => {`) {
-		t.Fatalf("expected custom start time change handler to exist")
-	}
-	if !strings.Contains(script, `elements.end.addEventListener("change", () => {`) {
-		t.Fatalf("expected custom end time change handler to exist")
-	}
-	if !strings.Contains(script, `elements.range.value = "-1"`) {
-		t.Fatalf("expected manual datetime edits to switch range into custom mode")
-	}
-	if !strings.Contains(script, `elements.start.addEventListener("change", () => {`) || !strings.Contains(script, `loadData()`) {
-		t.Fatalf("expected manual time edits to request fresh data")
-	}
-	for _, marker := range []string{
-		"window.setInterval(refreshVisible, REFRESH_MS)", "document.hidden || state.pending",
-		"document.addEventListener(\"visibilitychange\"", "applyDeviceCatalog(catalog)",
-		"live: live ? 1 : undefined", "离线或休眠", "state.autoSwitch.groupsReady", "elements.settingsUrl.required = !state.hubMode",
-		"dimension: elements.dimension.value, label: focus", "utcOffset:", "state.pages[key]",
-	} {
-		if !strings.Contains(script, marker) {
-			t.Errorf("missing dashboard behavior %q", marker)
-		}
-	}
-	for _, id := range []string{"primarySearch", "detailSearch", "primaryPager", "secondaryPager", "detailPager", "clearScope", "deviceStatus", "lastRefresh"} {
-		if !strings.Contains(html, `id="`+id+`"`) {
-			t.Errorf("missing dashboard control %q", id)
-		}
-	}
-	if !strings.Contains(script, "await loadSettings()") {
-		t.Fatalf("expected initial page boot to load saved mihomo settings before fetching data")
-	}
-	if !strings.Contains(script, "if (state.settingsRequired)") || !strings.Contains(script, "await loadData()") {
-		t.Fatalf("expected initial page boot to gate data loading on saved mihomo settings")
-	}
-	if !strings.Contains(html, `id="settingsPanel"`) || !strings.Contains(html, `id="settingsBtn"`) {
-		t.Fatalf("expected embedded index.html to include mihomo settings entry points")
-	}
-	for _, want := range []string{
-		`id="autoSwitchBtn"`,
-		`id="autoSwitchModal"`,
-		`class="modal-shell hidden"`,
-		`id="autoSwitchPanel"`,
-		`class="panel auto-switch-panel modal-panel"`,
-		`id="autoSwitchCancelBtn"`,
-		`id="autoRestoreEnabled"`,
-		`id="autoRestoreQuietMinutes"`,
-	} {
-		if !strings.Contains(html, want) {
-			t.Fatalf("expected embedded index.html to contain %q", want)
-		}
-	}
-	if !strings.Contains(script, `sendJSON("/api/settings", "PUT", payload)`) {
-		t.Fatalf("expected embedded index.html to save mihomo settings through the settings API")
-	}
-	for _, want := range []string{
-		`elements.autoSwitchBtn.addEventListener("click", openAutoSwitchPanel)`,
-		`elements.autoSwitchCancelBtn.addEventListener("click", closeAutoSwitchPanel)`,
-		`state.autoSwitch.draftTargets = collectAutoSwitchGroupTargets()`,
-		`state.autoSwitch.editedFields.clear()`,
-		`state.autoSwitch.editedFields.add(event.target)`,
-		`syncAutoSwitchForm(state.autoSwitch.editedFields)`,
-		`if (editedFields?.has(field)) return`,
-		`mergeAutoSwitchGroups(groups, state.autoSwitch.draftTargets)`,
-		`if (!state.autoSwitch.groupsReady || elements.autoSwitchSaveBtn.disabled) return`,
-		`state.autoSwitchOpen = false`,
-		`autoRestoreEnabled: document.getElementById("autoRestoreEnabled")`,
-		`autoRestoreQuietMinutes: document.getElementById("autoRestoreQuietMinutes")`,
-	} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("expected embedded app.js to contain %q", want)
-		}
-	}
-	for _, label := range []string{"今天", "昨天", "3 天", "7 天", "15 天", "30 天", "自定义"} {
-		if !strings.Contains(html, label) {
-			t.Fatalf("expected range option %q to exist", label)
-		}
-	}
-	for _, label := range []string{"最近 1 小时", "最近 24 小时"} {
-		if strings.Contains(html, label) {
-			t.Fatalf("expected old range option %q to be removed", label)
-		}
-	}
-}
-
-func TestEmbeddedIndexIncludesDirectTrafficFilterToggle(t *testing.T) {
-	content, err := fs.ReadFile(webAssets, "web/index.html")
-	if err != nil {
-		t.Fatalf("read embedded index.html: %v", err)
-	}
-	html := string(content)
-
-	scriptContent, err := fs.ReadFile(webAssets, "web/app.js")
-	if err != nil {
-		t.Fatalf("read embedded app.js: %v", err)
-	}
-	script := string(scriptContent)
-
-	for _, want := range []string{
-		`id="filterDirectTraffic"`,
-		"过滤 DIRECT 直连流量",
-	} {
-		if !strings.Contains(html, want) {
-			t.Fatalf("expected embedded index.html to contain %q", want)
-		}
-	}
-
-	for _, want := range []string{
-		`filterDirectTraffic: document.getElementById("filterDirectTraffic")`,
-		`elements.filterDirectTraffic.checked = Boolean(state.filterDirectTraffic)`,
-		`fetchJSON("/api/settings")`,
-		`filterDirectTraffic: elements.filterDirectTraffic.checked`,
-	} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("expected embedded app.js to contain %q", want)
-		}
-	}
-}
-
-func TestEmbeddedIndexIncludesGithubAndLicenseFooter(t *testing.T) {
-	content, err := fs.ReadFile(webAssets, "web/index.html")
-	if err != nil {
-		t.Fatalf("read embedded index.html: %v", err)
-	}
-
-	html := string(content)
-	for _, unwanted := range []string{
-		`id="primaryHint"`,
-		`id="secondaryHint"`,
-		`id="detailHint"`,
-		`class="panel-subtitle"`,
-	} {
-		if strings.Contains(html, unwanted) {
-			t.Fatalf("expected embedded index.html to remove verbose helper text marker %q", unwanted)
-		}
-	}
-
-	for _, want := range []string{
-		`id="runtimeSummary"`,
-		`id="selectionPath"`,
-		`id="overviewSection"`,
-		`id="drilldownSection"`,
-		`class="panel card card-count"`,
-		`class="panel card card-upload"`,
-		`class="panel card card-download"`,
-		`class="panel card card-total"`,
-		`id="secondaryTitle"`,
-		`id="detailTitle"`,
-		`<title>Clash Traffic Hub</title>`,
-		`alt="Clash Traffic Hub"`,
-		`href="https://github.com/yuhengqin/clash-traffic-hub"`,
-		`>GitHub<`,
-		`href="/LICENSE"`,
-		`>MIT License<`,
-	} {
-		if !strings.Contains(html, want) {
-			t.Fatalf("expected embedded index.html to contain %q", want)
-		}
-	}
-}
-
-func TestEmbeddedSummaryModeMarkers(t *testing.T) {
-	indexContent, err := fs.ReadFile(webAssets, "web/index.html")
-	if err != nil {
-		t.Fatalf("read embedded index.html: %v", err)
-	}
-	html := string(indexContent)
-
-	scriptContent, err := fs.ReadFile(webAssets, "web/app.js")
-	if err != nil {
-		t.Fatalf("read embedded app.js: %v", err)
-	}
-	script := string(scriptContent)
-
-	styleContent, err := fs.ReadFile(webAssets, "web/styles.css")
-	if err != nil {
-		t.Fatalf("read embedded styles.css: %v", err)
-	}
-	styles := string(styleContent)
-
-	for _, want := range []string{
-		`class="mode-switch"`,
-		`data-mode="summary"`,
-		`id="secondaryChart"`,
-	} {
-		if !strings.Contains(html, want) {
-			t.Fatalf("expected embedded index.html to contain %q", want)
-		}
-	}
-	for _, want := range []string{
-		"MODE_STORAGE_KEY",
-		"function renderSecondaryChart(",
-		"function renderPrimaryChart(",
-		`const summary = state.mode === "summary" ? "1" : ""`,
-	} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("expected embedded app.js to contain %q", want)
-		}
-	}
-	// Switching modes keeps the selected calendar range.
-	syncRangeOptions := extractJSFunction(script, "syncRangeOptions")
-	if !strings.Contains(syncRangeOptions, "updateCustomInputs()") || strings.Contains(syncRangeOptions, "elements.range.value =") {
-		t.Fatalf("expected syncRangeOptions() to refresh custom time inputs after changing the range")
-	}
-	if !strings.Contains(styles, "body.summary-mode") {
-		t.Fatalf("expected embedded styles.css to include summary mode layout rules")
-	}
-}
-
-func extractJSFunction(script, name string) string {
-	start := strings.Index(script, "function "+name+"(")
-	if start < 0 {
-		return ""
-	}
-	next := strings.Index(script[start:], "\nfunction ")
-	if next < 0 {
-		return script[start:]
-	}
-	return script[start : start+next]
-}
-
-func TestEmbeddedTrendChartIncludesAxisAndTooltip(t *testing.T) {
-	indexContent, err := fs.ReadFile(webAssets, "web/index.html")
-	if err != nil {
-		t.Fatalf("read embedded index.html: %v", err)
-	}
-
-	html := string(indexContent)
-	for _, unwanted := range []string{
-		`class="trend-legend"`,
-		`class="trend-legend-item total"`,
-		`class="trend-legend-item upload"`,
-		`class="trend-legend-item download"`,
-	} {
-		if strings.Contains(html, unwanted) {
-			t.Fatalf("expected embedded index.html to remove %q", unwanted)
-		}
-	}
-
-	for _, want := range []string{
-		`id="trendTooltip"`,
-		`id="trendAxis"`,
-	} {
-		if !strings.Contains(html, want) {
-			t.Fatalf("expected embedded index.html to contain %q", want)
-		}
-	}
-	if strings.Contains(html, `class="trend-axis-caption"`) {
-		t.Fatalf("expected embedded index.html to remove the trend axis caption")
-	}
-
-	scriptContent, err := fs.ReadFile(webAssets, "web/app.js")
-	if err != nil {
-		t.Fatalf("read embedded app.js: %v", err)
-	}
-
-	script := string(scriptContent)
-	for _, want := range []string{
-		`trendTooltip: document.getElementById("trendTooltip")`,
-		`trendAxis: document.getElementById("trendAxis")`,
-		"function formatTrendAxisTick(",
-		"function getTrendTickIndexes(",
-		"function updateTrendAxisLabels(points) {",
-		"function showTrendTooltip(event) {",
-		"function hideTrendTooltip() {",
-		"elements.trendAxis.innerHTML =",
-		"updateTrendAxisLabels(points)",
-		`elements.trendCanvas.addEventListener("mousemove", showTrendTooltip)`,
-		`elements.trendCanvas.addEventListener("mouseleave", hideTrendTooltip)`,
-	} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("expected embedded app.js to contain %q", want)
-		}
-	}
-
-	styleContent, err := fs.ReadFile(webAssets, "web/styles.css")
-	if err != nil {
-		t.Fatalf("read embedded styles.css: %v", err)
-	}
-
-	styles := string(styleContent)
-	for _, want := range []string{
-		".trend-chart-shell",
-		"grid-template-rows: minmax(0, 1fr) auto;",
-		".trend-tooltip",
-		"position: fixed;",
-		".trend-tooltip-time",
-		".trend-tooltip-metric",
-		".trend-axis",
-		".trend-axis span",
-	} {
-		if !strings.Contains(styles, want) {
-			t.Fatalf("expected embedded styles.css to contain %q", want)
-		}
-	}
-}
-
-func TestEmbeddedAppScriptIncludesContextualDashboardLabels(t *testing.T) {
-	content, err := fs.ReadFile(webAssets, "web/app.js")
-	if err != nil {
-		t.Fatalf("read embedded app.js: %v", err)
-	}
-
-	script := string(content)
-	for _, want := range []string{
-		"function syncContextSummary()",
-		"const autoSwitchStatusLabels = {",
-		`restored: "已恢复原节点"`,
-		`restore_skipped: "恢复已取消"`,
-		`restore_error: "恢复失败"`,
-		`${primary} 访问的主机`,
-		`${primary} 的访问设备`,
-		`${primary} 命中的目标主机`,
-		`selectionPath: document.getElementById("selectionPath")`,
-		`secondaryTitle: document.getElementById("secondaryTitle")`,
-		`detailTitle: document.getElementById("detailTitle")`,
-		`elements.selectionPath.textContent =`,
-		`elements.secondaryTitle.textContent =`,
-		`elements.secondaryTitle.title =`,
-		`elements.detailTitle.textContent =`,
-		`elements.detailTitle.title =`,
-		"function applyAutoSwitchDefaults()",
-		"function applyAutoRestoreDefaults()",
-		"currentThreshold === 500",
-		`elements.autoSwitchThreshold.value = "100"`,
-		`elements.autoSwitchCooldown.value = "10"`,
-		`elements.autoRestoreQuietMinutes.value = "5"`,
-		`elements.autoSwitchEnabled.addEventListener("change", () => {`,
-		`elements.autoRestoreEnabled.addEventListener("change", () => {`,
-	} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("expected embedded app.js to contain %q", want)
-		}
-	}
-}
-
-func TestEmbeddedStylesConstrainDashboardHeight(t *testing.T) {
-	content, err := fs.ReadFile(webAssets, "web/styles.css")
-	if err != nil {
-		t.Fatalf("read embedded styles.css: %v", err)
-	}
-
-	styles := string(content)
-	for _, want := range []string{
-		"--overview-panel-height:",
-		"clamp(228px, 29vh, 244px);",
-		"height: var(--overview-panel-height);",
-		"grid-template-areas:",
-		`"count total"`,
-		`"upload download"`,
-		".card-upload",
-		"grid-area: upload;",
-		".card-download",
-		"grid-area: download;",
-		".dashboard .panel-title",
-		".secondary-panel .panel-head",
-		"grid-template-columns: minmax(0, 1fr) auto;",
-		"overflow-wrap: anywhere;",
-		"-webkit-line-clamp: 2;",
-		".secondary-table {",
-		"table-layout: fixed;",
-		".ranking-title .mono",
-		"flex: 1 1 auto;",
-		".ranking-total",
-		"flex: 0 0 auto;",
-		".ranking-list",
-		".detail-table-wrap",
-		".detail-cards-shell",
-		"overflow: auto",
-	} {
-		if !strings.Contains(styles, want) {
-			t.Fatalf("expected embedded styles.css to contain %q", want)
-		}
-	}
-}
 
 func TestRoutesServeLicense(t *testing.T) {
 	svc := newTestService(t)
@@ -438,34 +40,296 @@ func TestRoutesServeLicense(t *testing.T) {
 	}
 }
 
-func TestRoutesServeEmbeddedStaticAssets(t *testing.T) {
-	svc := newTestService(t)
-
-	tests := []struct {
-		path        string
-		contentType string
-		bodyNeedle  string
-	}{
-		{path: "/styles.css", contentType: "text/css", bodyNeedle: ":root"},
-		{path: "/app.js", contentType: "javascript", bodyNeedle: "loadSettings"},
+func dashboardRequest(h http.Handler, method, target string, lan bool, ifNoneMatch string) *httptest.ResponseRecorder {
+	req := localTestRequest(method, target, nil)
+	if lan {
+		req.Host = "192.168.0.105:18080"
+		req.RemoteAddr = "192.168.0.50:54321"
 	}
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
 
-	for _, tc := range tests {
-		t.Run(tc.path, func(t *testing.T) {
-			req := localTestRequest(http.MethodGet, tc.path, nil)
-			rec := httptest.NewRecorder()
+func checkStaticResponse(t *testing.T, rec *httptest.ResponseRecorder, status int, body []byte) string {
+	t.Helper()
+	if rec.Code != status || !bytes.Equal(rec.Body.Bytes(), body) {
+		t.Fatalf("HTTP %d，正文 %d 字节；期望 HTTP %d 且正文与预期的 %d 字节相同", rec.Code, rec.Body.Len(), status, len(body))
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" || rec.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("缓存响应头不正确: %v", rec.Header())
+	}
+	return etag
+}
 
-			svc.routes().ServeHTTP(rec, req)
-
-			if rec.Code != http.StatusOK {
-				t.Fatalf("unexpected status: %d body=%s", rec.Code, rec.Body.String())
+// 使用宽松的标记解析读取属性，允许模块、多个样式表和相对 URL。
+func dashboardReferences(t *testing.T, html []byte) map[string]string {
+	t.Helper()
+	references := make(map[string]string)
+	decoder := xml.NewDecoder(bytes.NewReader(html))
+	decoder.Strict = false
+	decoder.Entity = xml.HTMLEntity
+	base := url.URL{Scheme: "http", Host: "localhost", Path: "/"}
+	for {
+		token, err := decoder.RawToken()
+		if err == io.EOF {
+			return references
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		tag, ok := token.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		attrs := make(map[string]string)
+		for _, attr := range tag.Attr {
+			attrs[strings.ToLower(attr.Name.Local)] = attr.Value
+		}
+		var ref, wantType string
+		switch strings.ToLower(tag.Name.Local) {
+		case "link":
+			if !slices.Contains(strings.Fields(strings.ToLower(attrs["rel"])), "stylesheet") {
+				continue
 			}
-			if contentType := rec.Header().Get("Content-Type"); !strings.Contains(contentType, tc.contentType) {
-				t.Fatalf("expected %s content type for %s, got %q", tc.contentType, tc.path, contentType)
+			ref, wantType = attrs["href"], "text/css; charset=utf-8"
+		case "script":
+			if _, external := attrs["src"]; !external {
+				continue
 			}
-			if !strings.Contains(rec.Body.String(), tc.bodyNeedle) {
-				t.Fatalf("expected %s response to contain %q", tc.path, tc.bodyNeedle)
+			ref, wantType = attrs["src"], "text/javascript; charset=utf-8"
+		default:
+			continue
+		}
+		target, err := base.Parse(ref)
+		if ref == "" || err != nil {
+			t.Fatalf("无效资源引用 %q: %v", ref, err)
+		}
+		if target.Scheme == base.Scheme && target.Host == base.Host {
+			references[target.RequestURI()] = wantType
+		}
+	}
+}
+
+func TestDashboardEntryPoint(t *testing.T) {
+	h := (&service{}).routes()
+	index, err := fs.ReadFile(webAssets, "web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := dashboardRequest(h, "GET", "/", false, "")
+	tag := checkStaticResponse(t, page, 200, index)
+	if got := checkStaticResponse(t, dashboardRequest(h, "GET", "/index.html", false, ""), 200, index); got != tag {
+		t.Fatalf("首页别名 ETag %s，期望 %s", got, tag)
+	}
+	for _, want := range []string{
+		`<title>Clash Traffic Hub</title>`, "Clash Traffic Hub v2.7.1",
+		`href="https://github.com/yuhengqin/clash-traffic-hub"`, `href="/LICENSE"`,
+	} {
+		if !strings.Contains(page.Body.String(), want) {
+			t.Errorf("首页缺少 %q", want)
+		}
+	}
+	types := make(map[string]bool)
+	for target, wantType := range dashboardReferences(t, page.Body.Bytes()) {
+		t.Run(target, func(t *testing.T) {
+			u, err := url.ParseRequestURI(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := fs.ReadFile(webAssets, "web"+u.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := dashboardRequest(h, "GET", target, false, "")
+			checkStaticResponse(t, rec, 200, body)
+			if got := rec.Header().Get("Content-Type"); got != wantType {
+				t.Errorf("Content-Type = %q，期望 %q", got, wantType)
+			}
+			types[wantType] = true
+		})
+	}
+	if !types["text/css; charset=utf-8"] || !types["text/javascript; charset=utf-8"] {
+		t.Error("首页必须引用本地样式表和脚本")
+	}
+}
+
+func TestDashboardAssetRoutes(t *testing.T) {
+	t.Setenv("TRAFFIC_MONITOR_LAN_HOST", "192.168.0.105")
+	h := (&service{hubMode: true}).routes()
+	var total int
+	missing := []string{"/styles/", "/core/", "/nonexistent.js", "/core/../index.html", "/api/traffic/%2e%2e/settings", "//index.html"}
+	checkFile := func(target string, body []byte) {
+		t.Run(target, func(t *testing.T) {
+			for _, lan := range []bool{false, true} {
+				get := dashboardRequest(h, "GET", target, lan, "")
+				tag := checkStaticResponse(t, get, 200, body)
+				head := dashboardRequest(h, "HEAD", target, lan, "")
+				if got := checkStaticResponse(t, head, 200, nil); got != tag {
+					t.Errorf("HEAD ETag = %q，GET ETag = %q", got, tag)
+				}
+				if got := head.Header().Get("Content-Type"); got == "" || got != get.Header().Get("Content-Type") {
+					t.Errorf("HEAD 与 GET 类型不一致: %v / %v", head.Header(), get.Header())
+				}
 			}
 		})
+	}
+	err := fs.WalkDir(webAssets, "web", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || name == "web" {
+			return err
+		}
+		u := url.URL{Path: strings.TrimPrefix(name, "web")}
+		target := u.EscapedPath()
+		if entry.IsDir() {
+			missing = append(missing, target, target+"/")
+			return nil
+		}
+		body, err := fs.ReadFile(webAssets, name)
+		if err != nil {
+			return err
+		}
+		total += len(body)
+		checkFile(target, body)
+		if target == "/index.html" {
+			checkFile("/", body)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total > 300*1024 {
+		t.Errorf("web/ 共 %d 字节，超过 300 KiB", total)
+	}
+	for _, target := range missing {
+		for _, method := range []string{"GET", "HEAD"} {
+			for lan, want := range map[bool]int{false: 404, true: 403} {
+				if rec := dashboardRequest(h, method, target, lan, ""); rec.Code != want {
+					t.Errorf("%s %s LAN=%t: HTTP %d，期望 %d", method, target, lan, rec.Code, want)
+				}
+			}
+		}
+	}
+	for _, method := range []string{"POST", "PUT", "DELETE", "OPTIONS"} {
+		for lan, want := range map[bool]int{false: 405, true: 403} {
+			if rec := dashboardRequest(h, method, "/", lan, ""); rec.Code != want {
+				t.Errorf("%s / LAN=%t: HTTP %d，期望 %d", method, lan, rec.Code, want)
+			}
+		}
+	}
+}
+
+func TestDashboardCacheAcrossUpgrade(t *testing.T) {
+	t.Setenv("TRAFFIC_MONITOR_LAN_HOST", "192.168.0.105")
+	index := []byte(`<link href="./styles/base.css" rel="stylesheet"><script type="module" src="./features/chart.mjs"></script>`)
+	module := "/features/chart.mjs"
+	stylesheet := "/styles/base.css"
+	style := []byte("body { color: black }")
+	version := func(js string) fstest.MapFS {
+		return fstest.MapFS{
+			"web/index.html":   {Data: index},
+			"web" + module:     {Data: []byte(js)},
+			"web" + stylesheet: {Data: style},
+		}
+	}
+	const oldJS = "export const version = 1"
+	const newJS = "export const version = 2"
+	files := version(oldJS)
+	before := (&service{hubMode: true, staticFS: files}).routes()
+	// 路由建成后替换源文件，以确认 ETag 和正文均为启动时的快照。
+	files["web"+module] = &fstest.MapFile{Data: []byte(newJS)}
+	page := dashboardRequest(before, "GET", "/", true, "")
+	pageTag := checkStaticResponse(t, page, 200, index)
+	jsTag := checkStaticResponse(t, dashboardRequest(before, "GET", module, true, ""), 200, []byte(oldJS))
+	styleTag := checkStaticResponse(t, dashboardRequest(before, "GET", stylesheet, true, ""), 200, style)
+	sum := sha256.Sum256([]byte(oldJS))
+	if want := fmt.Sprintf("\"%x\"", sum[:16]); jsTag != want {
+		t.Fatalf("ETag = %q，期望 %q", jsTag, want)
+	}
+	for _, validator := range []string{jsTag, "W/" + jsTag, `"another", W/` + jsTag + `, "last"`, "*"} {
+		for _, method := range []string{"GET", "HEAD"} {
+			rec := dashboardRequest(before, method, module, true, validator)
+			if tag := checkStaticResponse(t, rec, 304, nil); tag != jsTag {
+				t.Errorf("%s If-None-Match=%q 返回 ETag %q", method, validator, tag)
+			}
+		}
+	}
+
+	after := (&service{hubMode: true, staticFS: version(newJS)}).routes()
+	// 刷新已打开的页面。首页未变，浏览器复用其正文并分别验证它引用的资源。
+	refresh := dashboardRequest(after, "GET", "/", true, pageTag)
+	if tag := checkStaticResponse(t, refresh, 304, nil); tag != pageTag {
+		t.Fatalf("未改变的首页返回了新的 ETag %q", tag)
+	}
+	refs := dashboardReferences(t, page.Body.Bytes())
+	if len(refs) != 2 || refs[module] == "" || refs[stylesheet] == "" {
+		t.Fatalf("页面引用不匹配: %v", refs)
+	}
+	for target, contentType := range refs {
+		if target == stylesheet {
+			rec := dashboardRequest(after, "GET", target, true, styleTag)
+			if tag := checkStaticResponse(t, rec, 304, nil); tag != styleTag {
+				t.Errorf("未改变的样式表返回了新的 ETag %q", tag)
+			}
+			continue
+		}
+		rec := dashboardRequest(after, "GET", target, true, jsTag)
+		newTag := checkStaticResponse(t, rec, 200, []byte(newJS))
+		if newTag == jsTag || rec.Header().Get("Content-Type") != contentType {
+			t.Errorf("升级后的模块响应头不正确: %v", rec.Header())
+		}
+	}
+}
+
+func TestDashboardAssetContentTypes(t *testing.T) {
+	files := fstest.MapFS{}
+	wantTypes := map[string]string{
+		"index.html":        "text/html; charset=utf-8",
+		"core/state.js":     "text/javascript; charset=utf-8",
+		"features/view.mjs": "text/javascript; charset=utf-8",
+		"styles/base.css":   "text/css; charset=utf-8",
+		"icon.svg":          "image/svg+xml",
+		"data.json":         "application/json; charset=utf-8",
+		"photo.png":         "image/png",
+		"untyped":           "text/plain; charset=utf-8",
+	}
+	for name := range wantTypes {
+		files["web/"+name] = &fstest.MapFile{Data: []byte("sample")}
+	}
+	h := (&service{staticFS: files}).routes()
+	for name, want := range wantTypes {
+		rec := dashboardRequest(h, "GET", "/"+name, false, "")
+		checkStaticResponse(t, rec, 200, files["web/"+name].Data)
+		if got := rec.Header().Get("Content-Type"); got != want {
+			t.Errorf("%s Content-Type = %q，期望 %q", name, got, want)
+		}
+	}
+}
+
+func TestHubLANManifestWithoutRoutes(t *testing.T) {
+	t.Setenv("TRAFFIC_MONITOR_LAN_HOST", "192.168.0.105")
+	s := &service{hubMode: true, staticFS: fstest.MapFS{
+		"web/components/table.js":    {Data: []byte("export default 1")},
+		"web/api/settings":           {},
+		"web/api/auto-switch/groups": {},
+	}}
+	h := s.withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for target, want := range map[string]int{
+		"/components/table.js": 204, "/components/": 403, "/app.js": 403,
+		"/api/settings": 403, "/api/auto-switch/groups": 403,
+	} {
+		if rec := dashboardRequest(h, "GET", target, true, ""); rec.Code != want {
+			t.Errorf("GET %s: HTTP %d，期望 %d", target, rec.Code, want)
+		}
+	}
+	manifest, err := loadStaticManifest(nil)
+	if err != nil || len(manifest) != 0 {
+		t.Fatalf("未提供文件系统时清单应为空: %d 个资源，err=%v", len(manifest), err)
 	}
 }

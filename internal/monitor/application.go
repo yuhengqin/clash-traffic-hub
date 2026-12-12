@@ -22,6 +22,10 @@ import (
 var collectorShutdownTimeout = 5 * time.Second
 
 type service struct {
+	staticFS             fs.FS
+	staticOnce           sync.Once
+	staticAssets         staticAssetManifest
+	staticErr            error
 	controlMu            sync.Mutex // 串行化控制器切换、配置写入与已完成采样的应用。
 	controllerGeneration uint64
 	windowStart          int64
@@ -140,11 +144,6 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	}
 	syncVer = maxInt64(syncVer, cursor)
 
-	listener, err := net.Listen("tcp", cfg.ListenAddr)
-	if err != nil {
-		return closeDBOnError(fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err))
-	}
-
 	svc := &service{
 		deviceID:               cfg.DeviceID,
 		sampled:                make(chan struct{}, 1),
@@ -169,10 +168,18 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	if svc.hubMode {
 		svc.summaryWake = make(chan struct{}, 1)
 	}
+	handler := svc.routes()
+	if svc.staticErr != nil {
+		return closeDBOnError(fmt.Errorf("加载看板静态资源: %w", svc.staticErr))
+	}
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return closeDBOnError(fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err))
+	}
 	app.svc = svc
 	app.listener = listener
 	app.server = &http.Server{
-		Handler:           svc.routes(),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return app.ctx },
 	}
