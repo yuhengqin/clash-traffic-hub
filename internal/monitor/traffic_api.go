@@ -211,7 +211,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM minutes; DELETE FROM idle_uploads; DELETE FROM observations;
+	if _, err := tx.Exec(`DELETE FROM minutes; DELETE FROM meter_minutes; DELETE FROM idle_uploads; DELETE FROM observations;
  DELETE FROM rollups; DELETE FROM receipts; DELETE FROM agent_minutes; DELETE FROM retired;
  DELETE FROM paths; DELETE FROM labels;
  UPDATE devices SET last_upload_at=0, last_bucket_end=0;
@@ -227,6 +227,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	// 保留连接基线和单调递增的同步版本，清除前在途的确认不会跳过新分钟。
 	clear(s.aggregateBuffer)
 	clear(s.observed)
+	clear(s.meters)
 	s.reads.invalidate(0)
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

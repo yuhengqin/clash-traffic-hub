@@ -36,6 +36,10 @@ func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
 
+	return s.addToAggregateBufferLocked(logs, nowMS)
+}
+
+func (s *service) addToAggregateBufferLocked(logs []trafficLog, nowMS int64) error {
 	bucketStart := (nowMS / 60000) * 60000 // 1分钟桶
 	bucketEnd := bucketStart + 60000
 	defer s.reads.invalidate(bucketStart / hourMS * hourMS)
@@ -122,7 +126,14 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 			earliest = min(earliest, start)
 		}
 	}
-	if len(keys) == 0 && len(idle) == 0 {
+	var meters []int64
+	for start := range s.meters {
+		if shouldFlush(&aggregatedEntry{BucketStart: start, BucketEnd: start + minuteMS}) {
+			meters = append(meters, start)
+			earliest = min(earliest, start)
+		}
+	}
+	if len(keys) == 0 && len(idle) == 0 && len(meters) == 0 {
 		return nil
 	}
 	// 按主机顺序写入，后续同一批主机再出现时也能顺序访问路径、分钟和汇总。
@@ -165,11 +176,20 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 			version += n
 		}
 	}
+	for _, start := range meters {
+		version++
+		if err := storeMeter(tx, deviceID, start, 0, version, s.uploadURL != "", s.meters[start]); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 
 	s.syncVer = version
+	for _, at := range meters {
+		delete(s.meters, at)
+	}
 	s.reads.invalidate(earliest / hourMS * hourMS)
 	for _, start := range idle {
 		delete(s.observed, start)

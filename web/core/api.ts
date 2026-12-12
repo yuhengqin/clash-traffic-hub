@@ -89,7 +89,7 @@ export function createApiClient(getDeviceSource: () => string) {
   const switchPath = "auto-switch/settings"
 
   return {
-    abort,
+    abort, read, write,
     fetchCatalog: (live = false) => read<Catalog>("catalog", "devices", { live: live ? 1 : undefined }),
     fetchUsage: (period: string) => read<Usage | null>("usage", "traffic/plan", { period }),
     fetchAggregate: (params: Params) => read<Ranking[]>("ranking", "traffic/aggregate", params),

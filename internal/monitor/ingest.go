@@ -98,6 +98,13 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 		}
 		earliest = min(earliest, slot.start)
 		if b.ObservedOnly {
+			if b.Meter != nil {
+				if err := storeMeter(tx, payload.DeviceID, slot.start, slot.id, 0, false, *b.Meter); err != nil {
+					return 0, err
+				}
+				// 对账比连接明细保留得久。重建 Hub 时仅有对账不能证明该分钟的排行已同步。
+				continue
+			}
 			if err := w.Observe(payload.DeviceID, slot.start); err != nil {
 				return 0, err
 			}

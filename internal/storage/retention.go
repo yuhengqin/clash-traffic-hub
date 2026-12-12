@@ -23,6 +23,9 @@ func Expire(tx *sql.Tx, l Limits, protect bool) error {
 	if _, err := tx.Exec("DELETE FROM minutes WHERE bucket_start<? AND ((NOT ? AND needs_ack=0) OR "+confirmed+")", l.Minute, protect, CursorPrefix); err != nil {
 		return err
 	}
+	if _, err := tx.Exec("DELETE FROM meter_minutes WHERE bucket_start<? AND ((NOT ? AND needs_ack=0) OR "+confirmed+")", l.Day, protect, CursorPrefix); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM idle_uploads WHERE bucket_start<? AND "+confirmed, l.Minute, CursorPrefix); err != nil {
 		return err
 	}
