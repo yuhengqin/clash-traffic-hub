@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"traffic-monitor/internal/replication"
-	"traffic-monitor/internal/storage"
 )
 
 func (s *service) handleIngestBuckets(w http.ResponseWriter, r *http.Request) {
@@ -166,34 +165,18 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 	`, payload.DeviceID, displayName, nowMS, lastUploadAt, payload.ClockOffsetMS, lastBucketEnd, payload.HeartbeatMS); err != nil {
 		return err
 	}
-	// 连续补传时使受影响的日汇总失效，查询会回退到分钟表，避免每批重写整天。
-	if payload.More {
-		for day := range days {
-			if _, err := tx.ExecContext(ctx, "DELETE FROM traffic_summary WHERE device_id=? AND bucket_start=?", payload.DeviceID, day); err != nil {
-				return err
-			}
-		}
-	} else {
-		for day := range s.pendingDays[payload.DeviceID] {
-			days[day] = struct{}{}
-		}
-		if err := storage.RebuildSummaryDays(ctx, tx, payload.DeviceID, days); err != nil {
+	// 同一事务写入明细并移除过期汇总，查询可立即用分钟记录补齐缺口。
+	for day := range days {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM traffic_summary WHERE device_id=? AND bucket_start=?", payload.DeviceID, day); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if !payload.More {
-		delete(s.pendingDays, payload.DeviceID)
-	} else if len(days) > 0 {
-		if s.pendingDays == nil {
-			s.pendingDays = make(map[string]map[int64]struct{})
-		}
-		for day := range s.pendingDays[payload.DeviceID] {
-			days[day] = struct{}{}
-		}
-		s.pendingDays[payload.DeviceID] = days
+	// 末批可能只有当日记录或重试，前面批次仍可能留下历史缺口。
+	if !payload.More && len(payload.Buckets) > 0 {
+		s.requestSummary()
 	}
 	return nil
 }

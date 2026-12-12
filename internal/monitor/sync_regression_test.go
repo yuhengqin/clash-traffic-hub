@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"traffic-monitor/internal/replication"
+	"traffic-monitor/internal/storage"
 )
 
 func mustOK(t *testing.T, err error) {
@@ -222,10 +223,22 @@ func TestFirstBindingWithPartialHubAndExactBatches(t *testing.T) {
 	mustOK(t, err)
 	connectSyncTestAgent(t, a, h.routes())
 	mustOK(t, a.syncOnce(ctx))
-	var days, total int
-	mustOK(t, h.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&days, &total))
-	if days != 2 || total != 2*replication.BatchSize {
-		t.Fatalf("days=%d total=%d", days, total)
+	for completed := 0; completed <= 2; completed++ {
+		var days, total int
+		mustOK(t, h.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&days, &total))
+		if days != completed || total != completed*replication.BatchSize {
+			t.Fatalf("after %d background steps: days=%d total=%d", completed, days, total)
+		}
+		rows, err := h.querySummaryAggregate("device", now.UnixMilli()-2*summaryBucketSize, now.UnixMilli()-1, true, "mac")
+		mustOK(t, err)
+		if len(rows) != 1 || rows[0].Upload != 2*replication.BatchSize {
+			t.Fatalf("after %d background steps: %+v", completed, rows)
+		}
+		more, err := storage.BackfillOneDay(ctx, h.db, now.UnixMilli())
+		mustOK(t, err)
+		if more != (completed < 2) {
+			t.Fatalf("backfill result %v after %d steps", more, completed)
+		}
 	}
 }
 
@@ -322,5 +335,36 @@ func TestLegacyReplayKeepsMergedRuleAndTotal(t *testing.T) {
 	mustOK(t, fresh.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&total))
 	if total != 110 {
 		t.Fatalf("fresh total=%d", total)
+	}
+}
+
+func TestHubResumesInterruptedRollupOnStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.db")
+	cfg := config{HubMode: true, DeviceID: "hub", ListenAddr: "127.0.0.1:0"}
+	now := time.Now().UTC().Truncate(24 * time.Hour)
+	db, err := storage.OpenHub(path, cfg.DeviceID)
+	mustOK(t, err)
+	h := newTestServiceOnDB(db)
+	h.deviceID, h.hubMode = "hub", true
+	for i := 1; i <= 2; i++ {
+		bucket := syncTestBucket(now.UnixMilli()-int64(i)*summaryBucketSize, 15)
+		mustOK(t, h.ingestBuckets(context.Background(), replication.Batch{DeviceID: "mac", More: true, Buckets: []replication.Bucket{bucket}}, now.UnixMilli()))
+	}
+	mustOK(t, db.Close())
+	app, err := newApplication(cfg, path)
+	mustOK(t, err)
+	app.start()
+	defer func() { mustOK(t, app.shutdown()) }()
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		var n, total int
+		mustOK(t, app.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&n, &total))
+		if n == 2 && total == 30 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("on restart: days=%d bytes=%d", n, total)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

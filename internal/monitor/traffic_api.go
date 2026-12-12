@@ -293,7 +293,6 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.aggregateBuffer = make(map[bucketKey]*aggregatedEntry)
-	clear(s.pendingDays)
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

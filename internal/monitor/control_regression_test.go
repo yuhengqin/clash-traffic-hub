@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"traffic-monitor/internal/replication"
+	"traffic-monitor/internal/storage"
 )
 
 func TestCollectorAndControlLifecycle(t *testing.T) {
@@ -125,6 +126,7 @@ func TestCollectorAndControlLifecycle(t *testing.T) {
 		if len(sum) != 2 || len(det) != 2 || sum[0] != det[0] || sum[1] != det[1] {
 			t.Fatalf("detail=%+v summary=%+v", det, sum)
 		}
+		must(storage.BackfillSummary(h.db, now.UnixMilli()))
 		_, err = h.db.Exec("DELETE FROM traffic_aggregated")
 		must(err)
 		if _, err = h.querySummaryProxyStats("sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1); err == nil {

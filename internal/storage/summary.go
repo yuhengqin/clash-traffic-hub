@@ -68,7 +68,7 @@ func RebuildSummaryDays(ctx context.Context, tx *sql.Tx, deviceID string, days m
 // Each recursive step seeks to the next device or the next day with traffic
 // using the device/bucket index. Already summarized minutes are never scanned
 // to find where detail fallback needs to start.
-const firstUncoveredDay = `
+const uncoveredDays = `
 	WITH RECURSIVE aggregate_devices(device_id) AS (
 		SELECT CASE WHEN :device <> '' THEN :device ELSE (SELECT MIN(device_id) FROM traffic_aggregated) END
 		UNION ALL
@@ -91,7 +91,7 @@ const firstUncoveredDay = `
 		)
 		FROM aggregate_days AS d WHERE d.day_start IS NOT NULL AND d.day_start < :through
 	)
-	SELECT MIN(day_start) FROM aggregate_days AS d
+	SELECT d.device_id, d.day_start FROM aggregate_days AS d
 	WHERE d.day_start IS NOT NULL AND NOT EXISTS (
 		SELECT 1 FROM traffic_summary AS covered
 		WHERE covered.device_id = d.device_id AND covered.bucket_start = d.day_start
@@ -104,7 +104,35 @@ func SummaryScanStart(db *sql.DB, start, end int64, device string) (sql.NullInt6
 	var firstDay sql.NullInt64
 	// Include the bucket overlapping start, even if it began on the previous day.
 	from := max(int64(0), start-minuteMS+1)
-	err := db.QueryRow(firstUncoveredDay,
+	err := db.QueryRow("SELECT MIN(day_start) FROM ("+uncoveredDays+")",
 		sql.Named("device", device), sql.Named("from", from), sql.Named("through", end)).Scan(&firstDay)
 	return firstDay, err
+}
+
+// BackfillOneDay uses the same coverage marker as the read path, so pending
+// work survives shutdown without a separate queue or progress cursor.
+func BackfillOneDay(ctx context.Context, db *sql.DB, beforeMS int64) (bool, error) {
+	end := beforeMS / summaryBucketSize * summaryBucketSize
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var device string
+	var day int64
+	err = tx.QueryRowContext(ctx, uncoveredDays+" ORDER BY day_start, device_id LIMIT 1",
+		sql.Named("device", ""), sql.Named("from", 0), sql.Named("through", end-1)).Scan(&device, &day)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := RebuildSummaryDays(ctx, tx, device, map[int64]struct{}{day: {}}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }

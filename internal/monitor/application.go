@@ -35,11 +35,11 @@ type service struct {
 	uploadURL              string
 	uploadInterval         time.Duration
 	uploadClient           *http.Client
-	clockOffsetMS          int64                         // owned by the uploader
-	lastLoggedShiftMS      int64                         // owned by the uploader
-	pendingDays            map[string]map[int64]struct{} // 仅在 trafficMu 内修改，重启时通过分钟表补建。
-	trafficMu              sync.RWMutex                  // protects buffer-to-database transfers and summary reads
-	syncVer                int64                         // protected by trafficMu
+	clockOffsetMS          int64 // owned by the uploader
+	lastLoggedShiftMS      int64 // owned by the uploader
+	summaryWake            chan struct{}
+	trafficMu              sync.RWMutex // protects buffer-to-database transfers and summary reads
+	syncVer                int64        // protected by trafficMu
 	db                     *sql.DB
 	client                 *http.Client
 	now                    func() time.Time
@@ -76,6 +76,7 @@ type application struct {
 	cancel        context.CancelFunc
 	collectorDone chan struct{}
 	uploaderDone  chan struct{}
+	summaryDone   chan struct{}
 	serverErr     chan error
 	shutdownOnce  sync.Once
 	shutdownErr   error
@@ -98,7 +99,11 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		return nil, errors.New("TRAFFIC_MONITOR_DEVICE_ID cannot be all")
 	}
 	cfg.UploadInterval = uploadIntervalOrDefault(cfg.UploadInterval)
-	db, err := openDatabaseForDevice(dbPath, cfg.DeviceID)
+	open := storage.Open
+	if cfg.HubMode {
+		open = storage.OpenHub
+	}
+	db, err := open(dbPath, cfg.DeviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +165,9 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		hostMinuteWindows:      make(map[string]*hostTrafficWindow),
 	}
 
+	if svc.hubMode {
+		svc.summaryWake = make(chan struct{}, 1)
+	}
 	app.svc = svc
 	app.listener = listener
 	app.server = &http.Server{
@@ -173,6 +181,13 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 }
 
 func (a *application) start() {
+	if a.svc.hubMode {
+		a.summaryDone = make(chan struct{})
+		go func() {
+			defer close(a.summaryDone)
+			a.svc.runSummaryWorker(a.ctx)
+		}()
+	}
 	collectorDone := a.collectorDone
 	go func() {
 		defer close(collectorDone)
@@ -226,7 +241,7 @@ func (a *application) shutdownApplication() error {
 	for _, worker := range []struct {
 		name string
 		done <-chan struct{}
-	}{{"collector", a.collectorDone}, {"uploader", a.uploaderDone}} {
+	}{{"collector", a.collectorDone}, {"uploader", a.uploaderDone}, {"summary", a.summaryDone}} {
 		if worker.done == nil {
 			continue
 		}
@@ -258,9 +273,11 @@ func (a *application) shutdownApplication() error {
 	if flushErr != nil {
 		errs = append(errs, fmt.Errorf("flush aggregate buffer: %w", flushErr))
 	}
-	if err := storage.BackfillSummary(a.db, time.Now().UnixMilli()); err != nil {
-		log.Printf("build traffic summary on shutdown: %v", err)
-		errs = append(errs, fmt.Errorf("build traffic summary: %w", err))
+	if !a.svc.hubMode {
+		if err := storage.BackfillSummary(a.db, time.Now().UnixMilli()); err != nil {
+			log.Printf("build traffic summary on shutdown: %v", err)
+			errs = append(errs, fmt.Errorf("build traffic summary: %w", err))
+		}
 	}
 	if err := a.db.Close(); err != nil {
 		log.Printf("close database on shutdown: %v", err)

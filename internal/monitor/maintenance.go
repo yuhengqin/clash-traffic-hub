@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"log"
 	"time"
 
@@ -10,9 +11,14 @@ import (
 func (s *service) maintainTraffic(now time.Time) {
 	nowMS := now.UnixMilli()
 	if now.Sub(s.lastSummaryBuild) >= summaryBuildInterval {
-		s.trafficMu.Lock()
-		err := storage.BackfillSummary(s.db, nowMS)
-		s.trafficMu.Unlock()
+		var err error
+		if s.summaryWake != nil {
+			s.requestSummary()
+		} else {
+			s.trafficMu.Lock()
+			err = storage.BackfillSummary(s.db, nowMS)
+			s.trafficMu.Unlock()
+		}
 		if err != nil {
 			log.Printf("build traffic summary: %v", err)
 		} else {
@@ -99,4 +105,35 @@ func (s *service) expireTraffic(nowMS int64) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// A single wakeup covers all committed gaps, including an interrupted upload.
+func (s *service) requestSummary() {
+	select {
+	case s.summaryWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *service) runSummaryWorker(ctx context.Context) {
+	s.requestSummary()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.summaryWake:
+		}
+		for ctx.Err() == nil {
+			// Let reads and other uploads proceed between days.
+			s.trafficMu.Lock()
+			built, err := storage.BackfillOneDay(ctx, s.db, s.currentTime().UnixMilli())
+			s.trafficMu.Unlock()
+			if err != nil && ctx.Err() == nil {
+				log.Printf("补建日汇总失败，将在下次维护时重试：%v", err)
+			}
+			if !built {
+				break
+			}
+		}
+	}
 }

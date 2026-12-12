@@ -12,6 +12,15 @@ import (
 )
 
 func Open(path, deviceID string) (*sql.DB, error) {
+	return openDatabase(path, deviceID, false)
+}
+
+// OpenHub defers summary recovery to the background worker.
+func OpenHub(path, deviceID string) (*sql.DB, error) {
+	return openDatabase(path, deviceID, true)
+}
+
+func openDatabase(path, deviceID string, deferSummaries bool) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -164,9 +173,11 @@ func Open(path, deviceID string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := BackfillSummary(db, nowMS); err != nil {
-		db.Close()
-		return nil, err
+	if !deferSummaries {
+		if err := BackfillSummary(db, nowMS); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 
 	return db, nil

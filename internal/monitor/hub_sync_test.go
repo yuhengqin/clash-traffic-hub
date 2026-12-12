@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"traffic-monitor/internal/replication"
+	"traffic-monitor/internal/storage"
 )
 
 func TestHubConfigEnvironment(t *testing.T) {
@@ -719,6 +720,7 @@ func TestDashboardDoesNotInventMinutesForExpiredTraffic(t *testing.T) {
 	readSyncResponse[replication.Ack](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", replication.Batch{
 		DeviceID: "mac", Buckets: []replication.Bucket{syncTestBucket(day, 13), syncTestBucket(day+minuteMS, 3)},
 	}))
+	mustOK(t, storage.BackfillSummary(s.db, s.currentTime().UnixMilli()))
 	if _, err := s.db.Exec(`DELETE FROM traffic_aggregated WHERE device_id='mac' AND bucket_start=?`, day); err != nil {
 		t.Fatal(err)
 	}
