@@ -30,6 +30,8 @@ type trendPoint struct {
 }
 
 type connectionDetail struct {
+	RuleGroup     string   `json:"ruleGroup"`
+	Providers     []string `json:"providers,omitempty"`
 	DeviceID      string   `json:"deviceId"`
 	DestinationIP string   `json:"destinationIP"`
 	SourceIP      string   `json:"sourceIP"`

@@ -75,6 +75,8 @@ export interface PlotPoint extends Point, Traffic {
   inProgress: boolean
 }
 export interface Detail extends Traffic {
+  ruleGroup?: string
+  providers?: string[]
   deviceId: string
   sourceIP: string
   destinationIP: string

@@ -43,7 +43,7 @@ func (s *service) queryConnectionDetails(ctx context.Context, dimension, primary
 		       source_ip,
 		       process,
 		       outbound,
-		       chains,
+		       chains, rule_group,
 		       COALESCE(SUM(upload), 0) AS upload,
 		       COALESCE(SUM(download), 0) AS download,
 		       COALESCE(SUM(upload + download), 0) AS total,
@@ -51,7 +51,7 @@ func (s *service) queryConnectionDetails(ctx context.Context, dimension, primary
 		FROM traffic_aggregated
 		WHERE bucket_end > ? AND bucket_start BETWEEN ? AND ?
 		  AND `+sqlFilter+`
-		GROUP BY device_id, destination_ip, source_ip, process, outbound, chains
+		GROUP BY device_id, destination_ip, source_ip, process, outbound, chains, rule_group
 	`, append([]any{start, start - minuteMS + 1, end}, sqlArgs...)...)
 	if err != nil {
 		return nil, err
@@ -69,7 +69,7 @@ func (s *service) queryConnectionDetails(ctx context.Context, dimension, primary
 			&item.SourceIP,
 			&item.Process,
 			&item.Outbound,
-			&chainsRaw,
+			&chainsRaw, &item.RuleGroup,
 			&item.Upload,
 			&item.Download,
 			&item.Total,
@@ -77,7 +77,8 @@ func (s *service) queryConnectionDetails(ctx context.Context, dimension, primary
 		); err != nil {
 			return nil, err
 		}
-		item.Chains = parseChains(chainsRaw)
+		route := decodeRoute(chainsRaw)
+		item.Chains, item.Providers = sanitizeChains(route.Nodes), route.Providers
 		mergeConnectionDetailRows(merged, []connectionDetail{item})
 	}
 	if err := rows.Err(); err != nil {
@@ -94,13 +95,15 @@ func (q *trafficSnapshot) queryConnectionDetailsFromBuffer(filter string, args [
 		if !matchesAggregateEntryFilters(entry, filter, args) {
 			continue
 		}
+		route := decodeRoute(entry.Chains)
 		item := connectionDetail{
+			Providers: route.Providers, RuleGroup: entry.RuleGroup,
 			DeviceID:      entry.DeviceID,
 			DestinationIP: entry.DestinationIP,
 			SourceIP:      entry.SourceIP,
 			Process:       entry.Process,
 			Outbound:      entry.Outbound,
-			Chains:        parseChains(entry.Chains),
+			Chains:        sanitizeChains(route.Nodes),
 			Upload:        entry.Upload,
 			Download:      entry.Download,
 			Total:         entry.Upload + entry.Download,
@@ -140,7 +143,10 @@ func sortedConnectionDetailRows(items map[string]*connectionDetail) []connection
 			}
 			if results[i].DestinationIP == results[j].DestinationIP {
 				if results[i].SourceIP == results[j].SourceIP {
-					return results[i].Process < results[j].Process
+					if results[i].Process != results[j].Process {
+						return results[i].Process < results[j].Process
+					}
+					return connectionDetailKey(results[i]) < connectionDetailKey(results[j])
 				}
 				return results[i].SourceIP < results[j].SourceIP
 			}
@@ -157,7 +163,7 @@ func connectionDetailKey(item connectionDetail) string {
 		item.SourceIP,
 		item.Process,
 		item.Outbound,
-		strings.Join(item.Chains, "\x1f"),
+		strings.Join(item.Chains, "\x1f"), strings.Join(item.Providers, "\x1f"), item.RuleGroup,
 	}, "\x00")
 }
 

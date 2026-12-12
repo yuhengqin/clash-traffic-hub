@@ -12,6 +12,7 @@ import (
 )
 
 type trafficLog struct {
+	Providers     []string `json:"providers,omitempty"`
 	Timestamp     int64    `json:"timestamp"`
 	SourceIP      string   `json:"sourceIP"`
 	Host          string   `json:"host"`
@@ -220,6 +221,7 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 			Process:       defaultString(conn.Metadata.Process, "Unknown"),
 			Outbound:      outboundName(conn.Chains),
 			Chains:        sanitizeChains(conn.Chains),
+			Providers:     providerNames(conn.ProviderChains),
 			RuleGroup:     ruleGroupLabel(conn.Rule, conn.RulePayload),
 			Upload:        uploadDelta,
 			Download:      downloadDelta,
@@ -361,14 +363,34 @@ func sanitizeChains(chains []string) []string {
 	return cleaned
 }
 
-func parseChains(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return []string{"DIRECT"}
-	}
+type trafficRoute struct {
+	Nodes     []string `json:"nodes"`
+	Providers []string `json:"providers"`
+}
 
-	var chains []string
-	if err := json.Unmarshal([]byte(raw), &chains); err != nil {
-		return []string{raw}
+func providerNames(raw []string) []string {
+	var names []string
+	for _, name := range raw {
+		name = strings.TrimSpace(name)
+		if name != "" && !strings.Contains(name, "://") && !containsString(names, name) {
+			names = append(names, name)
+		}
 	}
-	return sanitizeChains(chains)
+	return names
+}
+
+// 无订阅信息时沿用节点数组。存在来源时一起纳入统计路径和去重指纹，
+// 同名节点属于不同订阅时不会合并。无来源的旧记录保持未知。
+func decodeRoute(raw string) trafficRoute {
+	var r trafficRoute
+	if strings.HasPrefix(raw, "{") && json.Unmarshal([]byte(raw), &r) == nil {
+		return r
+	}
+	if json.Unmarshal([]byte(raw), &r.Nodes) != nil && strings.TrimSpace(raw) != "" {
+		r.Nodes = []string{raw}
+	}
+	return r
+}
+func parseChains(raw string) []string {
+	return sanitizeChains(decodeRoute(raw).Nodes)
 }

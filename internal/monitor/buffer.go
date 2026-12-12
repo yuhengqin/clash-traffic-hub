@@ -47,16 +47,20 @@ func (s *service) addToAggregateBufferLocked(logs []trafficLog, nowMS int64) err
 	if len(s.aggregateBuffer) == 0 && len(logs) > 0 {
 		s.aggregateBuffer = make(map[bucketKey]*aggregatedEntry, len(logs))
 	}
-	var lastChains []string
+	var lastChains, lastProviders []string
 	var chainsJSON string
 	for _, log := range logs {
 		chains := sanitizeChains(log.Chains)
-		if !slices.Equal(chains, lastChains) {
-			raw, err := json.Marshal(chains)
+		if !slices.Equal(chains, lastChains) || !slices.Equal(log.Providers, lastProviders) {
+			var route any = chains
+			if len(log.Providers) > 0 {
+				route = trafficRoute{Nodes: chains, Providers: log.Providers}
+			}
+			raw, err := json.Marshal(route)
 			if err != nil {
 				return err
 			}
-			lastChains, chainsJSON = chains, string(raw)
+			lastChains, lastProviders, chainsJSON = chains, log.Providers, string(raw)
 		}
 		key := bucketKey{bucketStart, log.SourceIP, log.Host, log.DestinationIP, log.Process, log.Outbound, chainsJSON, defaultString(log.RuleGroup, unknownRuleGroup)}
 
