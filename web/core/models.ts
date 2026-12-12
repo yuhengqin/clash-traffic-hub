@@ -57,6 +57,7 @@ export interface Settings {
 export interface Traffic { upload: number; download: number; total: number }
 export interface Ranking extends Traffic { label: string }
 export interface Point {
+  missingSourceBytes?: number
   coverage?: "observed" | "partial" | "unobserved" | "expired" | "future"
   precision?: "minute" | "hour" | "day"
   noDetails?: boolean

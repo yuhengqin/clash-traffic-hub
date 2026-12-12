@@ -33,7 +33,7 @@ function change(delta: number) {
 }
 function amount(p: Point) {
   const text = known(p) ? formatBytes(bytes(p)) : "—"
-  return text + (p.inexact ? " · 归档无法拆分" : p.coverage === "expired" ? " · 已过期"
+  return text + (p.missingSourceBytes ? " · 部分流量未记录订阅" : p.inexact ? " · 归档无法拆分" : p.coverage === "expired" ? " · 已过期"
     : p.coverage === "unobserved" ? " · 无采样" : p.coverage === "partial" ? " · 采样不完整" : "")
 }
 </script>

@@ -9,7 +9,7 @@ import QueryResults from "../components/QueryResults.vue"
 import { createApiClient, isAbortError } from "../core/api.ts"
 import { deviceName } from "../core/labels.ts"
 import { formatInputDateTime } from "../core/utils.ts"
-import { state } from "../core/store.ts"
+import { analysisDevice, state } from "../core/store.ts"
 import { fields, routeTypes, termsFor, dayMS, completeMinute, parseValues,
   type Term, type Field, type Rank, type Group, type Finding, type Result, type Report } from "../core/explore.ts"
 import type { Point } from "../core/models.ts"
@@ -19,7 +19,7 @@ const props = defineProps<{ initial: keyof typeof tabs }>()
 defineEmits<{ close: [] }>()
 const tab = ref(props.initial)
 const { filters, analysis } = state
-const device = ref(analysis.dimension === "device" && analysis.focus || filters.device)
+const device = ref(analysisDevice())
 const client = createApiClient(() => device.value)
 const start = ref(Math.max(filters.start, Math.min(filters.endExclusive, completeMinute()) - 366 * dayMS))
 const end = ref(Math.min(filters.endExclusive, completeMinute()))
@@ -28,8 +28,10 @@ const from = ref(formatInputDateTime(start.value)), to = ref(formatInputDateTime
 const dirty = computed(() => from.value !== formatInputDateTime(start.value) || to.value !== formatInputDateTime(end.value))
 const compare = ref<"previous" | "week" | "none">("previous")
 const terms = ref<Term[]>([]), groups = ref<Group[]>([])
-if (analysis.focus && analysis.dimension !== "device")
-  terms.value.push({ field: analysis.dimension, values: [analysis.focus], exclude: false })
+if (analysis.focus && analysis.dimension !== "device") {
+  const key = analysis.dimension === "host" && !state.settings.domainGroupingEnabled ? "hostExact" : analysis.dimension
+  terms.value.push({ field: key, values: [analysis.focus], exclude: false })
+}
 const field = ref<Field>("process"), entry = ref(""), mode = ref("include"), alias = ref("")
 const loading = ref(false), error = ref(""), invalid = ref("")
 const output = shallowRef<Result>(), report = shallowRef<Report>(), days = shallowRef<Point[]>()

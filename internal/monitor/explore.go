@@ -309,6 +309,9 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 					u.PreviousMissing += e.Upload + e.Download
 				} else {
 					u.MissingSource += e.Upload + e.Download
+					if !unplaced {
+						u.Points[(max(start, e.BucketStart)-first)/u.Bucket].MissingSourceBytes += e.Upload + e.Download
+					}
 				}
 			}
 			if !ok {

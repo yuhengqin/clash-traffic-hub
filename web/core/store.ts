@@ -195,6 +195,11 @@ export function isMultiDeviceMode(current = state) {
   return current.runtime.hubMode || current.data.devices.length > 1
 }
 
+/** 洞察和联合筛选沿用看板当前聚焦的设备。 */
+export function analysisDevice(current = state) {
+  return current.analysis.dimension === "device" && current.analysis.focus || current.filters.device
+}
+
 /** 仅允许浏览器直接通过回环地址访问本机设置。 */
 export function isLoopbackHost() {
   return typeof window !== "undefined" &&

@@ -17,16 +17,17 @@ type aggregatedData struct {
 }
 
 type trendPoint struct {
-	Coverage         string `json:"coverage,omitempty"`
-	Precision        string `json:"precision,omitempty"`
-	Inexact          bool   `json:"inexact,omitempty"`
-	NoDetails        bool   `json:"noDetails,omitempty"`
-	Archived         bool   `json:"archived,omitempty"`
-	ArchivedUpload   int64  `json:"archivedUpload,omitempty"`
-	ArchivedDownload int64  `json:"archivedDownload,omitempty"`
-	Timestamp        int64  `json:"timestamp"`
-	Upload           int64  `json:"upload"`
-	Download         int64  `json:"download"`
+	MissingSourceBytes int64  `json:"missingSourceBytes,omitempty"`
+	Coverage           string `json:"coverage,omitempty"`
+	Precision          string `json:"precision,omitempty"`
+	Inexact            bool   `json:"inexact,omitempty"`
+	NoDetails          bool   `json:"noDetails,omitempty"`
+	Archived           bool   `json:"archived,omitempty"`
+	ArchivedUpload     int64  `json:"archivedUpload,omitempty"`
+	ArchivedDownload   int64  `json:"archivedDownload,omitempty"`
+	Timestamp          int64  `json:"timestamp"`
+	Upload             int64  `json:"upload"`
+	Download           int64  `json:"download"`
 }
 
 type connectionDetail struct {

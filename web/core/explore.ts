@@ -45,14 +45,14 @@ export const dayMS = 86400000
 export const completeMinute = () => Math.floor(Date.now() / 60000) * 60000
 export const utcDate = (at: number) => new Date(at).toISOString().slice(0, 10)
 export const parseValues = (raw: string) => [...new Set(raw.split(/[,，\n]/).map(s => s.trim()).filter(Boolean))]
-export function known(p: Pick<Point, "upload" | "download" | "inexact" | "coverage">) {
-  return bytes(p) > 0 || p.coverage === "observed" && !p.inexact
+export function known(p: Pick<Point, "upload" | "download" | "inexact" | "coverage" | "missingSourceBytes">) {
+  return bytes(p) > 0 || p.coverage === "observed" && !p.inexact && !p.missingSourceBytes
 }
 
 // 按各列流量独立排列。节点的上下留白容纳文字，流带厚度始终按相同字节比例换算。
 const columns = ["device", "process", "host", "outbound"] as const
 interface Lane {
-  name: string; field: typeof columns[number]; x: number; y: number; total: number; offset: number; size: number
+  name: string; field: typeof columns[number]; x: number; y: number; total: number; incoming: number; outgoing: number; size: number
 }
 export function flow(paths: Path[]) {
   const sum = paths.reduce((n, p) => n + bytes(p), 0)
@@ -62,7 +62,7 @@ export function flow(paths: Path[]) {
     const entries = new Map<string, Lane>()
     for (const path of paths) {
       const name = path[field]
-      const node = entries.get(name) ?? { field, name, total: 0, x: 6 + col * 201, y: 0, offset: 0, size: 0 }
+      const node = entries.get(name) ?? { field, name, total: 0, x: 6 + col * 201, y: 0, incoming: 0, outgoing: 0, size: 0 }
       node.total += bytes(path)
       entries.set(name, node)
     }
@@ -74,7 +74,7 @@ export function flow(paths: Path[]) {
     const gap = (height - 142) / entries.size
     for (const lane of [...entries.values()].sort((a, b) => b.total - a.total)) {
       lane.size = sum ? 142 * lane.total / sum : 0
-      lane.offset = lane.y = at + gap / 2
+      lane.incoming = lane.outgoing = lane.y = at + gap / 2
       at += gap + lane.size
       nodes.push(lane)
     }
@@ -90,12 +90,12 @@ export function flow(paths: Path[]) {
     for (const [from, next] of [...pairs].sort((a, b) => a[0].y - b[0].y)) {
       for (const [to, total] of [...next].sort((a, b) => a[0].y - b[0].y)) {
         const width = sum ? 142 * total / sum : 0
-        const a = from.offset + width / 2, b = to.offset + width / 2
+        const a = from.outgoing + width / 2, b = to.incoming + width / 2
         const x = (from.x + to.x) / 2
         const curve = `M${from.x + 5},${a} C${x},${a} ${x},${b} ${to.x},${b}`
         links.push({ from, to, total, curve, width })
-        from.offset += width
-        to.offset += width
+        from.outgoing += width
+        to.incoming += width
       }
     }
   }

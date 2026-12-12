@@ -17,6 +17,15 @@ test("相邻列流带守恒，路径中同名的不同维度互不合并", () =>
     if (node.field !== "outbound") assert.equal(out.reduce((sum, e) => sum + e.width, 0), node.size)
     assert.ok(node.y >= 0 && node.y + node.size <= graph.height)
   }
+  for (const layout of [graph, flow(paths.slice(0, 1))]) {
+    for (const edge of layout.links) {
+      const [a, b] = edge.curve.split(" C")
+      for (const [y, n] of [[Number(a.split(",")[1]), edge.from], [Number(b.split(",").at(-1)), edge.to]]) {
+        assert.ok(y - edge.width / 2 >= n.y - 1e-9)
+        assert.ok(y + edge.width / 2 <= n.y + n.size + 1e-9)
+      }
+    }
+  }
   assert.deepEqual(flow([]).nodes, [])
 })
 test("日历区分缺采和已观测的零流量，洞察下钻精确匹配主机", () => {
@@ -25,6 +34,7 @@ test("日历区分缺采和已观测的零流量，洞察下钻精确匹配主�
   }
   assert.equal(known({ coverage: "observed", upload: 0, download: 0 }), true)
   assert.equal(known({ coverage: "observed", upload: 0, download: 0, inexact: true }), false)
+  assert.equal(known({ coverage: "observed", upload: 0, download: 0, missingSourceBytes: 15 }), false)
   assert.deepEqual(termsFor({ process: "A", host: "foo.test", outbound: "proxy" }).map(c => c.field), ["process", "hostExact", "outbound"])
   assert.deepEqual(parseValues("  A，B, A  "), ["A", "B"])
 })

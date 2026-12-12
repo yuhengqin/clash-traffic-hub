@@ -182,7 +182,7 @@ func TestExploreMissingProviderBeforeAndAfterArchive(t *testing.T) {
 			}
 			v, err := s.explore(context.Background(), "mac", end-2*hourMS, end-hourMS, 0, spec)
 			mustOK(t, err)
-			if v.Upload != 0 || v.MissingSource != 10 {
+			if v.Upload != 0 || v.MissingSource != 10 || v.Points[0].MissingSourceBytes != 10 {
 				t.Fatal(v)
 			}
 		}

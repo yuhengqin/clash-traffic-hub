@@ -673,6 +673,43 @@ async function checkPlan(browser, origin, lan) {
   await phone.done()
 }
 
+async function checkFocusHandoff(browser, origin) {
+  const setting = origin + "/api/settings/domain-grouping"
+  const previous = (await (await fetch(setting)).json()).enabled
+  async function change(enabled) {
+    const response = await fetch(setting, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) })
+    assert.equal(response.status, 200)
+  }
+  try {
+    for (const grouped of [true, false]) {
+      await change(grouped)
+      const { page, queries, done } = await openPage(browser, origin, 1280, 800)
+      await ready(page)
+      const focussed = page.waitForRequest(r => r.url().includes("traffic/insights?device=mac"))
+      await page.locator('[data-label="mac"]').click()
+      await ready(page, "secondary")
+      await focussed
+      await page.click("#insightsBtn")
+      await page.locator("dialog").getByLabel("分析设备").waitFor()
+      assert.equal(await page.locator("dialog").getByLabel("分析设备").inputValue(), "mac")
+      await page.keyboard.press("Escape")
+      await page.locator("dialog").waitFor({ state: "hidden" })
+      await page.click('[data-dimension="host"]')
+      await ready(page)
+      const host = grouped ? "example.org" : "cdn.example.org"
+      await page.locator('[data-label="' + host + '"]').click()
+      await ready(page, "secondary")
+      const expected = await page.locator("#totalValue").innerText()
+      await page.click("#exploreBtn")
+      await page.locator("#exploreTotal").waitFor()
+      assert.equal(await page.locator("#exploreTotal").innerText(), expected)
+      const spec = JSON.parse(queries.filter(q => q.pathname.endsWith("/explore")).at(-1).searchParams.get("spec"))
+      assert.deepEqual(spec.conditions[0], { field: grouped ? "host" : "hostExact", values: [host], exclude: false })
+      await done()
+    }
+  } finally { await change(previous) }
+}
+
 async function checkExplore(browser, origin, width) {
   const { page, queries, done } = await openPage(browser, origin, width, width > 760 ? 960 : 844)
   await ready(page)
@@ -836,6 +873,7 @@ async function main() {
     await checkClearOutcome(browser, origin)
     await checkDeviceRecovery(browser, origin)
     await checkHybridInput(browser, origin)
+    await checkFocusHandoff(browser, origin)
     await checkExplore(browser, origin, 1400)
     await checkExplore(browser, lan, 390)
     await checkExplore(browser, lan, 320)

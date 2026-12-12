@@ -4,8 +4,9 @@ import {
   NConfigProvider, buttonDark, checkboxDark, commonDark, dropdownDark, popoverDark, zhCN,
 } from "naive-ui"
 import { IconActivity, IconAdjustmentsHorizontal, IconApps, IconDevices, IconFilter, IconRoute, IconWallet, IconWorld, IconX } from "@tabler/icons-vue"
-import { canUseLocalControls, deviceMissing, dimensions, isMultiDeviceMode, setDimension, state } from "./core/store.ts"
-import { api, message, refresh, status, useDashboard } from "./core/dashboard.ts"
+import { analysisDevice, canUseLocalControls, deviceMissing, dimensions, isMultiDeviceMode, setDimension, state } from "./core/store.ts"
+import { createApiClient } from "./core/api.ts"
+import { message, refresh, status, useDashboard } from "./core/dashboard.ts"
 import { changeWithUndo, undoChange, undoView } from "./core/navigation.ts"
 import { vSelection } from "./core/selection.ts"
 import type { Dimension } from "./core/models.ts"
@@ -22,15 +23,16 @@ const openAnalysis = (initial: string) => open(() => import("./features/Analysis
 const openPlans = () => open(() => import("./features/Subscriptions.vue"))
 const { runtime, filters, analysis, settings, autoSwitch } = state
 const findingCount = ref(0)
+const insightClient = createApiClient(analysisDevice)
 // 只在包含当前时间的看板随成功刷新检查，每分钟每个设备一次。
-watch([() => filters.device, () => Math.floor(runtime.lastUpdated / 60000), () => filters.endExclusive > Date.now()],
+watch([() => analysisDevice(), () => Math.floor(runtime.lastUpdated / 60000), () => filters.endExclusive > Date.now()],
   async ([, minute, live], _, cleanup) => {
     findingCount.value = 0
     if (!live || !minute || document.hidden) return
     let current = true
-    cleanup(() => { current = false; api.abort("insightCount") })
+    cleanup(() => { current = false; insightClient.abort("insightCount") })
     try {
-      const data = await api.read<{ items: unknown[] }>("insightCount", "traffic/insights")
+      const data = await insightClient.read<{ items: unknown[] }>("insightCount", "traffic/insights")
       if (current) findingCount.value = data.items.length
     } catch { /* 角标不阻塞排行，窗口内独立读取并提示失败。 */ }
   })
