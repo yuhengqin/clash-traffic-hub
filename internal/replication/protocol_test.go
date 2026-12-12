@@ -59,3 +59,26 @@ func TestWaitingForDashboardCanBeCanceled(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestUploadEpochRequiresOriginalMinuteAndMatchingAck(t *testing.T) {
+	b := Batch{HubID: "hub", DeviceID: "mac", Epoch: "ae669e01000000000000000000000000", Buckets: []Bucket{{BucketStart: minuteMS, BucketEnd: 2 * minuteMS}}}
+	if b.Validate("hub") == nil {
+		t.Fatal("missing agent minute")
+	}
+	b.Buckets[0].AgentBucketStart = minuteMS
+	if err := b.Validate("hub"); err != nil {
+		t.Fatal(err)
+	}
+	a := Ack{OK: true, HubID: "hub", Accepted: 1}
+	if a.Confirms(b) {
+		t.Fatal("confirmed different epoch")
+	}
+	a.Epoch = b.Epoch
+	if !a.Confirms(b) {
+		t.Fatal("missing confirmation")
+	}
+	b.Epoch = "invalid"
+	if b.Validate("hub") == nil {
+		t.Fatal("accepted invalid epoch")
+	}
+}

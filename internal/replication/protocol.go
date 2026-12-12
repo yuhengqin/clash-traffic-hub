@@ -2,6 +2,7 @@
 package replication
 
 import (
+	"encoding/hex"
 	"errors"
 	"math"
 	"strings"
@@ -39,6 +40,7 @@ type Bucket struct {
 }
 
 type Batch struct {
+	Epoch          string   `json:"epoch,omitempty"`
 	HubID          string   `json:"hubId,omitempty"`
 	HeartbeatMS    int64    `json:"heartbeatMs,omitempty"`
 	More           bool     `json:"more,omitempty"`
@@ -50,6 +52,7 @@ type Batch struct {
 }
 
 type Ack struct {
+	Epoch        string `json:"epoch,omitempty"`
 	HubID        string `json:"hubId"`
 	Watching     bool   `json:"watching"`
 	OK           bool   `json:"ok"`
@@ -58,18 +61,27 @@ type Ack struct {
 }
 
 func (a Ack) Confirms(batch Batch) bool {
-	return a.OK && a.HubID != "" && a.HubID == batch.HubID && a.Accepted == len(batch.Buckets)
+	return a.OK && a.Epoch == batch.Epoch && a.HubID != "" && a.HubID == batch.HubID && a.Accepted == len(batch.Buckets)
 }
 
 type HubTime struct {
-	ServerTimeMS int64  `json:"serverTimeMs"`
-	WaitMS       int64  `json:"waitMs"`
-	HubID        string `json:"hubId"`
+	SupportsEpoch bool   `json:"supportsEpoch,omitempty"`
+	ServerTimeMS  int64  `json:"serverTimeMs"`
+	WaitMS        int64  `json:"waitMs"`
+	HubID         string `json:"hubId"`
 }
 
 func (b Batch) Validate(local string) error {
 	if b.DeviceID == "" || b.DeviceID == "all" || b.DeviceID == local || NormalizeDeviceID(b.DeviceID) != b.DeviceID {
 		return errors.New("invalid deviceId")
+	}
+	if b.Epoch != "" {
+		if len(b.Epoch) != 32 || strings.ToLower(b.Epoch) != b.Epoch {
+			return errors.New("invalid upload epoch")
+		}
+		if _, err := hex.DecodeString(b.Epoch); err != nil {
+			return errors.New("invalid upload epoch")
+		}
 	}
 	if b.HeartbeatMS < 0 || b.HeartbeatMS > MaxWait.Milliseconds() {
 		return errors.New("invalid heartbeat")
@@ -77,7 +89,7 @@ func (b Batch) Validate(local string) error {
 	for _, row := range b.Buckets {
 		if row.BucketStart <= 0 || row.BucketStart > math.MaxInt64-24*60*minuteMS ||
 			row.BucketEnd != row.BucketStart+minuteMS || row.Upload < 0 || row.Download < 0 || row.Count < 0 ||
-			row.AgentBucketStart < 0 || (row.AgentBucketStart != 0 && row.AgentBucketStart%minuteMS != row.BucketStart%minuteMS) {
+			row.AgentBucketStart < 0 || (b.Epoch != "" && row.AgentBucketStart == 0) || (row.AgentBucketStart != 0 && row.AgentBucketStart%minuteMS != row.BucketStart%minuteMS) {
 			return errors.New("invalid traffic bucket")
 		}
 	}

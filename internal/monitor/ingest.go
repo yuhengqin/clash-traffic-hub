@@ -46,7 +46,7 @@ func (s *service) handleIngestBuckets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, replication.Ack{
-		HubID: id, Watching: s.watch.Active(s.currentTime()), OK: true,
+		HubID: id, Epoch: payload.Epoch, Watching: s.watch.Active(s.currentTime()), OK: true,
 		Accepted: len(payload.Buckets), ServerTimeMS: nowMS,
 	})
 }
@@ -83,47 +83,25 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 		}
 		defer stmt.Close()
 
-		type placement struct {
-			start    int64
-			merged   bool
-			reserved bool
-		}
-		bucketStarts := make(map[int64]placement)
+		bucketStarts := make(map[int64]minutePlacement)
 		for _, b := range payload.Buckets {
-			var origin int64
-			var legacyMerged bool
-			if b.AgentBucketStart > 0 {
-				slot, found := bucketStarts[b.AgentBucketStart]
-				if !found {
-					// Preserve the first placement of this Agent minute if a response
-					// is lost and the next clock measurement changes its shift.
-					err := tx.QueryRowContext(ctx, `
-						INSERT INTO agent_bucket_times (device_id, agent_bucket_start, bucket_start)
-						VALUES (?, ?, ?)
-						ON CONFLICT(device_id, agent_bucket_start) DO UPDATE SET bucket_start = agent_bucket_times.bucket_start
-						RETURNING bucket_start, legacy_merged, EXISTS (
-                            SELECT 1 FROM agent_bucket_times AS old
-                            WHERE old.device_id = ?1 AND old.bucket_start = ?2 AND old.legacy_merged = 1
-                        )
-					`, payload.DeviceID, b.AgentBucketStart, b.BucketStart).Scan(&slot.start, &slot.merged, &slot.reserved)
-					if err != nil {
-						return err
-					}
+			slot, found := bucketStarts[b.AgentBucketStart]
+			if !found {
+				slot, err = placeMinute(ctx, tx, payload.DeviceID, payload.Epoch, b)
+				if err != nil {
+					return err
+				}
+				if b.AgentBucketStart > 0 {
 					bucketStarts[b.AgentBucketStart] = slot
 				}
-				b.BucketStart, b.BucketEnd = slot.start, slot.start+minuteMS
-				// 旧合并行占用 0，后来恰好未偏移到这个落点的新分钟也需保留原始身份。
-				legacyMerged = slot.merged
-				if !legacyMerged && (b.AgentBucketStart != slot.start || slot.reserved) {
-					origin = b.AgentBucketStart
-				}
 			}
+			b.BucketStart, b.BucketEnd = slot.start, slot.start+minuteMS
 			lastBucketEnd = max(lastBucketEnd, b.BucketEnd)
 			chains := defaultString(strings.TrimSpace(b.Chains), "[]")
 			ruleGroup := defaultString(strings.TrimSpace(b.RuleGroup), unknownRuleGroup)
 			// v2 以不含规则的键合并碰撞分钟。重放时沿用旧行的标签和 MAX 语义。
 			// 无原始分钟、无规则的旧请求也不能覆盖已有规则。
-			if legacyMerged || (b.AgentBucketStart == 0 && ruleGroup == unknownRuleGroup) {
+			if slot.merged || (b.AgentBucketStart == 0 && ruleGroup == unknownRuleGroup) {
 				err := tx.QueryRowContext(ctx, `
 					SELECT rule_group FROM traffic_aggregated
 					WHERE device_id=? AND bucket_start=? AND bucket_end=? AND source_ip=? AND host=?
@@ -136,7 +114,7 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 				}
 			}
 			res, err := stmt.ExecContext(ctx, payload.DeviceID, b.BucketStart, b.BucketEnd, b.SourceIP,
-				b.Host, b.DestinationIP, b.Process, b.Outbound, chains, ruleGroup, b.Upload, b.Download, b.Count, origin, nowMS)
+				b.Host, b.DestinationIP, b.Process, b.Outbound, chains, ruleGroup, b.Upload, b.Download, b.Count, slot.origin, nowMS)
 			if err != nil {
 				return err
 			}
@@ -179,4 +157,41 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 		s.requestSummary()
 	}
 	return nil
+}
+
+type minutePlacement struct {
+	start, origin int64
+	merged        bool
+}
+
+// 每个原始分钟首次落库后固定校时结果，重试沿用同一位置和计量标识。
+func placeMinute(ctx context.Context, tx *sql.Tx, device, epoch string, b replication.Bucket) (minutePlacement, error) {
+	p := minutePlacement{start: b.BucketStart}
+	if b.AgentBucketStart == 0 {
+		return p, nil
+	}
+	if epoch != "" {
+		// 0 和正数已用于普通分钟。用独立映射的负主键区分清空前后，
+		// 保留 v3 的唯一键，避免升级时重写整张分钟表。
+		err := tx.QueryRowContext(ctx, `
+            INSERT INTO agent_epoch_minutes(device_id,epoch,agent_bucket_start,bucket_start)
+            VALUES(?,?,?,?)
+            ON CONFLICT(device_id,epoch,agent_bucket_start) DO UPDATE SET bucket_start=agent_epoch_minutes.bucket_start
+            RETURNING bucket_start,-id`, device, epoch, b.AgentBucketStart, b.BucketStart).Scan(&p.start, &p.origin)
+		return p, err
+	}
+	var reserved bool
+	err := tx.QueryRowContext(ctx, `
+        INSERT INTO agent_bucket_times (device_id, agent_bucket_start, bucket_start)
+        VALUES (?, ?, ?)
+        ON CONFLICT(device_id, agent_bucket_start) DO UPDATE SET bucket_start = agent_bucket_times.bucket_start
+        RETURNING bucket_start, legacy_merged, EXISTS (
+            SELECT 1 FROM agent_bucket_times AS old
+            WHERE old.device_id = ?1 AND old.bucket_start = ?2 AND old.legacy_merged = 1
+        )`, device, b.AgentBucketStart, b.BucketStart).Scan(&p.start, &p.merged, &reserved)
+	// 旧合并行占用 0，后来恰好未偏移到这个落点的新分钟也需保留原始身份。
+	if !p.merged && (b.AgentBucketStart != p.start || reserved) {
+		p.origin = b.AgentBucketStart
+	}
+	return p, err
 }

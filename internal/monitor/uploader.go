@@ -170,6 +170,7 @@ func (s *service) bindHub(ctx context.Context, device string, hub replication.Hu
 		}
 	}
 	s.remoteInstance = hub.HubID
+	s.supportsEpoch = hub.SupportsEpoch
 	return nil
 }
 
@@ -207,20 +208,23 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 	s.lastLoggedShiftMS = shift
 
 	for {
-		buckets, batchMax, more, err := s.readUploadBatch(ctx, cursor, shift)
+		payload, batchMax, err := s.readUploadBatch(ctx, cursor, shift)
 		if err != nil {
 			return err
 		}
-		deviceID := localDeviceID(s.deviceID)
-		payload := replication.Batch{
-			HubID: s.remoteInstance, HeartbeatMS: uploadIntervalOrDefault(s.uploadInterval).Milliseconds(), More: more,
-			DeviceID: deviceID, DisplayName: deviceID, ClientSentAtMS: s.currentTime().UnixMilli(),
-			ClockOffsetMS: s.clockOffsetMS, Buckets: buckets,
+		if payload.Epoch != "" && !s.supportsEpoch {
+			return errors.New("Hub 尚不支持清空后独立计量，请先升级 Hub")
 		}
+		deviceID := payload.DeviceID
+		payload.HubID = s.remoteInstance
+		payload.HeartbeatMS = uploadIntervalOrDefault(s.uploadInterval).Milliseconds()
+		payload.DisplayName = deviceID
+		payload.ClientSentAtMS = s.currentTime().UnixMilli()
+		payload.ClockOffsetMS = s.clockOffsetMS
 		if err := s.sendUpload(ctx, client, payload); err != nil {
 			return err
 		}
-		if len(buckets) == 0 {
+		if len(payload.Buckets) == 0 {
 			return nil
 		}
 		value := strconv.FormatInt(batchMax, 10)
@@ -230,41 +234,45 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, uploadCursorKey, value, storage.CursorKey(deviceID), value); err != nil {
 			return fmt.Errorf("save upload cursor: %w", err)
 		}
-		if !more {
+		if !payload.More {
 			return nil
 		}
 		cursor = batchMax
 	}
 }
 
-func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) ([]replication.Bucket, int64, bool, error) {
+func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (replication.Batch, int64, error) {
+	device := localDeviceID(s.deviceID)
+	batch := replication.Batch{DeviceID: device, Buckets: make([]replication.Bucket, 0, replication.BatchSize)}
+	// 同一 SQLite 读取快照确保清空前的行不会携带清空后的标识。
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
-		       chains, rule_group, upload, download, count, sync_ver
+		       chains, rule_group, upload, download, count, sync_ver,
+               COALESCE((SELECT value FROM app_settings WHERE key=?),'')
 		FROM traffic_aggregated WHERE device_id = ? AND sync_ver > ? ORDER BY sync_ver ASC LIMIT ?
-	`, localDeviceID(s.deviceID), cursor, replication.BatchSize+1)
+	`, storage.EpochKey(device), device, cursor, replication.BatchSize+1)
 	if err != nil {
-		return nil, 0, false, err
+		return replication.Batch{}, 0, err
 	}
 	defer rows.Close()
 
-	buckets := make([]replication.Bucket, 0, replication.BatchSize)
 	batchMax := cursor
 	for rows.Next() {
-		if len(buckets) == replication.BatchSize {
-			return buckets, batchMax, true, nil
+		if len(batch.Buckets) == replication.BatchSize {
+			batch.More = true
+			break
 		}
 		var b replication.Bucket
 		if err := rows.Scan(&b.BucketStart, &b.BucketEnd, &b.SourceIP, &b.Host, &b.DestinationIP, &b.Process,
-			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax); err != nil {
-			return nil, 0, false, err
+			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax, &batch.Epoch); err != nil {
+			return replication.Batch{}, 0, err
 		}
 		b.AgentBucketStart = b.BucketStart
 		b.BucketStart += shift
 		b.BucketEnd += shift
-		buckets = append(buckets, b)
+		batch.Buckets = append(batch.Buckets, b)
 	}
-	return buckets, batchMax, false, rows.Err()
+	return batch, batchMax, rows.Err()
 }
 
 func (s *service) sendUpload(ctx context.Context, client *http.Client, payload replication.Batch) error {

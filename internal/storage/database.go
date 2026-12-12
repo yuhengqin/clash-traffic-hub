@@ -223,4 +223,6 @@ const (
 	summaryBucketSize = int64(24 * time.Hour / time.Millisecond)
 )
 
+func EpochKey(device string) string { return "upload_epoch:" + device }
+
 func CursorKey(device string) string { return "upload_last_synced_ver:" + device }

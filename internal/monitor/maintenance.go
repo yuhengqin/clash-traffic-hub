@@ -90,6 +90,9 @@ func (s *service) expireTraffic(nowMS int64) error {
 		if _, err := tx.Exec(`DELETE FROM agent_bucket_times WHERE bucket_start < ?`, firstRetainedDay); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM agent_epoch_minutes WHERE bucket_start < ?`, firstRetainedDay); err != nil {
+			return err
+		}
 	}
 
 	if s.uploadURL != "" {

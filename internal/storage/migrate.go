@@ -45,6 +45,15 @@ func migrateDeviceSchema(db *sql.DB, deviceID string) error {
 			PRIMARY KEY (device_id, agent_bucket_start)
 		);
 		CREATE INDEX IF NOT EXISTS idx_agent_bucket_times_start ON agent_bucket_times(bucket_start);
+        CREATE TABLE IF NOT EXISTS agent_epoch_minutes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id TEXT NOT NULL,
+            epoch TEXT NOT NULL,
+            agent_bucket_start INTEGER NOT NULL,
+            bucket_start INTEGER NOT NULL,
+            UNIQUE(device_id, epoch, agent_bucket_start)
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_epoch_minutes_start ON agent_epoch_minutes(bucket_start);
 		INSERT OR IGNORE INTO app_settings(key, value) VALUES ('hub_instance_id', lower(hex(randomblob(16))));
 	`); err != nil {
 		return err

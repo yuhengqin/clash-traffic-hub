@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+
+	"traffic-monitor/internal/storage"
 )
 
 func (s *service) handleAggregate(w http.ResponseWriter, r *http.Request) {
@@ -272,18 +274,15 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := tx.Exec(`DELETE FROM traffic_logs`); err != nil {
-		tx.Rollback()
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM traffic_logs; DELETE FROM traffic_aggregated;
+        DELETE FROM traffic_summary; DELETE FROM agent_bucket_times; DELETE FROM agent_epoch_minutes`); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if _, err := tx.Exec(`DELETE FROM traffic_aggregated`); err != nil {
-		tx.Rollback()
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if _, err := tx.Exec(`DELETE FROM traffic_summary; DELETE FROM agent_bucket_times`); err != nil {
-		tx.Rollback()
+	// 只保留新的上报标识，不保存已清空的连接明细或累计值。
+	if _, err := tx.Exec(`INSERT INTO app_settings(key,value) VALUES (?,lower(hex(randomblob(16))))
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value`, storage.EpochKey(localDeviceID(s.deviceID))); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}

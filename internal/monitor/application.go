@@ -29,6 +29,7 @@ type service struct {
 	sampled              chan struct{}
 	watching             bool // 仅上传协程访问
 	remoteInstance       string
+	supportsEpoch        bool
 
 	deviceID               string
 	hubMode                bool

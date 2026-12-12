@@ -368,3 +368,62 @@ func TestHubResumesInterruptedRollupOnStart(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestClearAgentStartsIndependentTotalsWithinMinute(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Minute)
+	h := newSyncTestService(t, "hub", true, now)
+	a := newSyncTestService(t, "mac", false, now)
+	connectSyncTestAgent(t, a, h.routes())
+	for i, bytes := range []int64{100, 20, 5} {
+		if i > 0 {
+			readSyncResponse[map[string]bool](t, syncTestRequest(t, a.routes(), http.MethodDelete, "/api/traffic/logs", nil))
+		}
+		mustOK(t, a.addToAggregateBuffer([]trafficLog{{Host: "clear.example", Upload: bytes}}, now.UnixMilli()))
+		for replay := 0; replay < 2; replay++ {
+			if replay > 0 {
+				_, err := a.db.Exec("DELETE FROM app_settings WHERE key='upload_hub_id:mac'")
+				mustOK(t, err)
+			}
+			mustOK(t, a.syncOnce(ctx))
+			cursor, err := a.loadUploadCursor(ctx)
+			mustOK(t, err)
+			var local, remote int64
+			mustOK(t, a.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&local))
+			mustOK(t, h.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&remote))
+			if cursor != int64(i+1) || local != bytes || remote != []int64{100, 120, 125}[i] {
+				t.Fatalf("step %d replay %d: cursor=%d agent=%d hub=%d", i, replay, cursor, local, remote)
+			}
+		}
+	}
+}
+
+func TestClearedAgentWaitsForCompatibleHub(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	ctx := context.Background()
+	a := newSyncTestService(t, "mac", false, now)
+	readSyncResponse[map[string]bool](t, syncTestRequest(t, a.routes(), http.MethodDelete, "/api/traffic/logs", nil))
+	mustOK(t, a.addToAggregateBuffer([]trafficLog{{Host: "test.example", Upload: 20}}, now.UnixMilli()))
+	connectSyncTestAgent(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Error("sent cleared traffic to incompatible Hub")
+		}
+		writeJSON(w, 200, replication.HubTime{HubID: "old", ServerTimeMS: now.UnixMilli()})
+	}))
+	if a.syncOnce(ctx) == nil {
+		t.Fatal("expected error for incompatible hub")
+	}
+	cursor, err := a.loadUploadCursor(ctx)
+	mustOK(t, err)
+	if cursor != 0 {
+		t.Fatal("acknowledged pending traffic")
+	}
+	h := newSyncTestService(t, "hub", true, now)
+	connectSyncTestAgent(t, a, h.routes())
+	mustOK(t, a.syncOnce(ctx))
+	var remote int
+	mustOK(t, h.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&remote))
+	if remote != 20 {
+		t.Fatalf("remote=%d", remote)
+	}
+}

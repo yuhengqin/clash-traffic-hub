@@ -32,7 +32,7 @@ func (s *service) handleTime(w http.ResponseWriter, r *http.Request) {
 	if s.watch.Wait(r.Context(), s.currentTime(), time.Duration(waitMS)*time.Millisecond) != nil {
 		return
 	}
-	var result replication.HubTime
+	result := replication.HubTime{SupportsEpoch: true}
 	result.WaitMS = time.Since(start).Milliseconds()
 	result.HubID, err = hubInstance(r.Context(), s.db)
 	if err != nil {
