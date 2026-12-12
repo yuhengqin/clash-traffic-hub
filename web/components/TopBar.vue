@@ -2,18 +2,22 @@
 import { computed, onUnmounted, ref } from "vue"
 import { NPopover } from "naive-ui"
 import { IconCheck, IconChevronDown, IconMoon, IconRefresh, IconSettings, IconSun, IconSwitchHorizontal, IconX } from "@tabler/icons-vue"
-import { canUseLocalControls, openSettings, state } from "../core/store.ts"
+import { canUseLocalControls, isLoopbackHost, openSettings, state } from "../core/store.ts"
 import { refresh } from "../core/dashboard.ts"
-import { deviceName, health } from "../core/labels.ts"
+import { deviceName, health, samplingLabels } from "../core/labels.ts"
 import { formatDateTime, formatRelativeTime } from "../core/utils.ts"
-import Meter from "../features/Meter.vue"
+import { usePanel } from "../core/panel.ts"
 import logo from "../favicon.svg"
 
 defineProps<{ dark: boolean }>()
 defineEmits<{ toggleTheme: [] }>()
 const { runtime, settings, data, autoSwitch } = state
 const statusOpen = ref(false)
-const meterOpen = ref(false)
+const { panel, open, close } = usePanel()
+function showDevicePanel(diagnostics: boolean) {
+  closeStatus()
+  open(diagnostics ? () => import("../features/Diagnostics.vue") : () => import("../features/Meter.vue"))
+}
 const statusButton = ref<HTMLButtonElement>()
 const refreshed = ref(false)
 let timer: number
@@ -35,10 +39,6 @@ const onlineCount = computed(() => data.devices.filter(d => d.isLocal || d.statu
 const updated = computed(() => runtime.refreshing ? "正在刷新…" : runtime.lastUpdated
   ? "更新于 " + new Date(runtime.lastUpdated).toTimeString().slice(0, 8)
   : runtime.loading ? "正在更新…" : "尚未完整更新")
-const samplingLabels = {
-  unconfigured: "未配置本机采集", waiting: "等待首次采样", baseline: "已连接，等待下次采样",
-  active: "最近一次采样成功", denied: "控制器拒绝访问", failed: "最近一次采集失败",
-}
 const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" : autoSwitch.enabled ? autoSwitch.observeOnly ? "仅观察" : "已启用" : "未启用")
 </script>
 <template>
@@ -78,8 +78,9 @@ const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" :
           </div>
           <p v-if="runtime.hubMode">在线表示服务可访问或设备最近联系过中心。是否有新流量，请查看最近流量上报时间。</p>
           <div class="row spread">
-            <span class="muted">看板{{ updated }}</span>
-            <button class="link" id="meterBtn" aria-haspopup="dialog" @click="closeStatus(); meterOpen = true">查看流量对账</button>
+            <button class="link" v-if="runtime.localControls && isLoopbackHost()" id="diagnosticsBtn" aria-haspopup="dialog" @click="showDevicePanel(true)">设备诊断</button>
+            <span v-else class="muted">看板{{ updated }}</span>
+            <button class="link" id="meterBtn" aria-haspopup="dialog" @click="showDevicePanel(false)">查看流量对账</button>
           </div>
         </section>
       </NPopover>
@@ -94,5 +95,5 @@ const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" :
       </button>
     </div>
   </header>
-  <Meter v-if="meterOpen" @close="meterOpen = false" />
+  <component :is="panel" v-if="panel" @close="close" />
 </template>

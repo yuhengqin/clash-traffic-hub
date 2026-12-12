@@ -51,6 +51,7 @@ async function seed(origin) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         protocolVersion, hubId, deviceId: id, displayName, epoch: "0123456789abcdef0123456789abcdef",
+        health: id === "mac" ? { sampling: "active", lastSample: +now - minute, pollMs: 15000, queued: 3, databaseBytes: 16777216, filterDirect: true } : undefined,
         clientSentAtMs: Date.now(), buckets,
       }),
     })
@@ -130,6 +131,20 @@ async function checkAnalysis(browser, origin, width, height) {
   await page.keyboard.press("Escape")
   await page.locator(".device-status").waitFor({ state: "hidden" })
   await page.click("#deviceStatusSummary")
+  if (origin.includes("127.0.0.1")) {
+    await page.click("#diagnosticsBtn")
+    await page.getByText("15 秒 · 过滤").waitFor()
+    await page.getByText("3 条", { exact: true }).waitFor()
+    await page.getByText("16.00 MB", { exact: true }).waitFor()
+    assert.equal(await page.locator("dialog").evaluate(el => el.scrollWidth > el.clientWidth), false)
+    if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: ".codex/diagnostics-" + width + ".png" })
+    await page.keyboard.press("Escape")
+    await page.locator("dialog").waitFor({ state: "hidden" })
+    await page.click("#deviceStatusSummary")
+  } else {
+    assert.equal(await page.locator("#diagnosticsBtn").count(), 0)
+    assert.equal(await page.evaluate(async () => (await fetch("/api/diagnostics")).status), 403)
+  }
   await page.click("#meterBtn")
   await page.getByText("−4.50 KB", { exact: true }).waitFor()
   await page.getByText("这段时间没有对账记录。").first().waitFor()
@@ -793,6 +808,7 @@ async function main() {
     console.log("嵌入资源、缓存与隔离 Hub 上报通过")
     await checkAnalysis(browser, origin, 1366, 768)
     await checkAnalysis(browser, lan, 390, 844)
+    await checkAnalysis(browser, origin, 390, 844)
     console.log("桌面和手机筛选、逐层查询与返回通过")
     await checkChart(browser, origin, false)
     await checkChart(browser, lan, true)

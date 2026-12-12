@@ -171,6 +171,7 @@ func (s *service) routes() http.Handler {
 	mux.Handle("/", s.staticManifest())
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/api/devices", s.handleDevices)
+	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 	if s.hubMode {
 		mux.HandleFunc("/api/time", s.handleTime)
 		mux.HandleFunc("/api/ingest/buckets", s.handleIngestBuckets)

@@ -23,6 +23,9 @@ import (
 var collectorShutdownTimeout = 5 * time.Second
 
 type service struct {
+	remoteHealth         map[string]replication.Health // trafficMu 下与收据同步发布
+	lastDeliveryMS       int64                         // mu 下读写
+	deliveryFailed       bool
 	providers            map[string]*replication.ProviderSnapshot
 	providerChanged      chan struct{}
 	providerUnavailable  bool

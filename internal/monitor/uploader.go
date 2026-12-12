@@ -39,6 +39,12 @@ func (s *service) runUploader(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		s.mu.Lock()
+		s.deliveryFailed = err != nil
+		if err == nil {
+			s.lastDeliveryMS = s.currentTime().UnixMilli()
+		}
+		s.mu.Unlock()
 		if err != nil {
 			if backoff == 0 {
 				backoff = 30 * time.Second
@@ -223,6 +229,8 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 		payload.DisplayName = deviceID
 		payload.ClientSentAtMS = s.currentTime().UnixMilli()
 		payload.ClockOffsetMS = s.clockOffsetMS
+		health := s.healthSummary(ctx, &batchMax)
+		payload.Health = &health
 		if !payload.More {
 			s.mu.Lock()
 			payload.Providers = s.providers[deviceID]

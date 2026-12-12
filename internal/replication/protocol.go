@@ -45,6 +45,7 @@ type Bucket struct {
 }
 
 type Batch struct {
+	Health          *Health           `json:"health,omitempty"`
 	Providers       *ProviderSnapshot `json:"providers,omitempty"`
 	ProtocolVersion int               `json:"protocolVersion"`
 	Epoch           string            `json:"epoch"`
@@ -105,6 +106,9 @@ func (b Batch) Validate(local string) error {
 	}
 	if _, err := hex.DecodeString(b.Epoch); err != nil {
 		return errors.New("invalid upload epoch")
+	}
+	if b.Health != nil && !b.Health.Valid() {
+		return errors.New("invalid device diagnostics")
 	}
 	if b.Providers != nil && !b.Providers.Valid() {
 		return errors.New("invalid subscription snapshot")

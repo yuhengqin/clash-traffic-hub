@@ -160,6 +160,14 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if payload.Health != nil {
+		if s.remoteHealth == nil {
+			s.remoteHealth = map[string]replication.Health{}
+		}
+		s.remoteHealth[payload.DeviceID] = *payload.Health
+	} else {
+		delete(s.remoteHealth, payload.DeviceID)
+	}
 	if payload.Providers != nil {
 		s.mu.Lock()
 		if previous := s.providers[payload.DeviceID]; previous == nil || previous.Fetched <= payload.Providers.Fetched {
