@@ -164,6 +164,7 @@ const state = {
   autoSwitch: {
     seq: 0,
     groupsReady: false,
+    draftTargets: null,
     enabled: false,
     thresholdBytesPerMinute: 0,
     cooldownSeconds: 0,
@@ -805,6 +806,10 @@ function applySwitchSettings(settings) {
 
 async function refreshAutoSwitchData() {
   const seq = ++state.autoSwitch.seq
+  const initialLoad = state.autoSwitch.draftTargets === null
+  if (!initialLoad && state.autoSwitch.groupsReady) {
+    state.autoSwitch.draftTargets = collectAutoSwitchGroupTargets()
+  }
   state.autoSwitch.groupsReady = false
   elements.autoSwitchSaveBtn.disabled = true
   elements.autoSwitchRefreshBtn.disabled = true
@@ -817,10 +822,18 @@ async function refreshAutoSwitchData() {
       fetchJSON("/api/auto-switch/events"),
     ])
     if (seq !== state.autoSwitch.seq) return
-    applySwitchSettings(settings)
+    if (initialLoad) {
+      applySwitchSettings(settings)
+      state.autoSwitch.draftTargets = state.autoSwitch.groupTargets
+    }
     state.autoSwitch.events = Array.isArray(events) ? events : []
-    state.autoSwitch.groups = mergeAutoSwitchGroups(groups, state.autoSwitch.groupTargets)
-    syncAutoSwitchForm()
+    state.autoSwitch.groups = mergeAutoSwitchGroups(groups, state.autoSwitch.draftTargets)
+    if (initialLoad) {
+      syncAutoSwitchForm()
+    } else {
+      renderAutoSwitchGroups()
+      renderAutoSwitchEvents()
+    }
     state.autoSwitch.groupsReady = state.autoSwitch.groups.length > 0
     elements.autoSwitchSaveBtn.disabled = !state.autoSwitch.groupsReady
   } catch {
@@ -841,7 +854,8 @@ function collectAutoSwitchGroupTargets() {
     return { groupName, enabled, targetProxy }
   })
   const seen = new Set(targets.map((target) => target.groupName))
-  return targets.concat(state.autoSwitch.groupTargets.filter((target) => !seen.has(target.groupName)))
+  const previous = state.autoSwitch.draftTargets ?? state.autoSwitch.groupTargets
+  return targets.concat(previous.filter((target) => !seen.has(target.groupName)))
 }
 
 async function loadSettings() {
@@ -879,6 +893,7 @@ function closeSettingsPanel() {
 function openAutoSwitchPanel() {
   if (!canUseLocalControls()) return
   state.autoSwitchOpen = true
+  state.autoSwitch.draftTargets = null
   state.settingsOpen = false
   syncAutoSwitchForm()
   syncSettingsUI()

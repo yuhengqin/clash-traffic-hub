@@ -96,6 +96,9 @@ func TestEmbeddedDashboardRefreshAndControls(t *testing.T) {
 	for _, want := range []string{
 		`elements.autoSwitchBtn.addEventListener("click", openAutoSwitchPanel)`,
 		`elements.autoSwitchCancelBtn.addEventListener("click", closeAutoSwitchPanel)`,
+		`state.autoSwitch.draftTargets = collectAutoSwitchGroupTargets()`,
+		`mergeAutoSwitchGroups(groups, state.autoSwitch.draftTargets)`,
+		`if (!state.autoSwitch.groupsReady || elements.autoSwitchSaveBtn.disabled) return`,
 		`state.autoSwitchOpen = false`,
 		`autoRestoreEnabled: document.getElementById("autoRestoreEnabled")`,
 		`autoRestoreQuietMinutes: document.getElementById("autoRestoreQuietMinutes")`,
