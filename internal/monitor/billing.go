@@ -169,11 +169,7 @@ func (q *trafficSnapshot) usage(ctx context.Context, start, end, until int64) (p
 		if include[outbound] {
 			return true
 		}
-		var chain []string
-		if json.Unmarshal([]byte(raw), &chain) != nil {
-			return false
-		}
-		for _, node := range chain {
+		for _, node := range decodeRoute(raw).Nodes {
 			if include[node] {
 				return true
 			}
