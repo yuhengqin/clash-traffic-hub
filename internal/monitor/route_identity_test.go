@@ -29,7 +29,7 @@ func TestProviderAndRuleIdentityAcrossPaths(t *testing.T) {
 		q, err := s.readTraffic(ctx, at, at, nil)
 		mustOK(t, err)
 		var p2 int64
-		_, err = q.walkPaths(ctx, at, at, 0, 0, "", func(e aggregatedEntry, unplaced bool) error {
+		_, err = q.walkPaths(ctx, at, at, 0, 0, "", nil, func(e aggregatedEntry, unplaced bool) error {
 			if decodeRoute(e.Chains).Providers[0] == "p2" {
 				p2 += e.Upload
 			}

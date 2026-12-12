@@ -66,8 +66,7 @@ func (v *charge) add(n, rate int64) error {
 }
 func (v charge) rounded() int64 { return v.bytes + (v.fraction+500)/1000 }
 
-func (r subscriptionRule) price(e aggregatedEntry) (rate int64, missing bool) {
-	route := decodeRoute(e.Chains)
+func (r subscriptionRule) price(e aggregatedEntry, route trafficRoute) (rate int64, missing bool) {
 	if e.Outbound == "Unknown" && len(route.Providers) == 0 {
 		return 0, true
 	}
@@ -146,8 +145,8 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 		if !v.Active || start >= end {
 			continue
 		}
-		plan, err := q.walkPaths(ctx, start, end-1, 0, summaryBucketSize, "", func(e aggregatedEntry, _ bool) error {
-			rate, missing := v.price(e)
+		plan, err := q.walkPaths(ctx, start, end-1, 0, summaryBucketSize, "", nil, func(e aggregatedEntry, _ bool) error {
+			rate, missing := v.price(e, q.route(e.Chains))
 			n := e.Upload + e.Download
 			if missing {
 				u.MissingSource += n

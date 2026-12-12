@@ -194,7 +194,7 @@ func (s *service) recentInsights(ctx context.Context, end int64, id string) (ins
 			continue
 		}
 		start := end - int64(i+1)*hourMS
-		_, err = q.walkPaths(ctx, start, start+hourMS-1, start, fiveMinutes, id, func(e aggregatedEntry, _ bool) error {
+		_, err = q.walkPaths(ctx, start, start+hourMS-1, start, fiveMinutes, id, nil, func(e aggregatedEntry, _ bool) error {
 			if h := m[e.DeviceID]; h != nil {
 				h.add(e, start)
 			}

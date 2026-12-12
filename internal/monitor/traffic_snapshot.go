@@ -13,6 +13,7 @@ type trafficSnapshot struct {
 	tx          *sql.Tx
 	limits      storage.Limits
 	entries     []aggregatedEntry
+	routes      map[string]trafficRoute
 	observed    []int64
 	interrupted []int64
 	local       string

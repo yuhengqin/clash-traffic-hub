@@ -120,11 +120,8 @@ func routeType(e aggregatedEntry, r trafficRoute) string {
 }
 
 // 来源缺失时，包含和排除都不能判为匹配。其他条件不符的行不计入未知用量。
-func (s pathSelector) match(e aggregatedEntry, r trafficRoute) (bool, bool) {
+func (s pathSelector) matchRoute(e aggregatedEntry, r trafficRoute) (bool, bool) {
 	missing := false
-	if !s.filter.match(e) {
-		return false, false
-	}
 	for _, term := range s.extra {
 		if term.Field == "provider" && len(r.Providers) == 0 && routeType(e, r) != "direct" {
 			missing = true
@@ -294,7 +291,8 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 		p.Timestamp = max(at, start)
 		p.Coverage = cov.status(p.Timestamp, min(end, at+u.Bucket), q.limits.Day)
 	}
-	paths := map[pathKey]pathUsage{}
+	type totals struct{ Upload, Download int64 }
+	paths := map[pathKey]totals{}
 	byField := map[string]map[string]*comparisonRow{}
 	for _, field := range exploreFields {
 		byField[field] = map[string]*comparisonRow{}
@@ -302,8 +300,8 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 	var prior int64
 	visit := func(previous bool) func(aggregatedEntry, bool) error {
 		return func(e aggregatedEntry, unplaced bool) error {
-			route := decodeRoute(e.Chains)
-			ok, missing := spec.match(e, route)
+			route := q.route(e.Chains)
+			ok, missing := spec.matchRoute(e, route)
 			if missing {
 				if previous {
 					u.PreviousMissing += e.Upload + e.Download
@@ -352,14 +350,13 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 			}
 			key := pathKey{e.DeviceID, e.Process, e.Host, e.Outbound, e.RuleGroup, provider}
 			entry := paths[key]
-			entry.pathKey = key
 			entry.Upload += e.Upload
 			entry.Download += e.Download
 			paths[key] = entry
 			return nil
 		}
 	}
-	plan, err := q.walkPaths(ctx, start, end-1, first, u.Bucket, device, visit(false))
+	plan, err := q.walkPaths(ctx, start, end-1, first, u.Bucket, device, spec.filter, visit(false))
 	if err != nil {
 		return u, err
 	}
@@ -386,7 +383,7 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 				return u, err
 			}
 			if len(prev.missing) == 0 {
-				if _, err = q.walkPaths(ctx, before, until-1, 0, 0, device, visit(true)); err != nil {
+				if _, err = q.walkPaths(ctx, before, until-1, 0, 0, device, spec.filter, visit(true)); err != nil {
 					return u, err
 				}
 				if u.PreviousMissing == 0 {
@@ -414,7 +411,8 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 		u.Ranks[field] = out
 	}
 	u.Paths = make([]pathUsage, 0, min(len(paths), 20))
-	for _, path := range paths {
+	for key, amount := range paths {
+		path := pathUsage{key, amount.Upload, amount.Download}
 		u.Paths = keepTop(u.Paths, path, func(a, b pathUsage) bool {
 			if a.total() == b.total() {
 				return lessPath(a.pathKey, b.pathKey)
