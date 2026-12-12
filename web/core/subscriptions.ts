@@ -4,6 +4,7 @@ export interface Rule {
   quotaBytes?: number
   allProxies?: boolean
   flClash?: boolean
+  reading?: { at: number; usedBytes: number }
   include: string[]
   providers: string[]
   rates: Record<string, number>
@@ -35,9 +36,13 @@ interface ProfileCharge {
   status: "current" | "outside" | "stale" | "unavailable" | "mismatch" | "expires" | "inactive"
   report?: ProfileReport; forecast?: number; exhaustion?: number; dailyBudget?: number
 }
+interface ManualUsage {
+  at: number; baseBytes: number; addedBytes: number; usedBytes: number; until: number; partial: boolean
+  dailyBudget?: number; forecast?: number; exhaustion?: number
+}
 export interface Charge {
   id: number; name: string; active: boolean; start: number; end: number; until: number; zone: string
-  device?: string; flClash?: ProfileCharge
+  device?: string; flClash?: ProfileCharge; manual?: ManualUsage
   rawBytes: number; usedBytes: number; quotaBytes?: number; forecast?: number; exhaustion?: number; dailyBudget?: number
   pending: boolean; interrupted: boolean; inexact: boolean; historyGap: boolean; missingSourceBytes: number; coverage: string
   days: { start: number; bytes: number }[]

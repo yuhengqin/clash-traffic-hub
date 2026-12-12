@@ -85,6 +85,7 @@ type subscriptionUsage struct {
 	Inexact       bool               `json:"inexact"`
 	Coverage      string             `json:"coverage"`
 	usageEstimate
+	Manual  *manualUsage            `json:"manual,omitempty"`
 	FlClash *profileCharge          `json:"flClash,omitempty"`
 	Days    []dailyUsage            `json:"days"`
 	Top     map[string][]usageSlice `json:"top"`
@@ -235,6 +236,7 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 		}
 		u.Interrupted = len(gaps) > 0
 	}
+	var reading *subscriptionReading
 	var used charge
 	daily := map[int64]charge{}
 	top := map[string]map[usageKey]charge{"device": {}, "process": {}, "host": {}, "outbound": {}}
@@ -244,6 +246,7 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 			break
 		}
 		u.Name, u.Quota, u.Active = v.Name, v.Quota, v.Active
+		reading = v.Reading
 		start, end := max(lo, v.From), u.Until
 		if i+1 < len(p.Changes) {
 			end = min(end, p.Changes[i+1].From)
@@ -309,6 +312,10 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 		cumulative.bytes += cumulative.fraction / 1000
 		cumulative.fraction %= 1000
 		u.Days[i].Bytes = cumulative.rounded() - before
+	}
+	if !previous && reading != nil && reading.At >= u.Start && reading.At < u.Until {
+		u.Manual, err = q.manualUsage(ctx, p, u, *reading)
+		return u, err
 	}
 	if !previous && !u.Interrupted && !u.Pending && u.Active && u.End > u.Until && u.Coverage == "observed" && !u.HistoryGap && !u.Inexact && u.MissingSource == 0 {
 		u.usageEstimate = estimateUsage(u.Start, u.End, u.Until, u.Used, u.Quota)

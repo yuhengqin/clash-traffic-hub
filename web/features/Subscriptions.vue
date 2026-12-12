@@ -26,7 +26,7 @@ const saving = ref(false)
 const refreshing = ref(false)
 const error = ref(""), sourceError = ref(""), notice = ref("")
 const nameInput = ref<HTMLInputElement>()
-const draft = reactive({ id: 0, device: "", allProxies: false, flClash: false, name: "", gb: "", day: 1, zone: "", start: "", active: true, nodes: "", providers: "", rates: "" })
+const draft = reactive({ id: 0, device: "", allProxies: false, flClash: false, manual: false, manualGB: "", readAt: "", name: "", gb: "", day: 1, zone: "", start: "", active: true, nodes: "", providers: "", rates: "" })
 const history = computed(() => book.value?.plans.find(p => p.id === draft.id)?.changes.slice().reverse() ?? [])
 const sourceOptions = computed(() => sources.value?.sources.filter(s => !draft.device || draft.device === s.device) ?? [])
 const profile = computed(() => sources.value?.profiles?.[draft.device])
@@ -70,8 +70,11 @@ async function edit(id = 0, device = "") {
   const plan = book.value.plans.find(p => p.id === id)
   if (id && !plan) { error.value = "套餐已变化，请刷新。"; return }
   const rule = plan?.changes.at(-1)
+  const cycle = usage.value?.find(v => v.id === id)
+  const reading = rule?.reading && cycle && rule.reading.at >= cycle.start ? rule.reading : undefined
   Object.assign(draft, {
     id, device: plan?.device ?? device, allProxies: rule?.allProxies ?? !!device, flClash: rule?.flClash ?? false,
+    manual: !!reading, manualGB: reading ? String(reading.usedBytes / gb) : "", readAt: formatInputDateTime(reading?.at ?? Date.now()),
     name: rule?.name ?? (device ? deviceName(device) + " 套餐" : ""), gb: rule?.quotaBytes ? String(rule.quotaBytes / gb) : "",
     day: plan?.resetDay ?? 1, zone: plan?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     start: formatInputDateTime(plan?.since || Date.now()), active: rule?.active ?? true,
@@ -93,6 +96,7 @@ function useSource(s: Source) {
 }
 function linkProfile(checked: boolean) {
   draft.flClash = checked
+  if (checked) draft.manual = false
   if (checked && !draft.gb && profile.value) draft.gb = String(profile.value.quotaBytes / gb)
 }
 function back() {
@@ -105,6 +109,13 @@ async function save() {
   if (!book.value || !editable.value || saving.value) return
   const allProxies = !!draft.device && draft.allProxies
   const quotaBytes = draft.gb === "" && allProxies ? undefined : Math.round(Number(draft.gb) * gb)
+  const reading = allProxies && draft.day > 0 && !draft.flClash && draft.manual
+    ? { usedBytes: Math.round(Number(draft.manualGB) * gb), at: new Date(draft.readAt).getTime() } : undefined
+  if (reading && (draft.manualGB === "" || !Number.isSafeInteger(reading.usedBytes) || reading.usedBytes < 0 ||
+      !quotaBytes || !Number.isFinite(reading.at) || reading.at > Date.now())) {
+    error.value = "请核对总额度、本期已用量和校准时间。时间不能晚于现在。"
+    return
+  }
   const since = draft.day === 0 ? new Date(draft.start).getTime() : 0
   const include = allProxies ? [] : splitNames(draft.nodes), providers = allProxies ? [] : splitNames(draft.providers)
   if (!draft.name.trim() || (quotaBytes != null && (!Number.isSafeInteger(quotaBytes) || quotaBytes <= 0)) || !Number.isInteger(draft.day) ||
@@ -118,7 +129,7 @@ async function save() {
   try {
     const result = await api.write<{revision: number}>("subscriptions", "PUT", {
       revision: book.value.revision, id: draft.id, name: draft.name.trim(), quotaBytes, providers, include,
-      device: draft.device, allProxies, flClash: allProxies && draft.flClash,
+      device: draft.device, allProxies, reading, flClash: allProxies && draft.flClash,
       resetDay: draft.day, timeZone: draft.zone.trim(), since, active: draft.active, rates: parseRates(draft.rates),
     })
     if (result.revision !== book.value.revision + 1) throw new UnconfirmedWrite()
@@ -166,13 +177,13 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
     <form v-else class="form tariff-form" id="subscriptionForm" @submit.prevent="save" :inert="saving">
       <div class="fields">
         <label>套餐名称<input ref="nameInput" v-model="draft.name" required maxlength="120" /></label>
-        <label>总额度（GB）<input v-model="draft.gb" type="number" step="any" min="0" :required="!draft.allProxies" :placeholder="draft.allProxies ? '不清楚可留空' : ''" inputmode="decimal" /></label>
+        <label>总额度（GB）<input v-model="draft.gb" type="number" step="any" min="0" :required="!draft.allProxies || (draft.manual && draft.day > 0)" :placeholder="draft.allProxies && !draft.manual ? '不清楚可留空' : ''" inputmode="decimal" /></label>
         <label>每月重置日（0 为不重置）<input v-model.number="draft.day" type="number" min="0" max="31" :disabled="!!draft.id" required /></label>
         <label>账期时区<input v-model="draft.zone" placeholder="Asia/Shanghai" :disabled="!!draft.id" required /></label>
       </div>
       <label v-if="draft.day === 0">起算时间（浏览器本地时间）<input v-model="draft.start" type="datetime-local" :disabled="!!draft.id" required /></label>
       <label>计入设备
-        <select v-model="draft.device" :disabled="!!draft.id" @change="draft.flClash = false; draft.allProxies = false">
+        <select v-model="draft.device" :disabled="!!draft.id" @change="draft.flClash = false; draft.allProxies = false; draft.manual = false">
           <option value="">全部设备</option>
           <option v-for="d in state.data.devices" :key="d.deviceId" :value="d.deviceId">{{ deviceName(d.deviceId) }} · {{ d.deviceId }}</option>
         </select>
@@ -187,7 +198,16 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
       <template v-if="draft.allProxies">
         <NCheckbox v-if="profile || draft.flClash" :checked="draft.flClash" @update:checked="linkProfile">使用这台设备的 FlClash 订阅报告单独预测</NCheckbox>
         <p v-if="profile" class="muted">已用 {{ formatBytes(profile.usedBytes) }} / {{ formatBytes(profile.quotaBytes) }}，更新于 {{ formatDateTime(profile.updated) }}。只在该订阅与套餐账期一致时勾选。</p>
-        <p v-else-if="!refreshing && !sourceError" class="muted">尚未收到这台设备的 FlClash 报告。仍可统计设备用量。</p>
+        <template v-if="!draft.flClash && draft.day > 0">
+          <NCheckbox v-model:checked="draft.manual">用账单已用量校准本期</NCheckbox>
+          <template v-if="draft.manual">
+            <div class="fields">
+              <label>本期已用量（GB）<input v-model="draft.manualGB" type="number" step="any" min="0" required inputmode="decimal" /></label>
+              <label>校准时间（浏览器本地时间）<input v-model="draft.readAt" type="datetime-local" required /></label>
+            </div>
+            <p class="muted">请填入套餐总额度和账单上的累计用量。仅从校准时间的下一分钟起累加代理流量，新账期自动取消校准。</p>
+          </template>
+        </template>
       </template>
       <template v-else>
         <div v-if="sourceOptions.length" class="sources row">
@@ -212,6 +232,7 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
         <summary>规则历史（{{ history.length }} 版）</summary>
         <div v-for="rule in history" :key="rule.from" class="history">
           <b>{{ rule.from ? formatDateTime(rule.from) + " 起" : "首版" }}</b> · {{ rule.name }} · {{ rule.quotaBytes ? formatBytes(rule.quotaBytes) : "额度未知" }} · {{ rule.active ? "启用" : "暂停" }}
+          <p v-if="rule.reading">{{ formatDateTime(rule.reading.at) }} 校准为 {{ formatBytes(rule.reading.usedBytes) }}</p>
           <p v-if="rule.allProxies">本设备全部代理流量{{ rule.flClash ? " · 对照 FlClash 报告" : "" }}</p>
           <p v-else>{{ [...(rule.providers ?? []), ...(rule.include ?? [])].join("、") }}</p>
           <p v-for="(price,key) in rule.rates" :key>{{ key }} × {{ price / 1000 }}</p>

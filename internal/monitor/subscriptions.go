@@ -16,14 +16,15 @@ import (
 // 首次配置可按当前规则估算保留期内的历史。后续规则仅从下个分钟边界生效。
 // 账期日历固定，改变重置方式请停用旧套餐、建立独立的新套餐。
 type subscriptionRule struct {
-	AllProxies bool             `json:"allProxies,omitempty"`
-	FlClash    bool             `json:"flClash,omitempty"`
-	Name       string           `json:"name"`
-	Active     bool             `json:"active"`
-	Quota      int64            `json:"quotaBytes,omitempty"`
-	Include    []string         `json:"include"`
-	Providers  []string         `json:"providers"`
-	Rates      map[string]int64 `json:"rates"`
+	Reading    *subscriptionReading `json:"reading,omitempty"`
+	AllProxies bool                 `json:"allProxies,omitempty"`
+	FlClash    bool                 `json:"flClash,omitempty"`
+	Name       string               `json:"name"`
+	Active     bool                 `json:"active"`
+	Quota      int64                `json:"quotaBytes,omitempty"`
+	Include    []string             `json:"include"`
+	Providers  []string             `json:"providers"`
+	Rates      map[string]int64     `json:"rates"`
 }
 type subscriptionChange struct {
 	From int64 `json:"from"`
@@ -81,7 +82,8 @@ func (c subscriptionCalendar) schedule() (*billingPlan, error) {
 	return &billingPlan{ResetDay: c.ResetDay, TimeZone: c.TimeZone, loc: loc}, nil
 }
 func (e subscriptionEdit) validate(now int64) error {
-	if _, err := e.schedule(); err != nil {
+	calendar, err := e.schedule()
+	if err != nil {
 		return err
 	}
 	if (e.ResetDay == 0 && (e.Since <= 0 || e.Since > now || e.Since%minuteMS != 0)) || (e.ResetDay != 0 && e.Since != 0) {
@@ -97,6 +99,17 @@ func (e subscriptionEdit) validate(now int64) error {
 		return errors.New("请选择有效的计入设备")
 	}
 	filterCount := len(e.Include) + len(e.Providers)
+	if r := e.Reading; r != nil {
+		if !e.AllProxies || e.FlClash || e.ResetDay == 0 || e.Quota <= 0 {
+			return errors.New("手动校准需要单设备的全部代理流量、月度额度和重置日，不能同时使用 FlClash 报告")
+		}
+		if r.Used == nil || *r.Used < 0 || *r.Used > 1<<53-1 {
+			return errors.New("请填写有效的本期已用量，未使用可填 0")
+		}
+		if r.At <= 0 || r.At%minuteMS != 0 || r.At > now || r.At < calendar.cycles(time.UnixMilli(now)).Current {
+			return errors.New("校准时间须在本周期内，且不能晚于当前时间")
+		}
+	}
 	if e.FlClash && !e.AllProxies {
 		return errors.New("FlClash 的订阅报告只能与单设备全部代理流量对照")
 	}
@@ -211,6 +224,11 @@ func (s *service) saveSubscription(ctx context.Context, e subscriptionEdit) (int
 			item.Changes = item.Changes[1:]
 		}
 		if err = storage.SplitAt(tx, l, from); err != nil {
+			return 500, err
+		}
+	}
+	if e.Reading != nil {
+		if err = storage.SplitAt(tx, l, e.Reading.At+minuteMS); err != nil {
 			return 500, err
 		}
 	}
