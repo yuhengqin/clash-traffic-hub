@@ -217,6 +217,11 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 		payload.DisplayName = deviceID
 		payload.ClientSentAtMS = s.currentTime().UnixMilli()
 		payload.ClockOffsetMS = s.clockOffsetMS
+		if !payload.More {
+			s.mu.Lock()
+			payload.Providers = s.providers[deviceID]
+			s.mu.Unlock()
+		}
 		if err := s.sendUpload(ctx, client, payload); err != nil {
 			return err
 		}

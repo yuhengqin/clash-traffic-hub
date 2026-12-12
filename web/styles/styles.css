@@ -513,3 +513,10 @@ button.other span:first-child { margin-right: auto; }
   .plan .reset { margin: 0; width: 100%; }
   .fields.retention { font-size: 13px; gap: 6px; }
 }
+
+.workspace-tools { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); }
+@media (max-width: 990px) {
+  .dimensions { flex-wrap: wrap; }
+  .workspace-tools { display: flex; flex: 1 0 100%; border-top: 1px solid var(--line); padding-top: 3px; margin-top: 3px; justify-content: space-around; }
+  .workspace-tools button { flex: 1; }
+}

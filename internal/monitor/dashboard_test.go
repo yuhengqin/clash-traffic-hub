@@ -94,10 +94,18 @@ func dashboardReferences(t *testing.T, html []byte) map[string]string {
 		var ref, wantType string
 		switch strings.ToLower(tag.Name.Local) {
 		case "link":
-			if !slices.Contains(strings.Fields(strings.ToLower(attrs["rel"])), "stylesheet") {
+			rels := strings.Fields(strings.ToLower(attrs["rel"]))
+			ref = attrs["href"]
+			switch {
+			case slices.Contains(rels, "stylesheet"):
+				wantType = "text/css; charset=utf-8"
+			case slices.Contains(rels, "modulepreload"):
+				wantType = "text/javascript; charset=utf-8"
+			case slices.Contains(rels, "icon") && strings.HasSuffix(ref, ".svg"):
+				wantType = "image/svg+xml"
+			default:
 				continue
 			}
-			ref, wantType = attrs["href"], "text/css; charset=utf-8"
 		case "script":
 			if _, external := attrs["src"]; !external {
 				continue
@@ -163,6 +171,14 @@ func TestDashboardAssetRoutes(t *testing.T) {
 	t.Setenv("TRAFFIC_MONITOR_LAN_HOST", "192.168.0.105")
 	h := (&service{hubMode: true}).routes()
 	var total, transfer int
+	index, err := fs.ReadFile(webAssets, dashboardDir+"/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 首屏包括入口、图标、样式和预加载的模块。另用 Playwright 校验实际网络请求，
+	// 按需加载的窗口继续计入完整产物上限和本机、局域网资源检查。
+	initial := dashboardReferences(t, index)
+	initial["/index.html"] = "text/html; charset=utf-8"
 	missing := []string{"/app.js", "/App.vue", "/core/store.ts", "/assets/", "/styles/", "/core/", "/nonexistent.js", "/core/../index.html", "/api/traffic/%2e%2e/settings", "//index.html"}
 	checkFile := func(target string, body []byte) {
 		t.Run(target, func(t *testing.T) {
@@ -179,7 +195,7 @@ func TestDashboardAssetRoutes(t *testing.T) {
 			}
 		})
 	}
-	err := fs.WalkDir(webAssets, dashboardDir, func(name string, entry fs.DirEntry, err error) error {
+	err = fs.WalkDir(webAssets, dashboardDir, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || name == dashboardDir {
 			return err
 		}
@@ -194,7 +210,7 @@ func TestDashboardAssetRoutes(t *testing.T) {
 			return err
 		}
 		total += len(body)
-		if target != "/third-party.txt" {
+		if _, required := initial[target]; required {
 			req := localTestRequest("GET", target, nil)
 			req.Header.Set("Accept-Encoding", "gzip, deflate")
 			rec := httptest.NewRecorder()

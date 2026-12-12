@@ -189,6 +189,9 @@ func (q *trafficSnapshot) observedRange(ctx context.Context, start, end int64, d
 	}
 	if device == "" || device == local {
 		observe := func(at int64) {
+			if at/hourMS < start/hourMS || at/hourMS > end/hourMS {
+				return
+			}
 			if c[local] == nil {
 				c[local] = map[int64]uint64{}
 			}

@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"log"
 	"time"
 
@@ -68,6 +69,13 @@ func (s *service) expireTraffic(nowMS int64) error {
 	m, h, d := s.retentionPolicy()
 	l := old.Advance(nowMS, m, h, d)
 	if err = s.prepareCuts(tx, s.plan, old, nowMS); err != nil {
+		return err
+	}
+	book, err := loadSubscriptions(context.Background(), tx)
+	if err != nil {
+		return err
+	}
+	if err = s.prepareSubscriptionCuts(tx, book, old, nowMS); err != nil {
 		return err
 	}
 	if err = storage.Expire(tx, l, s.uploadURL != ""); err != nil {

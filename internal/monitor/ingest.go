@@ -145,6 +145,11 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if payload.Providers != nil {
+		s.mu.Lock()
+		s.setProvidersLocked(payload.DeviceID, payload.Providers)
+		s.mu.Unlock()
+	}
 	if earliest != math.MaxInt64 {
 		s.reads.invalidate(earliest)
 	}

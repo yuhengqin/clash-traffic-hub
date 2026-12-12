@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref, watchEffect } from "vue"
 import {
   NConfigProvider, buttonDark, checkboxDark, commonDark, dropdownDark, inputDark, popoverDark, zhCN,
 } from "naive-ui"
-import { IconApps, IconDevices, IconFilter, IconRoute, IconWorld, IconX } from "@tabler/icons-vue"
+import { IconApps, IconDevices, IconFilter, IconRoute, IconWallet, IconWorld, IconX } from "@tabler/icons-vue"
 import { canUseLocalControls, deviceMissing, dimensions, isMultiDeviceMode, setDimension, state } from "./core/store.ts"
 import { message, refresh, status, useDashboard } from "./core/dashboard.ts"
 import { changeWithUndo, undoChange, undoView } from "./core/navigation.ts"
@@ -13,9 +13,12 @@ import TopBar from "./components/TopBar.vue"
 import Filters from "./components/Filters.vue"
 import Overview from "./components/Overview.vue"
 import Explorer from "./components/Explorer.vue"
+import { usePanel } from "./core/panel.ts"
 import Settings from "./features/Settings.vue"
 import AutoSwitch from "./features/AutoSwitch.vue"
 
+const { panel, open, close } = usePanel()
+const openPlans = () => open(() => import("./features/Subscriptions.vue"))
 const { runtime, filters, analysis, settings, autoSwitch } = state
 const icons = { device: IconDevices, process: IconApps, host: IconWorld, outbound: IconRoute, rule: IconFilter }
 const visibleDimensions = computed(() => (Object.keys(dimensions) as Dimension[]).filter(
@@ -63,6 +66,9 @@ useDashboard()
           :aria-pressed="analysis.dimension === key" @click="changeWithUndo(() => setDimension(key))">
           <component :is="icons[key]" aria-hidden="true" />{{ dimensions[key] }}
         </button>
+        <div class="workspace-tools">
+          <button id="subscriptionsBtn" aria-haspopup="dialog" @click="openPlans"><IconWallet aria-hidden="true" />套餐管理</button>
+        </div>
       </nav>
       <div class="content">
         <Filters v-if="runtime.ready" />
@@ -84,6 +90,7 @@ useDashboard()
       </div>
       <Explorer v-if="runtime.ready" />
     </main>
+    <component :is="panel" v-if="panel" @close="close" />
     <Settings v-if="settings.open && canUseLocalControls()" />
     <AutoSwitch v-if="autoSwitch.open && canUseLocalControls() && settings.mihomo?.url" />
     <div role="status" aria-live="polite">

@@ -1,0 +1,167 @@
+package monitor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"traffic-monitor/internal/replication"
+)
+
+type reportedProvider struct {
+	Device  string `json:"device"`
+	Fetched int64  `json:"fetched"`
+	replication.ProviderUsage
+}
+type providerWire struct {
+	Updated time.Time `json:"updatedAt"`
+	Info    *struct {
+		Upload   *int64 `json:"upload"`
+		Download *int64 `json:"download"`
+		Total    int64  `json:"total"`
+		Expire   int64  `json:"expire"`
+	} `json:"subscriptionInfo"`
+}
+
+func (s *service) runProviders(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	for {
+		// 部分控制器没有订阅接口，失败仅影响这份可选对照数据。
+		if err := s.refreshProviders(ctx); err != nil && ctx.Err() == nil {
+			s.mu.Lock()
+			s.providerUnavailable = true
+			s.mu.Unlock()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.providerChanged:
+		}
+	}
+}
+
+func (s *service) refreshProviders(ctx context.Context) error {
+	s.mu.Lock()
+	cfg, gen := s.mihomoSettings, s.controllerGeneration
+	s.mu.Unlock()
+	if cfg.URL == "" {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.URL+"/providers/proxies", nil)
+	if err != nil {
+		return err
+	}
+	if cfg.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.Secret)
+	}
+	client := http.Client{Timeout: 10 * time.Second}
+	if s.client != nil {
+		client = *s.client
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	unavailable := errors.New("控制器暂未提供可用的订阅信息")
+	if resp.StatusCode != http.StatusOK {
+		return unavailable
+	}
+	var payload struct {
+		Providers map[string]providerWire `json:"providers"`
+	}
+	limit := &io.LimitedReader{R: resp.Body, N: 16 << 20}
+	dec := json.NewDecoder(limit)
+	if dec.Decode(&payload) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || limit.N <= 0 || payload.Providers == nil {
+		return unavailable
+	}
+	snap := replication.ProviderSnapshot{Fetched: s.currentTime().UnixMilli(), Items: []replication.ProviderUsage{}}
+	for name, p := range payload.Providers {
+		if name == "default" || strings.Contains(name, "://") || strings.TrimSpace(name) == "" {
+			continue
+		}
+		item := replication.ProviderUsage{Name: name}
+		if !p.Updated.IsZero() {
+			item.Updated = p.Updated.UnixMilli()
+		}
+		if v := p.Info; v != nil {
+			if v.Upload != nil && v.Download != nil && *v.Upload >= 0 && *v.Download >= 0 && *v.Upload <= replication.MaxMinuteBytes-*v.Download {
+				used := *v.Upload + *v.Download
+				item.Used = &used
+			}
+			if v.Total > 0 {
+				item.Total = &v.Total
+			}
+			if v.Expire > 0 && v.Expire <= 253402300799 {
+				item.Expire = v.Expire * 1000
+			}
+		}
+		snap.Items = append(snap.Items, item)
+	}
+	if !snap.Valid() {
+		return unavailable
+	}
+	sort.Slice(snap.Items, func(i, j int) bool { return snap.Items[i].Name < snap.Items[j].Name })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen != s.controllerGeneration {
+		return errors.New("采集地址已变化，请重试")
+	}
+	s.setProvidersLocked(localDeviceID(s.deviceID), &snap)
+	s.providerUnavailable = false
+	return nil
+}
+
+func (s *service) setProvidersLocked(device string, p *replication.ProviderSnapshot) {
+	if s.providers == nil {
+		s.providers = map[string]*replication.ProviderSnapshot{}
+	}
+	s.providers[device] = p
+}
+
+func (s *service) providerReports() []reportedProvider {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reports := []reportedProvider{}
+	for device, snap := range s.providers {
+		for _, item := range snap.Items {
+			reports = append(reports, reportedProvider{Device: device, Fetched: snap.Fetched, ProviderUsage: item})
+		}
+	}
+	sort.Slice(reports, func(i, j int) bool {
+		a, b := reports[i], reports[j]
+		if a.Name == b.Name {
+			if a.Fetched == b.Fetched {
+				return a.Device < b.Device
+			}
+			return a.Fetched > b.Fetched
+		}
+		return a.Name < b.Name
+	})
+	return reports
+}
+func (s *service) handleProviders(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	if r.Method == http.MethodPost {
+		if err := s.refreshProviders(r.Context()); err != nil {
+			writeError(w, 502, errors.New("无法读取本机订阅，请检查控制器是否支持订阅信息"))
+			return
+		}
+	}
+	s.mu.Lock()
+	failed := s.providerUnavailable
+	s.mu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{"sources": s.providerReports(), "unavailable": failed})
+}
