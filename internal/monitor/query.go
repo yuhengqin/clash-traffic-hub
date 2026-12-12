@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sort"
@@ -64,12 +65,12 @@ func normalizeHost(host string) string {
 	return suffix
 }
 
-func (s *service) queryAggregate(dimension string, start, end int64, raw bool, device ...string) ([]aggregatedData, error) {
+func (s *service) queryAggregate(ctx context.Context, dimension string, start, end int64, raw bool, device ...string) ([]aggregatedData, error) {
 	column, err := dimensionColumn(dimension)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.queryByFilters(column, "", nil, start, end, device...)
+	rows, err := s.queryByFilters(ctx, column, "", nil, start, end, device...)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +122,7 @@ func (s *service) hostFilterArgs(host string) (string, []any) {
 	return "host = ?", []any{host}
 }
 
-func (s *service) querySubstats(dimension, label string, start, end int64, device ...string) ([]aggregatedData, error) {
+func (s *service) querySubstats(ctx context.Context, dimension, label string, start, end int64, device ...string) ([]aggregatedData, error) {
 	column, err := dimensionColumn(dimension)
 	if err != nil {
 		return nil, err
@@ -131,12 +132,12 @@ func (s *service) querySubstats(dimension, label string, start, end int64, devic
 			return nil, errors.New("host substats require domain grouping to be enabled")
 		}
 		hostFilter, hostArgs := s.hostFilterArgs(label)
-		return s.queryByFilters("host", hostFilter, hostArgs, start, end, device...)
+		return s.queryByFilters(ctx, "host", hostFilter, hostArgs, start, end, device...)
 	}
-	return s.queryByFilters("host", column+" = ?", []any{label}, start, end, device...)
+	return s.queryByFilters(ctx, "host", column+" = ?", []any{label}, start, end, device...)
 }
 
-func (s *service) queryProxyStats(dimension, parentLabel, host string, start, end int64, device ...string) ([]aggregatedData, error) {
+func (s *service) queryProxyStats(ctx context.Context, dimension, parentLabel, host string, start, end int64, device ...string) ([]aggregatedData, error) {
 	column, err := dimensionColumn(dimension)
 	if err != nil {
 		return nil, err
@@ -144,39 +145,35 @@ func (s *service) queryProxyStats(dimension, parentLabel, host string, start, en
 	if column == "host" {
 		return nil, errors.New("host is not supported for proxy stats")
 	}
-	return s.queryByFilters("outbound", column+" = ? AND host = ?", []any{parentLabel, host}, start, end, device...)
+	return s.queryByFilters(ctx, "outbound", column+" = ? AND host = ?", []any{parentLabel, host}, start, end, device...)
 }
 
-func (s *service) queryByFilters(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) ([]aggregatedData, error) {
-	s.trafficMu.RLock()
-	defer s.trafficMu.RUnlock()
-	plan, err := s.selectRange(start, end, 0, 0)
+func (s *service) queryByFilters(ctx context.Context, groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) ([]aggregatedData, error) {
+	q, err := s.readTraffic(ctx, start, end, device)
+	if err != nil {
+		return nil, err
+	}
+	defer q.tx.Rollback()
+	plan, err := q.selectRange(ctx, start, end, 0, 0)
 	if err != nil {
 		return nil, err
 	}
 	merged := make(map[string]*aggregatedData)
 	filter, args := deviceFilter(device, extraFilter, extraArgs)
 	for _, part := range plan.spans {
-		items, err := part.group(groupColumn, filter, args, s.db)
+		items, err := part.group(ctx, groupColumn, filter, args, q.tx)
 		if err != nil {
 			return nil, err
 		}
 		mergeAggregatedDataRows(merged, items)
 	}
-	mergeAggregatedDataRows(merged, s.queryByFiltersFromBuffer(groupColumn, extraFilter, extraArgs, max(start, plan.limits.Day), end, device...))
+	mergeAggregatedDataRows(merged, q.queryByFiltersFromBuffer(groupColumn, extraFilter, extraArgs))
 	return sortedAggregatedDataRows(merged), nil
 }
 
-func (s *service) queryByFiltersFromBuffer(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) []aggregatedData {
-	if !s.includesLocalDevice(device) {
-		return nil
-	}
-	items := s.snapshotAggregateEntries(func(entry *aggregatedEntry) bool {
-		return aggregateEntryOverlapsRange(*entry, start, end)
-	})
-
+func (q *trafficSnapshot) queryByFiltersFromBuffer(groupColumn, extraFilter string, extraArgs []any) []aggregatedData {
 	merged := make(map[string]*aggregatedData)
-	for _, entry := range items {
+	for _, entry := range q.entries {
 		if !matchesAggregateEntryFilters(entry, extraFilter, extraArgs) {
 			continue
 		}

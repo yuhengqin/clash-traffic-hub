@@ -87,7 +87,7 @@ func TestCollectorAndControlLifecycle(t *testing.T) {
 		})}
 		a.collectOnce(ctx)
 		a.collectOnce(ctx)
-		rows, err := a.queryAggregate("device", prev, now.UnixMilli(), false)
+		rows, err := a.queryAggregate(context.Background(), "device", prev, now.UnixMilli(), false)
 		must(err)
 		if len(rows) != 0 || !a.collectorBaselineReady {
 			t.Fatalf("stale sample changed baseline: %+v", rows)
@@ -116,15 +116,15 @@ func TestCollectorAndControlLifecycle(t *testing.T) {
 		a.Outbound = "P1"
 		b.Outbound = "P2"
 		must(h.ingestBuckets(ctx, syncTestBatch(t, h, "sample", a, b), now.UnixMilli()))
-		det, err := h.queryProxyStats("sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)
+		det, err := h.queryProxyStats(context.Background(), "sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)
 		must(err)
-		sum, err := h.querySummaryProxyStats("sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)
+		sum, err := h.querySummaryProxyStats(context.Background(), "sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)
 		must(err)
 		if len(sum) != 2 || len(det) != 2 || sum[0] != det[0] || sum[1] != det[1] {
 			t.Fatalf("detail=%+v summary=%+v", det, sum)
 		}
 		must(h.expireTraffic(now.UnixMilli() + 40*summaryBucketSize))
-		archived, err := h.querySummaryProxyStats("sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)
+		archived, err := h.querySummaryProxyStats(context.Background(), "sourceIP", a.SourceIP, a.Host, start, start+summaryBucketSize-1)
 		must(err)
 		if len(archived) != 2 || archived[0] != det[0] || archived[1] != det[1] {
 			t.Fatalf("archived proxy breakdown: %+v", archived)

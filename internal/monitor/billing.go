@@ -1,9 +1,11 @@
 package monitor
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -167,19 +169,23 @@ func (s *service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, errors.New("请选择本周期或上周期"))
 		return
 	}
-	s.trafficMu.RLock()
-	defer s.trafficMu.RUnlock()
-	if s.plan == nil {
+	q, err := s.readTraffic(r.Context(), 0, math.MaxInt64, nil)
+	if err != nil {
+		writeError(w, 500, errors.New("无法读取套餐用量"))
+		return
+	}
+	defer q.tx.Rollback()
+	if q.plan == nil {
 		writeJSON(w, 200, nil)
 		return
 	}
 	now := s.currentTime()
-	c := s.plan.cycles(now)
+	c := q.plan.cycles(now)
 	start, end := c.Current, c.Next
 	if period == "previous" {
 		start, end = c.Previous, c.Current
 	}
-	usage, err := s.usage(start, end, now.UnixMilli())
+	usage, err := q.usage(r.Context(), start, end, now.UnixMilli())
 	if err != nil {
 		writeError(w, 500, errors.New("无法读取套餐用量"))
 		return
@@ -187,15 +193,15 @@ func (s *service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, usage)
 }
 
-func (s *service) usage(start, end, now int64) (planUsage, error) {
-	p := s.plan
+func (q *trafficSnapshot) usage(ctx context.Context, start, end, now int64) (planUsage, error) {
+	p := q.plan
 	u := planUsage{Start: start, End: end, Quota: p.QuotaBytes, Zone: p.TimeZone}
 	until := min(end, now+1)
-	plan, err := s.selectRange(start, until-1, 0, 0)
+	plan, err := q.selectRange(ctx, start, until-1, 0, 0)
 	if err != nil {
 		return u, err
 	}
-	cov, err := s.observedRange(start, until-1, "")
+	cov, err := q.observedRange(ctx, start, until-1, "")
 	if err != nil {
 		return u, err
 	}
@@ -222,7 +228,7 @@ func (s *service) usage(start, end, now int64) (planUsage, error) {
 	}
 	for _, part := range plan.spans {
 		source, args := part.source()
-		rows, err := s.db.Query(`SELECT o.value,c.value,SUM(bytes) FROM
+		rows, err := q.tx.QueryContext(ctx, `SELECT o.value,c.value,SUM(bytes) FROM
    (SELECT path_id,SUM(upload+download) bytes FROM `+source+` GROUP BY path_id) t
    JOIN paths p ON p.id=t.path_id JOIN labels o ON o.id=p.outbound
    JOIN labels c ON c.id=p.chains GROUP BY p.outbound,p.chains`, args...)
@@ -244,7 +250,7 @@ func (s *service) usage(start, end, now int64) (planUsage, error) {
 			return u, err
 		}
 	}
-	for _, e := range s.aggregateBuffer {
+	for _, e := range q.entries {
 		if e.BucketStart >= max(start, plan.limits.Day) && e.BucketStart < until && matches(e.Outbound, e.Chains) {
 			u.Used += e.Upload + e.Download
 		}

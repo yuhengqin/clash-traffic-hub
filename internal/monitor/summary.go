@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -31,21 +32,18 @@ func (s *selection) append(part segment) {
 
 // 排行与趋势采用相同的左闭右开分钟范围。先使用完整的大桶，只在边缘和
 // 跨图表刻度时下探。落在两个刻度之间且已不能拆分的整桶只计入总量。
-func (s *service) selectRange(start, end, first, bucket int64) (selection, error) {
+func (q *trafficSnapshot) selectRange(ctx context.Context, start, end, first, bucket int64) (selection, error) {
 	var out selection
 	if end < start || start < 0 || end-start > 1462*summaryBucketSize || end > 253402300799999 {
 		return out, errRange
 	}
-	l, err := storage.ReadLimits(s.db)
-	if err != nil {
-		return out, err
-	}
+	l := q.limits
 	out.limits = l
 	lo, hi := max(l.Day, start/minuteMS*minuteMS), end/minuteMS*minuteMS+minuteMS
 	if lo >= hi {
 		return out, nil
 	}
-	rows, err := s.db.Query("SELECT day,cut FROM billing_cuts WHERE day BETWEEN ? AND ?", lo/summaryBucketSize*summaryBucketSize, hi)
+	rows, err := q.tx.QueryContext(ctx, "SELECT day,cut FROM billing_cuts WHERE day BETWEEN ? AND ?", lo/summaryBucketSize*summaryBucketSize, hi)
 	if err != nil {
 		return out, err
 	}
@@ -99,7 +97,7 @@ func (part segment) source() (string, []any) {
 }
 
 // 先按路径 ID 合计，再还原名称。单维度排行只需查一次对应的字典列。
-func (part segment) group(group, filter string, args []any, db *sql.DB) ([]aggregatedData, error) {
+func (part segment) group(ctx context.Context, group, filter string, args []any, db *sql.Tx) ([]aggregatedData, error) {
 	source, bind := part.source()
 	fields := "device_id,path_id"
 	query := "SELECT " + fields + ",SUM(upload) upload,SUM(download) download,SUM(count) count FROM " + source
@@ -121,7 +119,7 @@ func (part segment) group(group, filter string, args []any, db *sql.DB) ([]aggre
 		from += " JOIN paths p ON p.id=f.path_id JOIN labels l ON l.id=p." + field
 		group = "l.value"
 	}
-	rows, err := db.Query("SELECT "+group+",SUM(upload),SUM(download),SUM(count) FROM "+from+" GROUP BY 1", bind...)
+	rows, err := db.QueryContext(ctx, "SELECT "+group+",SUM(upload),SUM(download),SUM(count) FROM "+from+" GROUP BY 1", bind...)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +136,7 @@ func (part segment) group(group, filter string, args []any, db *sql.DB) ([]aggre
 	return result, rows.Err()
 }
 
-func (s *service) querySummarySecondary(dimension, primary string, start, end int64, device ...string) ([]aggregatedData, error) {
+func (s *service) querySummarySecondary(ctx context.Context, dimension, primary string, start, end int64, device ...string) ([]aggregatedData, error) {
 	switch dimension {
 	case "host", "hostDevice":
 		group := "source_ip"
@@ -146,16 +144,16 @@ func (s *service) querySummarySecondary(dimension, primary string, start, end in
 			group = "device_id"
 		}
 		filter, args := s.hostFilterArgs(primary)
-		return s.queryByFilters(group, filter, args, start, end, device...)
+		return s.queryByFilters(ctx, group, filter, args, start, end, device...)
 	case "subdomain":
 		dimension = "host"
 	}
-	return s.querySubstats(dimension, primary, start, end, device...)
+	return s.querySubstats(ctx, dimension, primary, start, end, device...)
 }
 
-func (s *service) querySummaryProxyStats(dimension, primary, host string, start, end int64, device ...string) ([]aggregatedData, error) {
+func (s *service) querySummaryProxyStats(ctx context.Context, dimension, primary, host string, start, end int64, device ...string) ([]aggregatedData, error) {
 	if dimension != "sourceIP" && dimension != "outbound" {
 		return nil, errors.New("unsupported dimension")
 	}
-	return s.queryProxyStats(dimension, primary, host, start, end, device...)
+	return s.queryProxyStats(ctx, dimension, primary, host, start, end, device...)
 }

@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,7 @@ func TestQueryAggregate(t *testing.T) {
 		{BucketStart: 60_000, BucketEnd: 120_000, SourceIP: "192.168.1.3", Host: "a.com", Process: "curl", Outbound: "DIRECT", Chains: `["DIRECT"]`, Upload: 10, Download: 30, Count: 1},
 	})
 
-	got, err := svc.queryAggregate("sourceIP", 1, 120_000, false)
+	got, err := svc.queryAggregate(context.Background(), "sourceIP", 1, 120_000, false)
 	if err != nil {
 		t.Fatalf("queryAggregate: %v", err)
 	}
@@ -41,7 +42,7 @@ func TestQueryTrendFillsEmptyBuckets(t *testing.T) {
 		{BucketStart: 120_000, BucketEnd: 180_000, SourceIP: "192.168.1.2", Host: "b.com", Process: "chrome", Outbound: "NodeA", Chains: `["NodeA"]`, Upload: 50, Download: 20, Count: 1},
 	})
 
-	got, err := svc.queryTrend(0, 180_000, 60_000, trendFilter{})
+	got, err := svc.queryTrend(context.Background(), 0, 180_000, 60_000, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrend: %v", err)
 	}
@@ -153,7 +154,7 @@ func TestQuerySummaryAggregateSecondaryAndTrend(t *testing.T) {
 
 	start := dayStart - day
 	end := dayStart - 1
-	sources, err := svc.queryAggregate("sourceIP", start, end, false)
+	sources, err := svc.queryAggregate(context.Background(), "sourceIP", start, end, false)
 	if err != nil {
 		t.Fatalf("queryAggregate(sourceIP): %v", err)
 	}
@@ -161,7 +162,7 @@ func TestQuerySummaryAggregateSecondaryAndTrend(t *testing.T) {
 		t.Fatalf("unexpected source summary: %+v", sources)
 	}
 
-	hosts, err := svc.querySummarySecondary("sourceIP", "192.168.1.8", start, end)
+	hosts, err := svc.querySummarySecondary(context.Background(), "sourceIP", "192.168.1.8", start, end)
 	if err != nil {
 		t.Fatalf("querySummarySecondary(sourceIP): %v", err)
 	}
@@ -169,7 +170,7 @@ func TestQuerySummaryAggregateSecondaryAndTrend(t *testing.T) {
 		t.Fatalf("unexpected host secondary summary: %+v", hosts)
 	}
 
-	devices, err := svc.querySummarySecondary("host", "api.example.com", start, end)
+	devices, err := svc.querySummarySecondary(context.Background(), "host", "api.example.com", start, end)
 	if err != nil {
 		t.Fatalf("querySummarySecondary(host): %v", err)
 	}
@@ -177,7 +178,7 @@ func TestQuerySummaryAggregateSecondaryAndTrend(t *testing.T) {
 		t.Fatalf("unexpected device secondary summary: %+v", devices)
 	}
 
-	trend, err := svc.queryTrend(start, end, day, trendFilter{})
+	trend, err := svc.queryTrend(context.Background(), start, end, day, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrendSummary: %v", err)
 	}
@@ -217,7 +218,7 @@ func TestQuerySummaryIncludesCurrentDayDetailFallback(t *testing.T) {
 		},
 	})
 
-	rows, err := svc.queryAggregate("sourceIP", dayStart-day, now, false)
+	rows, err := svc.queryAggregate(context.Background(), "sourceIP", dayStart-day, now, false)
 	if err != nil {
 		t.Fatalf("queryAggregate: %v", err)
 	}
@@ -225,7 +226,7 @@ func TestQuerySummaryIncludesCurrentDayDetailFallback(t *testing.T) {
 		t.Fatalf("expected summary plus current day fallback, got %+v", rows)
 	}
 
-	hosts, err := svc.querySummarySecondary("sourceIP", "192.168.1.8", dayStart-day, now)
+	hosts, err := svc.querySummarySecondary(context.Background(), "sourceIP", "192.168.1.8", dayStart-day, now)
 	if err != nil {
 		t.Fatalf("querySummarySecondary: %v", err)
 	}
@@ -233,7 +234,7 @@ func TestQuerySummaryIncludesCurrentDayDetailFallback(t *testing.T) {
 		t.Fatalf("expected both summary and current day hosts, got %+v", hosts)
 	}
 
-	trend, err := svc.queryTrend(dayStart-day, now, day, trendFilter{})
+	trend, err := svc.queryTrend(context.Background(), dayStart-day, now, day, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrendSummary: %v", err)
 	}
@@ -274,7 +275,7 @@ func TestQueryAggregateIncludesBufferedData(t *testing.T) {
 		Count:         1,
 	}
 
-	got, err := svc.queryAggregate("sourceIP", 60_000, 180_000, false)
+	got, err := svc.queryAggregate(context.Background(), "sourceIP", 60_000, 180_000, false)
 	if err != nil {
 		t.Fatalf("queryAggregate: %v", err)
 	}
@@ -374,7 +375,7 @@ func TestQueryTrendRebucketsAggregatedMinuteData(t *testing.T) {
 		{BucketStart: 240_000, BucketEnd: 300_000, SourceIP: "192.168.1.2", Host: "a.com", Process: "chrome", Outbound: "NodeA", Chains: `["DIRECT"]`, Upload: 70, Download: 80, Count: 1},
 	})
 
-	got, err := svc.queryTrend(0, 600_000, 300_000, trendFilter{})
+	got, err := svc.queryTrend(context.Background(), 0, 600_000, 300_000, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrend: %v", err)
 	}
@@ -411,7 +412,7 @@ func TestQueryTrendIncludesBufferedData(t *testing.T) {
 		Count:         1,
 	}
 
-	got, err := svc.queryTrend(0, 120_000, 60_000, trendFilter{})
+	got, err := svc.queryTrend(context.Background(), 0, 120_000, 60_000, trendFilter{})
 	if err != nil {
 		t.Fatalf("queryTrend: %v", err)
 	}
@@ -659,7 +660,7 @@ func TestQueryAggregateHostGrouping(t *testing.T) {
 			{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "www.youtube.com", Outbound: "NodeA", Chains: `["NodeA"]`, Upload: 10, Download: 20, Count: 1},
 		})
 
-		rows, err := svc.queryAggregate("host", 0, 60_000, false)
+		rows, err := svc.queryAggregate(context.Background(), "host", 0, 60_000, false)
 		if err != nil {
 			t.Fatalf("queryAggregate: %v", err)
 		}
@@ -694,7 +695,7 @@ func TestQueryAggregateHostGrouping(t *testing.T) {
 			{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "r4---sn-xyz.googlevideo.com", Outbound: "NodeA", Chains: `["NodeA"]`, Upload: 50, Download: 80, Count: 2},
 		})
 
-		rows, err := svc.queryAggregate("host", 0, 60_000, false)
+		rows, err := svc.queryAggregate(context.Background(), "host", 0, 60_000, false)
 		if err != nil {
 			t.Fatalf("queryAggregate: %v", err)
 		}
@@ -710,7 +711,7 @@ func TestQueryAggregateHostGrouping(t *testing.T) {
 			{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.3", Host: "r4---sn-xyz.googlevideo.com", Outbound: "NodeA", Chains: `["NodeA"]`, Upload: 50, Download: 80, Count: 1},
 		})
 
-		rows, err := svc.queryAggregate("sourceIP", 0, 60_000, false)
+		rows, err := svc.queryAggregate(context.Background(), "sourceIP", 0, 60_000, false)
 		if err != nil {
 			t.Fatalf("queryAggregate: %v", err)
 		}
@@ -728,7 +729,7 @@ func TestQueryAggregateRawPassthrough(t *testing.T) {
 	})
 
 	t.Run("raw=false groups subdomains", func(t *testing.T) {
-		rows, err := svc.queryAggregate("host", 0, 60_000, false)
+		rows, err := svc.queryAggregate(context.Background(), "host", 0, 60_000, false)
 		if err != nil {
 			t.Fatalf("queryAggregate: %v", err)
 		}
@@ -741,7 +742,7 @@ func TestQueryAggregateRawPassthrough(t *testing.T) {
 	})
 
 	t.Run("raw=true bypasses grouping", func(t *testing.T) {
-		rows, err := svc.queryAggregate("host", 0, 60_000, true)
+		rows, err := svc.queryAggregate(context.Background(), "host", 0, 60_000, true)
 		if err != nil {
 			t.Fatalf("queryAggregate: %v", err)
 		}
@@ -767,7 +768,7 @@ func TestQuerySubstatsHostGrouping(t *testing.T) {
 			{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "www.youtube.com", Outbound: "NodeA", Chains: `["NodeA"]`, Upload: 10, Download: 20, Count: 1},
 		})
 
-		rows, err := svc.querySubstats("host", "googlevideo.com", 0, 60_000)
+		rows, err := svc.querySubstats(context.Background(), "host", "googlevideo.com", 0, 60_000)
 		if err != nil {
 			t.Fatalf("querySubstats: %v", err)
 		}
@@ -794,7 +795,7 @@ func TestQuerySubstatsHostGrouping(t *testing.T) {
 		if err := svc.updateDomainGroupingEnabled(false); err != nil {
 			t.Fatalf("updateDomainGroupingEnabled: %v", err)
 		}
-		_, err := svc.querySubstats("host", "googlevideo.com", 0, 60_000)
+		_, err := svc.querySubstats(context.Background(), "host", "googlevideo.com", 0, 60_000)
 		if err == nil {
 			t.Fatal("expected error for host substats when grouping disabled")
 		}
@@ -807,7 +808,7 @@ func TestQuerySubstatsHostGrouping(t *testing.T) {
 			{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "example.com", Outbound: "NodeA", Chains: `["NodeA"]`, Upload: 10, Download: 20, Count: 1},
 		})
 
-		rows, err := svc.querySubstats("host", "192.0.2.1", 0, 60_000)
+		rows, err := svc.querySubstats(context.Background(), "host", "192.0.2.1", 0, 60_000)
 		if err != nil {
 			t.Fatalf("querySubstats: %v", err)
 		}
@@ -829,7 +830,7 @@ func TestConnectionDetailsSubdomainSecondary(t *testing.T) {
 	})
 
 	// secondary is a raw subdomain — should return all source IPs for that host
-	details, err := svc.queryConnectionDetails("host", "googlevideo.com", "r1---sn-abc.googlevideo.com", 0, 60_000)
+	details, err := svc.queryConnectionDetails(context.Background(), "host", "googlevideo.com", "r1---sn-abc.googlevideo.com", 0, 60_000)
 	if err != nil {
 		t.Fatalf("queryConnectionDetails: %v", err)
 	}
@@ -845,7 +846,7 @@ func TestConnectionDetailsSubdomainSecondary(t *testing.T) {
 	}
 
 	// secondary is a source IP — existing behaviour unchanged
-	details, err = svc.queryConnectionDetails("host", "googlevideo.com", "192.168.1.2", 0, 60_000)
+	details, err = svc.queryConnectionDetails(context.Background(), "host", "googlevideo.com", "192.168.1.2", 0, 60_000)
 	if err != nil {
 		t.Fatalf("queryConnectionDetails (IP secondary): %v", err)
 	}
@@ -862,7 +863,7 @@ func TestConnectionDetailsSubdomainSecondary(t *testing.T) {
 		{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.9", Host: "64.233.170.91", DestinationIP: "64.233.170.91", Process: "chrome", Outbound: "NodeA", Chains: `["NodeA"]`, Upload: 300, Download: 700, Count: 1},
 	})
 
-	details, err = svc.queryConnectionDetails("host", "64.233.170.91", "64.233.170.91", 0, 60_000)
+	details, err = svc.queryConnectionDetails(context.Background(), "host", "64.233.170.91", "64.233.170.91", 0, 60_000)
 	if err != nil {
 		t.Fatalf("queryConnectionDetails (grouped IP host): %v", err)
 	}
@@ -885,7 +886,7 @@ func TestQueryAggregateRuleDimension(t *testing.T) {
 		BucketStart: 60_000, BucketEnd: 120_000, SourceIP: "192.168.1.2", Host: "example.com", Outbound: "NodeA", Chains: `["NodeA"]`, RuleGroup: "geosite:telegram", Upload: 7, Download: 9, Count: 1,
 	}
 
-	rows, err := svc.queryAggregate("rule", 0, 120_000, false)
+	rows, err := svc.queryAggregate(context.Background(), "rule", 0, 120_000, false)
 	if err != nil {
 		t.Fatalf("queryAggregate(rule): %v", err)
 	}
@@ -916,7 +917,7 @@ func TestQueryAggregateRuleDimension(t *testing.T) {
 	}
 
 	// Secondary drilldown: hosts matching one rule group.
-	hosts, err := svc.querySubstats("rule", "geosite:telegram", 0, 120_000)
+	hosts, err := svc.querySubstats(context.Background(), "rule", "geosite:telegram", 0, 120_000)
 	if err != nil {
 		t.Fatalf("querySubstats(rule): %v", err)
 	}
@@ -929,7 +930,7 @@ func TestQueryAggregateRuleDimension(t *testing.T) {
 	}
 
 	// Detail drilldown: one host under one rule group.
-	details, err := svc.queryConnectionDetails("rule", "geosite:telegram", "91.108.56.108", 0, 120_000)
+	details, err := svc.queryConnectionDetails(context.Background(), "rule", "geosite:telegram", "91.108.56.108", 0, 120_000)
 	if err != nil {
 		t.Fatalf("queryConnectionDetails(rule): %v", err)
 	}
@@ -962,7 +963,7 @@ func TestQuerySummaryRuleDimension(t *testing.T) {
 	start := dayStart - day
 	end := dayStart - 1
 
-	rows, err := svc.queryAggregate("rule", start, end, false)
+	rows, err := svc.queryAggregate(context.Background(), "rule", start, end, false)
 	if err != nil {
 		t.Fatalf("queryAggregate(rule): %v", err)
 	}
@@ -970,7 +971,7 @@ func TestQuerySummaryRuleDimension(t *testing.T) {
 		t.Fatalf("unexpected rule summary: %+v", rows)
 	}
 
-	hosts, err := svc.querySummarySecondary("rule", "geosite:telegram", start, end)
+	hosts, err := svc.querySummarySecondary(context.Background(), "rule", "geosite:telegram", start, end)
 	if err != nil {
 		t.Fatalf("querySummarySecondary(rule): %v", err)
 	}
@@ -988,7 +989,7 @@ func TestRuleDimensionHidesUnknownButShowsMatch(t *testing.T) {
 	})
 
 	// Detail mode: "unknown" is hidden; real catch-all "match" stays.
-	rows, err := svc.queryAggregate("rule", 0, 60_000, false)
+	rows, err := svc.queryAggregate(context.Background(), "rule", 0, 60_000, false)
 	if err != nil {
 		t.Fatalf("queryAggregate(rule): %v", err)
 	}
@@ -1015,7 +1016,7 @@ func TestRuleDimensionHidesUnknownButShowsMatch(t *testing.T) {
 		{BucketStart: dayStart - day, BucketEnd: dayStart - day + 60000, SourceIP: "192.168.1.2", Host: "catchall2.example.com", Outbound: "NodeB", Chains: `["NodeB"]`, RuleGroup: "match", Upload: 7, Download: 8, Count: 1},
 		{BucketStart: dayStart - day, BucketEnd: dayStart - day + 60000, SourceIP: "192.168.1.2", Host: "old2.example.com", Outbound: "DIRECT", Chains: `["DIRECT"]`, RuleGroup: "unknown", Upload: 99, Download: 99, Count: 1},
 	})
-	summaryRows, err := svc.queryAggregate("rule", dayStart-day, dayStart-1, false)
+	summaryRows, err := svc.queryAggregate(context.Background(), "rule", dayStart-day, dayStart-1, false)
 	if err != nil {
 		t.Fatalf("queryAggregate(rule): %v", err)
 	}

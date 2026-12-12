@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -14,11 +15,17 @@ const (
 )
 
 type Limits struct{ Minute, Hour, Day int64 }
-type reader interface{ QueryRow(string, ...any) *sql.Row }
+type reader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
 
 func ReadLimits(db reader) (Limits, error) {
+	return ReadLimitsContext(context.Background(), db)
+}
+
+func ReadLimitsContext(ctx context.Context, db reader) (Limits, error) {
 	var l Limits
-	err := db.QueryRow("SELECT minute_start,hour_start,day_start FROM retention").Scan(&l.Minute, &l.Hour, &l.Day)
+	err := db.QueryRowContext(ctx, "SELECT minute_start,hour_start,day_start FROM retention").Scan(&l.Minute, &l.Hour, &l.Day)
 	return l, err
 }
 

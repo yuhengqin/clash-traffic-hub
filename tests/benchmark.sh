@@ -9,7 +9,10 @@ for rev in c46cb2b HEAD; do
   mkdir "$tmp/$rev"
   git archive "$rev" internal go.mod go.sum > "$tmp/src.tar"
   tar xf "$tmp/src.tar" -C "$tmp/$rev"
-  cp tests/history_benchmark.go.txt "$tmp/$rev/internal/monitor/history_benchmark_test.go"
-  if [ "$rev" = c46cb2b ]; then sed "s/s.queryAggregate(/s.querySummaryAggregate(/" tests/history_benchmark.go.txt > "$tmp/$rev/internal/monitor/history_benchmark_test.go"; fi
+  if [ "$rev" = c46cb2b ]; then
+    sed 's/s.queryAggregate(context.Background(), /s.querySummaryAggregate(/;s/s.queryTrend(context.Background(), /s.queryTrend(/' tests/history_benchmark.go.txt
+  else
+    cat tests/history_benchmark.go.txt
+  fi > "$tmp/$rev/internal/monitor/history_benchmark_test.go"
   (cd "$tmp/$rev" && go test ./internal/monitor -run '^TestHistoryBenchmark$' -count=1 -v)
 done

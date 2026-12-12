@@ -22,7 +22,7 @@ func (s *service) handleAggregate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	raw := r.URL.Query().Get("raw") == "1"
-	data, err := s.queryAggregate(dimension, start, end, raw, device)
+	data, err := s.queryAggregate(r.Context(), dimension, start, end, raw, device)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -56,9 +56,9 @@ func (s *service) handleSubstats(w http.ResponseWriter, r *http.Request) {
 		if dimension == "host" && s.currentDomainGroupingEnabled() {
 			dimension = "subdomain"
 		}
-		data, err = s.querySummarySecondary(dimension, label, start, end, device)
+		data, err = s.querySummarySecondary(r.Context(), dimension, label, start, end, device)
 	} else {
-		data, err = s.querySubstats(dimension, label, start, end, device)
+		data, err = s.querySubstats(r.Context(), dimension, label, start, end, device)
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -90,9 +90,9 @@ func (s *service) handleProxyStats(w http.ResponseWriter, r *http.Request) {
 
 	var data []aggregatedData
 	if r.URL.Query().Get("summary") == "1" {
-		data, err = s.querySummaryProxyStats(dimension, parentLabel, host, start, end, device)
+		data, err = s.querySummaryProxyStats(r.Context(), dimension, parentLabel, host, start, end, device)
 	} else {
-		data, err = s.queryProxyStats(dimension, parentLabel, host, start, end, device)
+		data, err = s.queryProxyStats(r.Context(), dimension, parentLabel, host, start, end, device)
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -124,14 +124,14 @@ func (s *service) handleDevicesByHost(w http.ResponseWriter, r *http.Request) {
 	var data []aggregatedData
 	if r.URL.Query().Get("group") == "device" {
 		if r.URL.Query().Get("summary") == "1" {
-			data, err = s.querySummarySecondary("hostDevice", host, start, end, device)
+			data, err = s.querySummarySecondary(r.Context(), "hostDevice", host, start, end, device)
 		} else {
-			data, err = s.queryByFilters("device_id", hostFilter, hostArgs, start, end, device)
+			data, err = s.queryByFilters(r.Context(), "device_id", hostFilter, hostArgs, start, end, device)
 		}
 	} else if r.URL.Query().Get("summary") == "1" {
-		data, err = s.querySummarySecondary("host", host, start, end, device)
+		data, err = s.querySummarySecondary(r.Context(), "host", host, start, end, device)
 	} else {
-		data, err = s.queryByFilters("source_ip", hostFilter, hostArgs, start, end, device)
+		data, err = s.queryByFilters(r.Context(), "source_ip", hostFilter, hostArgs, start, end, device)
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -160,7 +160,7 @@ func (s *service) handleDevicesByProxyHost(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	data, err := s.queryByFilters(
+	data, err := s.queryByFilters(r.Context(),
 		"source_ip",
 		"outbound = ? AND host = ?",
 		[]any{proxy, host},
@@ -206,7 +206,7 @@ func (s *service) handleTrend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope.offset = offset * minuteMS
-	data, err := s.queryTrend(start, end, bucket, scope, device)
+	data, err := s.queryTrend(r.Context(), start, end, bucket, scope, device)
 	if err != nil {
 		if errors.Is(err, errRange) {
 			writeError(w, http.StatusBadRequest, err)
@@ -244,7 +244,7 @@ func (s *service) handleConnectionDetails(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	data, err := s.queryConnectionDetails(dimension, primary, secondary, start, end, device)
+	data, err := s.queryConnectionDetails(r.Context(), dimension, primary, secondary, start, end, device)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

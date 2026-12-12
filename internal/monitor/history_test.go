@@ -77,7 +77,7 @@ func TestTieredHistoryAndReceiptsAcrossRestart(t *testing.T) {
 		if post(p) != 0 {
 			t.Fatal("retained data rejected")
 		}
-		rows, err := h.queryAggregate("process", original.BucketStart, original.BucketStart+summaryBucketSize-1, true, "mac")
+		rows, err := h.queryAggregate(context.Background(), "process", original.BucketStart, original.BucketStart+summaryBucketSize-1, true, "mac")
 		mustOK(t, err)
 		if len(rows) != 1 || rows[0].Label != b.Process || rows[0].Upload != b.Upload || rows[0].Download != original.Download || rows[0].Count != 7 {
 			t.Fatalf("retry: %+v", rows)
@@ -94,7 +94,7 @@ func TestTieredHistoryAndReceiptsAcrossRestart(t *testing.T) {
 	post(syncTestBatch(t, h, "win", b))
 	check("minutes", 2)
 	for _, dim := range []string{"device", "host", "outbound", "process", "rule", "sourceIP"} {
-		rows, err := h.queryAggregate(dim, end-63*summaryBucketSize, end-1, true)
+		rows, err := h.queryAggregate(context.Background(), dim, end-63*summaryBucketSize, end-1, true)
 		mustOK(t, err)
 		var total int64
 		for _, row := range rows {
@@ -129,17 +129,17 @@ func TestCoverageAndIdleReplication(t *testing.T) {
 	mustOK(t, a.syncOnce(ctx))
 	start := now.UnixMilli()
 	for _, s := range []*service{a, h} {
-		points, err := s.queryTrend(start-minuteMS, start+minuteMS-1, minuteMS, trendFilter{}, "agent")
+		points, err := s.queryTrend(context.Background(), start-minuteMS, start+minuteMS-1, minuteMS, trendFilter{}, "agent")
 		mustOK(t, err)
 		if len(points) != 2 || points[0].Coverage != "unobserved" || points[1].Coverage != "observed" || points[1].Upload != 0 {
 			t.Fatalf("idle: %+v", points)
 		}
-		points, err = s.queryTrend(start-minuteMS, start, summaryBucketSize, trendFilter{offset: -(start - minuteMS) % summaryBucketSize}, "agent")
+		points, err = s.queryTrend(context.Background(), start-minuteMS, start, summaryBucketSize, trendFilter{offset: -(start - minuteMS) % summaryBucketSize}, "agent")
 		mustOK(t, err)
 		if points[0].Coverage != "partial" {
 			t.Fatalf("%+v", points)
 		}
-		rows, err := s.queryAggregate("host", start, start, true)
+		rows, err := s.queryAggregate(context.Background(), "host", start, start, true)
 		mustOK(t, err)
 		if len(rows) != 0 {
 			t.Fatal("idle marker created a ranking")
@@ -180,7 +180,7 @@ func TestProtectedOfflineUploadBeyondAllTiers(t *testing.T) {
 		t.Fatal("acknowledged records left behind")
 	}
 	for _, s := range []*service{a, h} {
-		rows, err := s.queryAggregate("host", now.UnixMilli()-69*summaryBucketSize, now.UnixMilli(), true)
+		rows, err := s.queryAggregate(context.Background(), "host", now.UnixMilli()-69*summaryBucketSize, now.UnixMilli(), true)
 		mustOK(t, err)
 		if len(rows) != 1 || rows[0].Upload != 43 {
 			t.Fatalf("offline: %+v", rows)
@@ -255,7 +255,7 @@ func TestPlanSettingsAndColdBillingEdge(t *testing.T) {
 	if u := get(); u.Used != 27 || u.Inexact {
 		t.Fatal(u)
 	}
-	rows, err := s.queryAggregate("process", start, get().End-1, true)
+	rows, err := s.queryAggregate(context.Background(), "process", start, get().End-1, true)
 	mustOK(t, err)
 	if len(rows) != 1 || rows[0].Total != 36 {
 		t.Fatalf("cycle ranking %+v", rows)
@@ -312,7 +312,7 @@ func TestMixedTiersUseEachMinuteOnce(t *testing.T) {
 				want += r.Upload
 			}
 		}
-		data, err := hub.queryAggregate("host", tc.from, tc.to-1, true)
+		data, err := hub.queryAggregate(context.Background(), "host", tc.from, tc.to-1, true)
 		mustOK(t, err)
 		if len(data) != 1 || data[0].Upload != want {
 			t.Fatalf("%+v ranking %+v want %d", tc, data, want)
@@ -320,7 +320,7 @@ func TestMixedTiersUseEachMinuteOnce(t *testing.T) {
 		scope, err := hub.trendScope("process", "curl", true)
 		mustOK(t, err)
 		scope.offset = tc.offset
-		trend, err := hub.queryTrend(tc.from, tc.to-1, tc.grain, scope, "agent")
+		trend, err := hub.queryTrend(context.Background(), tc.from, tc.to-1, tc.grain, scope, "agent")
 		mustOK(t, err)
 		var sum int64
 		for _, p := range trend {
@@ -335,12 +335,12 @@ func TestMixedTiersUseEachMinuteOnce(t *testing.T) {
 	}
 	// 已淘汰的分钟不能再按分钟拆分，亦不能返回看似有效的空明细。
 	at := end - 10*summaryBucketSize + minuteMS
-	p, err := hub.queryTrend(at, at+minuteMS-1, minuteMS, trendFilter{})
+	p, err := hub.queryTrend(context.Background(), at, at+minuteMS-1, minuteMS, trendFilter{})
 	mustOK(t, err)
 	if !p[0].Inexact || p[0].Precision != "hour" || p[0].Upload != 0 {
 		t.Fatalf("%+v", p)
 	}
-	if _, err = hub.queryConnectionDetails("process", "curl", "example.com", at, end); err == nil {
+	if _, err = hub.queryConnectionDetails(context.Background(), "process", "curl", "example.com", at, end); err == nil {
 		t.Fatal("detail unavailable")
 	}
 }

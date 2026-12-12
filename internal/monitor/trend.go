@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"errors"
 	"math/bits"
 )
@@ -35,11 +36,14 @@ func (s *service) trendScope(dimension, label string, _ bool) (trendFilter, erro
 
 var errRange = errors.New("查询范围无效，请选择四年以内的区间")
 
-func (s *service) queryTrend(start, end, bucket int64, scope trendFilter, device ...string) ([]trendPoint, error) {
-	s.trafficMu.RLock()
-	defer s.trafficMu.RUnlock()
+func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scope trendFilter, device ...string) ([]trendPoint, error) {
+	q, err := s.readTraffic(ctx, start, end, device)
+	if err != nil {
+		return nil, err
+	}
+	defer q.tx.Rollback()
 	first := start - ((start%bucket + scope.offset%bucket + bucket) % bucket)
-	plan, err := s.selectRange(start, end, first, bucket)
+	plan, err := q.selectRange(ctx, start, end, first, bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -48,12 +52,15 @@ func (s *service) queryTrend(start, end, bucket int64, scope trendFilter, device
 	if scope.deviceID != "" && selected == "" {
 		selected = scope.deviceID
 	}
-	cov, err := s.observedRange(start, end, selected)
+	cov, err := q.observedRange(ctx, start, end, selected)
 	if err != nil {
 		return nil, err
 	}
 	now := s.currentTime().UnixMilli()
 	for i := range points {
+		if i%256 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		p := &points[i]
 		p.Timestamp = max(start, first+int64(i)*bucket)
 		hi := min(end+1, first+int64(i+1)*bucket, now+1)
@@ -87,23 +94,21 @@ func (s *service) queryTrend(start, end, bucket int64, scope trendFilter, device
 		if part.unplaced {
 			mark(part, false)
 		}
-		if err := s.addTrend(part, filter, args, points, start, first, bucket); err != nil {
+		if err := q.addTrend(ctx, part, filter, args, points, start, first, bucket); err != nil {
 			return nil, err
 		}
 	}
-	if s.includesLocalDevice(device) {
-		for _, e := range s.aggregateBuffer {
-			if aggregateEntryOverlapsRange(*e, max(start, plan.limits.Day), end) && matchesAggregateEntryFilters(*e, scope.minuteFilter, scope.args) {
-				p := &points[slot(e.BucketStart)]
-				p.Upload += e.Upload
-				p.Download += e.Download
-			}
+	for _, e := range q.entries {
+		if matchesAggregateEntryFilters(e, scope.minuteFilter, scope.args) {
+			p := &points[slot(e.BucketStart)]
+			p.Upload += e.Upload
+			p.Download += e.Download
 		}
 	}
 	return points, nil
 }
 
-func (s *service) addTrend(part segment, filter string, args []any, points []trendPoint, start, first, bucket int64) error {
+func (q *trafficSnapshot) addTrend(ctx context.Context, part segment, filter string, args []any, points []trendPoint, start, first, bucket int64) error {
 	src, bind := part.source()
 	if filter != "" && filter != "device_id = ?" {
 		src = "(SELECT * FROM " + src + ") JOIN attributes USING(path_id) WHERE " + filter
@@ -111,7 +116,7 @@ func (s *service) addTrend(part segment, filter string, args []any, points []tre
 		src += " AND " + filter
 	}
 	bind = append(bind, args...)
-	rows, err := s.db.Query(`SELECT (MAX(bucket_start,?)-?)/?,SUM(upload),SUM(download) FROM `+src+" GROUP BY 1",
+	rows, err := q.tx.QueryContext(ctx, `SELECT (MAX(bucket_start,?)-?)/?,SUM(upload),SUM(download) FROM `+src+" GROUP BY 1",
 		append([]any{start, first, bucket}, bind...)...)
 	if err != nil {
 		return err
@@ -136,12 +141,12 @@ func (s *service) addTrend(part segment, filter string, args []any, points []tre
 // 每台参与采集的设备都需要采样证据。纯接收 Hub 不占用采样分母。
 type coverage map[string]map[int64]uint64
 
-func (s *service) observedRange(start, end int64, device string) (coverage, error) {
+func (q *trafficSnapshot) observedRange(ctx context.Context, start, end int64, device string) (coverage, error) {
 	c := coverage{}
 	if device != "" {
 		c[device] = map[int64]uint64{}
 	}
-	rows, err := s.db.Query(`SELECT device_id,hour,mask FROM observations WHERE hour BETWEEN ? AND ? AND (?='' OR device_id=?)`, start/hourMS*hourMS, end, device, device)
+	rows, err := q.tx.QueryContext(ctx, `SELECT device_id,hour,mask FROM observations WHERE hour BETWEEN ? AND ? AND (?='' OR device_id=?)`, start/hourMS*hourMS, end, device, device)
 	if err != nil {
 		return nil, err
 	}
@@ -161,9 +166,9 @@ func (s *service) observedRange(start, end int64, device string) (coverage, erro
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	local := localDeviceID(s.deviceID)
+	local := q.local
 	if device == "" {
-		ids, err := s.db.Query("SELECT device_id FROM devices WHERE device_id<>? OR ?", local, s.currentMihomoSettings().URL != "")
+		ids, err := q.tx.QueryContext(ctx, "SELECT device_id FROM devices WHERE device_id<>? OR ?", local, q.collecting)
 		if err != nil {
 			return nil, err
 		}
@@ -188,10 +193,10 @@ func (s *service) observedRange(start, end int64, device string) (coverage, erro
 			}
 			c[local][at/hourMS*hourMS] |= 1 << (at / minuteMS % 60)
 		}
-		for at := range s.observed {
+		for _, at := range q.observed {
 			observe(at)
 		}
-		for _, e := range s.aggregateBuffer {
+		for _, e := range q.entries {
 			observe(e.BucketStart)
 		}
 	}

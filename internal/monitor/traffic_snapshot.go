@@ -1,0 +1,53 @@
+package monitor
+
+import (
+	"context"
+	"database/sql"
+
+	"traffic-monitor/internal/storage"
+)
+
+// 同一次查询的 SQL 和内存增量必须对应同一个刷盘时刻。
+// 只复制与选区重叠的值，不保留指向可变缓冲的指针。
+type trafficSnapshot struct {
+	tx         *sql.Tx
+	limits     storage.Limits
+	entries    []aggregatedEntry
+	observed   []int64
+	local      string
+	collecting bool
+	plan       *billingPlan
+}
+
+func (s *service) readTraffic(ctx context.Context, start, end int64, device []string) (*trafficSnapshot, error) {
+	s.trafficMu.RLock()
+	defer s.trafficMu.RUnlock()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	// SQLite 的延迟事务在第一次读取时才固定 WAL 快照，必须在释放读锁之前读取。
+	limits, err := storage.ReadLimitsContext(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	q := &trafficSnapshot{tx: tx, limits: limits, local: localDeviceID(s.deviceID), collecting: s.currentMihomoSettings().URL != "", plan: s.plan}
+	if s.includesLocalDevice(device) {
+		for _, entry := range s.aggregateBuffer {
+			if aggregateEntryOverlapsRange(*entry, max(start, limits.Day), end) {
+				q.entries = append(q.entries, *entry)
+			}
+		}
+		for at := range s.observed {
+			if at+minuteMS > start && at <= end {
+				q.observed = append(q.observed, at)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return q, nil
+}

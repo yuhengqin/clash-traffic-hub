@@ -34,7 +34,7 @@ func TestCurrentMinuteAndRuleIdentity(t *testing.T) {
 			{Host: "a.example", RuleGroup: "port:8443", Upload: 20},
 		}, now.UnixMilli()))
 		for _, svc := range []*service{agent, hub} {
-			rows, err := svc.queryAggregate("rule", now.UnixMilli()-minuteMS, now.UnixMilli(), false)
+			rows, err := svc.queryAggregate(context.Background(), "rule", now.UnixMilli()-minuteMS, now.UnixMilli(), false)
 			mustOK(t, err)
 			if len(rows) != 2 || rows[0].Upload != int64(20*i) || rows[1].Upload != int64(10*i) {
 				t.Fatalf("%s cycle %d: %+v", svc.deviceID, i, rows)
@@ -227,7 +227,7 @@ func TestFirstBindingWithPartialHubAndExactBatches(t *testing.T) {
 	mustOK(t, err)
 	connectSyncTestAgent(t, a, h.routes())
 	mustOK(t, a.syncOnce(ctx))
-	rows, err := h.queryAggregate("device", now.UnixMilli()-2*summaryBucketSize, now.UnixMilli()-1, true, "mac")
+	rows, err := h.queryAggregate(context.Background(), "device", now.UnixMilli()-2*summaryBucketSize, now.UnixMilli()-1, true, "mac")
 	mustOK(t, err)
 	if len(rows) != 1 || rows[0].Upload != 2*replication.BatchSize {
 		t.Fatalf("exact batches: %+v", rows)
@@ -354,7 +354,7 @@ func TestQueuedIngestAdjustsSummaryAcrossMidnight(t *testing.T) {
 	// 请求时间早于午夜，等待写锁期间上个 UTC 日已完成汇总。
 	batch.Buckets[0].Upload = 15
 	mustOK(t, h.ingestBuckets(ctx, batch, received))
-	rows, err := h.queryAggregate("device", midnight.UnixMilli()-summaryBucketSize, midnight.UnixMilli()-1, true, "mac")
+	rows, err := h.queryAggregate(context.Background(), "device", midnight.UnixMilli()-summaryBucketSize, midnight.UnixMilli()-1, true, "mac")
 	mustOK(t, err)
 	if len(rows) != 1 || rows[0].Upload != 15 {
 		t.Fatalf("stale rollup: %+v", rows)

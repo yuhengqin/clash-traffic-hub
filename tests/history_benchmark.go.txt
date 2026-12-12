@@ -56,7 +56,7 @@ func TestHistoryBenchmark(t *testing.T) {
 			}
 			var got int64
 			if kind == "host" {
-				rows, e := s.queryAggregate("host", end-30*summaryBucketSize, end-1, true)
+				rows, e := s.queryAggregate(context.Background(), "host", end-30*summaryBucketSize, end-1, true)
 				mustOK(t, e)
 				if len(rows) != 32 {
 					t.Fatal(len(rows))
@@ -65,7 +65,7 @@ func TestHistoryBenchmark(t *testing.T) {
 					got += r.Upload
 				}
 			} else {
-				rows, e := s.queryTrend(end-30*summaryBucketSize, end-1, summaryBucketSize, scope)
+				rows, e := s.queryTrend(context.Background(), end-30*summaryBucketSize, end-1, summaryBucketSize, scope)
 				mustOK(t, e)
 				for _, r := range rows {
 					got += r.Upload

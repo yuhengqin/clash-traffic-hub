@@ -1,22 +1,21 @@
 package monitor
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"sort"
 	"strings"
-	"traffic-monitor/internal/storage"
 )
 
-func (s *service) queryConnectionDetails(dimension, primary, secondary string, start, end int64, device ...string) ([]connectionDetail, error) {
-	s.trafficMu.RLock()
-	defer s.trafficMu.RUnlock()
-
-	limits, err := storage.ReadLimits(s.db)
+func (s *service) queryConnectionDetails(ctx context.Context, dimension, primary, secondary string, start, end int64, device ...string) ([]connectionDetail, error) {
+	q, err := s.readTraffic(ctx, start, end, device)
 	if err != nil {
 		return nil, err
 	}
-	if start < limits.Minute {
+	defer q.tx.Rollback()
+
+	if start < q.limits.Minute {
 		return nil, fmt.Errorf("部分时段的连接明细已过期，请缩短查询范围")
 	}
 	filter, args, err := detailFilter(dimension, primary, secondary)
@@ -39,7 +38,7 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 	}
 
 	sqlFilter, sqlArgs := deviceFilter(device, filter, args)
-	rows, err := s.db.Query(`
+	rows, err := q.tx.QueryContext(ctx, `
 		SELECT device_id, destination_ip,
 		       source_ip,
 		       process,
@@ -85,20 +84,13 @@ func (s *service) queryConnectionDetails(dimension, primary, secondary string, s
 		return nil, err
 	}
 
-	mergeConnectionDetailRows(merged, s.queryConnectionDetailsFromBuffer(filter, args, start, end, device...))
+	mergeConnectionDetailRows(merged, q.queryConnectionDetailsFromBuffer(filter, args))
 	return sortedConnectionDetailRows(merged), nil
 }
 
-func (s *service) queryConnectionDetailsFromBuffer(filter string, args []any, start, end int64, device ...string) []connectionDetail {
-	if !s.includesLocalDevice(device) {
-		return nil
-	}
-	items := s.snapshotAggregateEntries(func(entry *aggregatedEntry) bool {
-		return aggregateEntryOverlapsRange(*entry, start, end)
-	})
-
+func (q *trafficSnapshot) queryConnectionDetailsFromBuffer(filter string, args []any) []connectionDetail {
 	merged := make(map[string]*connectionDetail)
-	for _, entry := range items {
+	for _, entry := range q.entries {
 		if !matchesAggregateEntryFilters(entry, filter, args) {
 			continue
 		}
