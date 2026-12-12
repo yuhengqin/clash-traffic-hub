@@ -90,18 +90,18 @@ func (s *service) handleDevicesByHost(r *http.Request) trafficResult {
 		return trafficResult{http.StatusBadRequest, errors.New("host is required")}
 	}
 
-	hostFilter, hostArgs := s.hostFilterArgs(host)
+	hostFilter := pathFilter{s.hostTerm(host)}
 	var data []aggregatedData
 	if r.URL.Query().Get("group") == "device" {
 		if r.URL.Query().Get("summary") == "1" {
 			data, err = s.querySummarySecondary(r.Context(), "hostDevice", host, start, end, device)
 		} else {
-			data, err = s.queryByFilters(r.Context(), "device_id", hostFilter, hostArgs, start, end, device)
+			data, err = s.queryByFilters(r.Context(), "device_id", hostFilter, start, end, device)
 		}
 	} else if r.URL.Query().Get("summary") == "1" {
 		data, err = s.querySummarySecondary(r.Context(), "host", host, start, end, device)
 	} else {
-		data, err = s.queryByFilters(r.Context(), "source_ip", hostFilter, hostArgs, start, end, device)
+		data, err = s.queryByFilters(r.Context(), "source_ip", hostFilter, start, end, device)
 	}
 	if err != nil {
 		return trafficResult{http.StatusInternalServerError, err}
@@ -124,8 +124,7 @@ func (s *service) handleDevicesByProxyHost(r *http.Request) trafficResult {
 
 	data, err := s.queryByFilters(r.Context(),
 		"source_ip",
-		"outbound = ? AND host = ?",
-		[]any{proxy, host},
+		pathFilter{equal("outbound", proxy), equal("host", host)},
 		start,
 		end,
 		device,

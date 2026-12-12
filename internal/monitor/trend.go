@@ -7,9 +7,9 @@ import (
 )
 
 type trendFilter struct {
-	offset                 int64
-	deviceID, minuteFilter string
-	args                   []any
+	offset   int64
+	deviceID string
+	filter   pathFilter
 }
 
 func (s *service) trendScope(dimension, label string, _ bool) (trendFilter, error) {
@@ -24,12 +24,12 @@ func (s *service) trendScope(dimension, label string, _ bool) (trendFilter, erro
 	if err != nil {
 		return q, err
 	}
-	q.minuteFilter, q.args = column+" = ?", []any{label}
+	q.filter = pathFilter{equal(column, label)}
 	if dimension == "device" {
 		q.deviceID = label
 	}
 	if column == "host" {
-		q.minuteFilter, q.args = s.hostFilterArgs(label)
+		q.filter = pathFilter{s.hostTerm(label)}
 	}
 	return q, nil
 }
@@ -89,7 +89,7 @@ func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scop
 	for _, gap := range plan.missing {
 		mark(gap, true)
 	}
-	filter, args := deviceFilter(device, scope.minuteFilter, scope.args)
+	filter, args := scope.filter.sql(device)
 	for _, part := range plan.spans {
 		if part.unplaced {
 			mark(part, false)
@@ -99,7 +99,7 @@ func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scop
 		}
 	}
 	for _, e := range q.entries {
-		if matchesAggregateEntryFilters(e, scope.minuteFilter, scope.args) {
+		if scope.filter.match(e) {
 			p := &points[slot(e.BucketStart)]
 			p.Upload += e.Upload
 			p.Download += e.Download

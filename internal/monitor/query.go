@@ -72,7 +72,7 @@ func (s *service) queryAggregate(ctx context.Context, dimension string, start, e
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.queryByFilters(ctx, column, "", nil, start, end, device...)
+	rows, err := s.queryByFilters(ctx, column, nil, start, end, device...)
 	if err != nil {
 		return nil, err
 	}
@@ -115,15 +115,6 @@ func groupHostRows(rows []aggregatedData) []aggregatedData {
 	return sortedAggregatedDataRows(merged)
 }
 
-// hostFilterArgs returns a SQL filter and args for matching a host column.
-// When domain grouping is enabled, expands a normalized host to also match subdomains via LIKE.
-func (s *service) hostFilterArgs(host string) (string, []any) {
-	if s.currentDomainGroupingEnabled() {
-		return "(host = ? OR host LIKE ?)", []any{host, "%." + host}
-	}
-	return "host = ?", []any{host}
-}
-
 func (s *service) querySubstats(ctx context.Context, dimension, label string, start, end int64, device ...string) ([]aggregatedData, error) {
 	column, err := dimensionColumn(dimension)
 	if err != nil {
@@ -133,10 +124,9 @@ func (s *service) querySubstats(ctx context.Context, dimension, label string, st
 		if !s.currentDomainGroupingEnabled() {
 			return nil, errors.New("host substats require domain grouping to be enabled")
 		}
-		hostFilter, hostArgs := s.hostFilterArgs(label)
-		return s.queryByFilters(ctx, "host", hostFilter, hostArgs, start, end, device...)
+		return s.queryByFilters(ctx, "host", pathFilter{s.hostTerm(label)}, start, end, device...)
 	}
-	return s.queryByFilters(ctx, "host", column+" = ?", []any{label}, start, end, device...)
+	return s.queryByFilters(ctx, "host", pathFilter{equal(column, label)}, start, end, device...)
 }
 
 func (s *service) queryProxyStats(ctx context.Context, dimension, parentLabel, host string, start, end int64, device ...string) ([]aggregatedData, error) {
@@ -147,10 +137,10 @@ func (s *service) queryProxyStats(ctx context.Context, dimension, parentLabel, h
 	if column == "host" {
 		return nil, errors.New("host is not supported for proxy stats")
 	}
-	return s.queryByFilters(ctx, "outbound", column+" = ? AND host = ?", []any{parentLabel, host}, start, end, device...)
+	return s.queryByFilters(ctx, "outbound", pathFilter{equal(column, parentLabel), equal("host", host)}, start, end, device...)
 }
 
-func (s *service) queryByFilters(ctx context.Context, groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) ([]aggregatedData, error) {
+func (s *service) queryByFilters(ctx context.Context, groupColumn string, extraFilter pathFilter, start, end int64, device ...string) ([]aggregatedData, error) {
 	q, err := s.readTraffic(ctx, start, end, device)
 	if err != nil {
 		return nil, err
@@ -161,7 +151,7 @@ func (s *service) queryByFilters(ctx context.Context, groupColumn, extraFilter s
 		return nil, err
 	}
 	merged := make(map[string]*aggregatedData)
-	filter, args := deviceFilter(device, extraFilter, extraArgs)
+	filter, args := extraFilter.sql(device)
 	for _, part := range plan.spans {
 		items, err := part.group(ctx, groupColumn, filter, args, q.tx)
 		if err != nil {
@@ -169,14 +159,14 @@ func (s *service) queryByFilters(ctx context.Context, groupColumn, extraFilter s
 		}
 		mergeAggregatedDataRows(merged, items)
 	}
-	mergeAggregatedDataRows(merged, q.queryByFiltersFromBuffer(groupColumn, extraFilter, extraArgs))
+	mergeAggregatedDataRows(merged, q.queryByFiltersFromBuffer(groupColumn, extraFilter))
 	return sortedAggregatedDataRows(merged), nil
 }
 
-func (q *trafficSnapshot) queryByFiltersFromBuffer(groupColumn, extraFilter string, extraArgs []any) []aggregatedData {
+func (q *trafficSnapshot) queryByFiltersFromBuffer(groupColumn string, extraFilter pathFilter) []aggregatedData {
 	merged := make(map[string]*aggregatedData)
 	for _, entry := range q.entries {
-		if !matchesAggregateEntryFilters(entry, extraFilter, extraArgs) {
+		if !extraFilter.match(entry) {
 			continue
 		}
 		label := aggregateEntryFieldValue(entry, groupColumn)

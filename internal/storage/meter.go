@@ -13,5 +13,6 @@ const meterSchema = `CREATE TABLE IF NOT EXISTS meter_minutes (
  samples INTEGER NOT NULL,resets INTEGER NOT NULL,gaps INTEGER NOT NULL,
  PRIMARY KEY(bucket_start,device_id,origin)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS meter_interruptions ON meter_minutes(bucket_start,device_id) WHERE gaps>0 OR resets>0;
 CREATE INDEX IF NOT EXISTS meter_devices ON meter_minutes(device_id,bucket_start);
 CREATE UNIQUE INDEX IF NOT EXISTS pending_meters ON meter_minutes(device_id,sync_ver) WHERE sync_ver>0;`

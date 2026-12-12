@@ -18,26 +18,18 @@ func (s *service) queryConnectionDetails(ctx context.Context, dimension, primary
 	if start < q.limits.Minute {
 		return nil, fmt.Errorf("部分时段的连接明细已过期，请缩短查询范围")
 	}
-	filter, args, err := detailFilter(dimension, primary, secondary)
+	filter, err := detailFilter(dimension, primary, secondary)
 	if err != nil {
 		return nil, err
 	}
 	if dimension == "host" && s.currentDomainGroupingEnabled() {
-		if net.ParseIP(primary) != nil {
-			filter = "host = ?"
-			args = []any{secondary}
-		} else if net.ParseIP(secondary) == nil {
-			// secondary is a raw subdomain — show all source IPs for that host
-			filter = "host = ?"
-			args = []any{secondary}
+		if net.ParseIP(primary) != nil || net.ParseIP(secondary) == nil {
+			filter = pathFilter{equal("host", secondary)}
 		} else {
-			hostFilter, hostArgs := s.hostFilterArgs(primary)
-			filter = hostFilter + " AND source_ip = ?"
-			args = append(hostArgs, secondary)
+			filter = pathFilter{s.hostTerm(primary), equal("source_ip", secondary)}
 		}
 	}
-
-	sqlFilter, sqlArgs := deviceFilter(device, filter, args)
+	sqlFilter, sqlArgs := filter.sql(device)
 	rows, err := q.tx.QueryContext(ctx, `
 		SELECT device_id, destination_ip,
 		       source_ip,
@@ -85,14 +77,14 @@ func (s *service) queryConnectionDetails(ctx context.Context, dimension, primary
 		return nil, err
 	}
 
-	mergeConnectionDetailRows(merged, q.queryConnectionDetailsFromBuffer(filter, args))
+	mergeConnectionDetailRows(merged, q.queryConnectionDetailsFromBuffer(filter))
 	return sortedConnectionDetailRows(merged), nil
 }
 
-func (q *trafficSnapshot) queryConnectionDetailsFromBuffer(filter string, args []any) []connectionDetail {
+func (q *trafficSnapshot) queryConnectionDetailsFromBuffer(filter pathFilter) []connectionDetail {
 	merged := make(map[string]*connectionDetail)
 	for _, entry := range q.entries {
-		if !matchesAggregateEntryFilters(entry, filter, args) {
+		if !filter.match(entry) {
 			continue
 		}
 		route := decodeRoute(entry.Chains)
@@ -167,21 +159,14 @@ func connectionDetailKey(item connectionDetail) string {
 	}, "\x00")
 }
 
-func detailFilter(dimension, primary, secondary string) (string, []any, error) {
-	switch dimension {
-	case "device":
-		return "device_id = ? AND host = ?", []any{primary, secondary}, nil
-	case "sourceIP":
-		return "source_ip = ? AND host = ?", []any{primary, secondary}, nil
-	case "host":
-		return "host = ? AND source_ip = ?", []any{primary, secondary}, nil
-	case "outbound":
-		return "outbound = ? AND host = ?", []any{primary, secondary}, nil
-	case "process":
-		return "process = ? AND host = ?", []any{primary, secondary}, nil
-	case "rule":
-		return "rule_group = ? AND host = ?", []any{primary, secondary}, nil
-	default:
-		return "", nil, fmt.Errorf("unsupported dimension %q", dimension)
+func detailFilter(dimension, primary, secondary string) (pathFilter, error) {
+	column, err := dimensionColumn(dimension)
+	if err != nil {
+		return nil, err
 	}
+	other := "host"
+	if column == "host" {
+		other = "source_ip"
+	}
+	return pathFilter{equal(column, primary), equal(other, secondary)}, nil
 }

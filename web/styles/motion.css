@@ -15,7 +15,7 @@
     transition: transform var(--move) var(--settle);
   }
   .n-button, .n-button__border, .n-button__state-border, .n-checkbox .n-checkbox-box,
-  .n-checkbox .n-checkbox-box__border, .n-checkbox .n-checkbox-box__icon, .n-input .n-input__state-border {
+  .n-checkbox .n-checkbox-box__border, .n-checkbox .n-checkbox-box__icon {
     transition-duration: var(--quick);
   }
   .n-button .n-base-wave { display: none; }

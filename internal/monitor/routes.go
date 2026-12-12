@@ -189,6 +189,8 @@ func (s *service) routes() http.Handler {
 	mux.HandleFunc("/api/auto-switch/events", s.handleAutoSwitchEvents)
 	mux.HandleFunc("/api/traffic/meter", s.shareTraffic(s.handleMeter))
 	mux.HandleFunc("/api/traffic/plan", s.shareTraffic(s.handlePlan))
+	mux.HandleFunc("/api/traffic/insights", s.shareTraffic(s.handleInsights))
+	mux.HandleFunc("/api/traffic/explore", s.shareTraffic(s.handleExplore))
 	mux.HandleFunc("/api/traffic/aggregate", s.shareTraffic(s.handleAggregate))
 	mux.HandleFunc("/api/traffic/substats", s.shareTraffic(s.handleSubstats))
 	mux.HandleFunc("/api/traffic/proxy-stats", s.shareTraffic(s.handleProxyStats))

@@ -25,6 +25,7 @@ func (q *trafficSnapshot) awaitingUpload(ctx context.Context, device string) (bo
 }
 
 type subscriptionUsage struct {
+	Interrupted   bool                    `json:"interrupted"`
 	Pending       bool                    `json:"pending"`
 	Reports       []reportedProvider      `json:"reports,omitempty"`
 	ID            int64                   `json:"id"`
@@ -123,6 +124,11 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 			return u, err
 		}
 		u.Coverage = cov.status(lo, u.Until, q.limits.Day)
+		gaps, err := q.interruptions(ctx, lo, u.Until, "")
+		if err != nil {
+			return u, err
+		}
+		u.Interrupted = len(gaps) > 0
 	}
 	var used charge
 	daily := map[int64]charge{}
@@ -202,7 +208,7 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 		cumulative.fraction %= 1000
 		u.Days[i].Bytes = cumulative.rounded() - before
 	}
-	if !previous && !u.Pending && u.Active && u.End > u.Until && u.Coverage == "observed" && !u.HistoryGap && !u.Inexact && u.MissingSource == 0 {
+	if !previous && !u.Interrupted && !u.Pending && u.Active && u.End > u.Until && u.Coverage == "observed" && !u.HistoryGap && !u.Inexact && u.MissingSource == 0 {
 		budget := int64(float64(max(u.Quota-u.Used, 0)) / math.Ceil(float64(u.End-u.Until)/float64(summaryBucketSize)))
 		u.Budget = &budget
 		elapsed := u.Until - u.Start

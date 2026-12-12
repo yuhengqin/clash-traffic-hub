@@ -1,0 +1,30 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { flow, known, parseValues, termsFor } from "../web/core/explore.ts"
+
+test("相邻列流带守恒，路径中同名的不同维度互不合并", () => {
+  const paths = [
+    { device: "A", process: "A", host: "a", outbound: "d", upload: 1, download: 4 },
+    { device: "A", process: "b", host: "a", outbound: "d", upload: 3, download: 2 },
+    { device: "B", process: "b", host: "b", outbound: "x", upload: 7, download: 3 },
+  ]
+  const graph = flow(paths)
+  assert.equal(graph.sum, 20)
+  assert.equal(graph.nodes.length, 8)
+  for (const node of graph.nodes) {
+    const into = graph.links.filter(e => e.to === node), out = graph.links.filter(e => e.from === node)
+    if (node.field !== "device") assert.equal(into.reduce((sum, e) => sum + e.total, 0), node.total)
+    if (node.field !== "outbound") assert.equal(out.reduce((sum, e) => sum + e.width, 0), node.size)
+    assert.ok(node.y >= 0 && node.y + node.size <= graph.height)
+  }
+  assert.deepEqual(flow([]).nodes, [])
+})
+test("日历区分缺采和已观测的零流量，洞察下钻精确匹配主机", () => {
+  for (const coverage of ["partial", "unobserved", "expired"]) {
+    assert.equal(known({ coverage, upload: 0, download: 0 }), false)
+  }
+  assert.equal(known({ coverage: "observed", upload: 0, download: 0 }), true)
+  assert.equal(known({ coverage: "observed", upload: 0, download: 0, inexact: true }), false)
+  assert.deepEqual(termsFor({ process: "A", host: "foo.test", outbound: "proxy" }).map(c => c.field), ["process", "hostExact", "outbound"])
+  assert.deepEqual(parseValues("  A，B, A  "), ["A", "B"])
+})
