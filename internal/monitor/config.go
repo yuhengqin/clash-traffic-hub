@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"crypto/tls"
 	"errors"
 	"os"
 	"strings"
@@ -31,6 +32,9 @@ var isContainerRuntime = func() bool {
 }
 
 type config struct {
+	TLS            *tls.Config
+	Access         *accessList
+	uploadToken    string
 	ListenAddr     string
 	MihomoURL      string
 	MihomoSecret   string
@@ -70,6 +74,9 @@ func loadConfig() (config, error) {
 		MihomoSecret:   getenv("MIHOMO_SECRET", ""),
 	}
 
+	if err := cfg.loadAccessSettings(); err != nil {
+		return config{}, err
+	}
 	return cfg, nil
 }
 

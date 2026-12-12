@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -177,6 +178,9 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return closeDBOnError(fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err))
+	}
+	if cfg.TLS != nil {
+		listener = tls.NewListener(listener, cfg.TLS)
 	}
 	app.svc = svc
 	app.listener = listener

@@ -643,6 +643,9 @@ func runPlatform() error {
 		return err
 	}
 
+	if cfg.TLS != nil {
+		dashboardURL = "https" + strings.TrimPrefix(dashboardURL, "http")
+	}
 	app.start()
 	if err := logWriter.stickyError(); err != nil {
 		app.shutdown()
