@@ -29,7 +29,8 @@ const labels = { device: "设备", process: "应用", host: "主机", outbound: 
       <span :class="{ danger: v.usedBytes > v.quotaBytes }">{{ v.usedBytes > v.quotaBytes ? "超出" : "估算剩余" }} {{ formatBytes(Math.abs(v.quotaBytes - v.usedBytes)) }}</span>
       <span v-if="v.dailyBudget != null">每日预算 {{ formatBytes(v.dailyBudget) }}</span>
     </p>
-    <div v-if="v.pending || v.coverage !== 'observed' || v.historyGap || v.inexact || v.missingSourceBytes" class="note">
+    <div v-if="v.interrupted || v.pending || v.coverage !== 'observed' || v.historyGap || v.inexact || v.missingSourceBytes" class="note">
+      <p v-if="v.interrupted">期间有采样中断或计数器重置，暂不预测。</p>
       <p v-if="v.pending">还有设备正在补传，完成后再估算预算与用量。</p>
       <p v-if="v.historyGap || v.coverage === 'expired'">部分历史已超出保留期。</p>
       <p v-if="v.inexact">已排除无法按账期拆分的历史边界。</p>

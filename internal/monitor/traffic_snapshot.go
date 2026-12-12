@@ -10,13 +10,14 @@ import (
 // 同一次查询的 SQL 和内存增量必须对应同一个刷盘时刻。
 // 只复制与选区重叠的值，不保留指向可变缓冲的指针。
 type trafficSnapshot struct {
-	tx         *sql.Tx
-	limits     storage.Limits
-	entries    []aggregatedEntry
-	observed   []int64
-	local      string
-	collecting bool
-	plan       *billingPlan
+	tx          *sql.Tx
+	limits      storage.Limits
+	entries     []aggregatedEntry
+	observed    []int64
+	interrupted []int64
+	local       string
+	collecting  bool
+	plan        *billingPlan
 }
 
 func (s *service) readTraffic(ctx context.Context, start, end int64, device []string) (*trafficSnapshot, error) {
@@ -48,6 +49,11 @@ func (s *service) readTrafficLocked(ctx context.Context, start, end int64, devic
 				q.collecting = true
 			}
 		}
+		for at, m := range s.meters {
+			if (m.Gaps > 0 || m.Resets > 0) && at >= start/minuteMS*minuteMS && at <= end {
+				q.interrupted = append(q.interrupted, at)
+			}
+		}
 		for at := range s.observed {
 			if at >= firstHour && at/hourMS <= end/hourMS {
 				q.observed = append(q.observed, at)
@@ -59,4 +65,31 @@ func (s *service) readTrafficLocked(ctx context.Context, start, end int64, devic
 		return nil, err
 	}
 	return q, nil
+}
+
+// 位图表示该分钟有采样。若采样跨过间断或计数器重置，仍展示原值，但不用于比较或预测。
+func (q *trafficSnapshot) interruptions(ctx context.Context, start, until int64, device string) (map[string]bool, error) {
+	affected := map[string]bool{}
+	lo := start / minuteMS * minuteMS
+	if device == "" || device == q.local {
+		for _, at := range q.interrupted {
+			if at >= lo && at < until {
+				affected[q.local] = true
+				break
+			}
+		}
+	}
+	rows, err := q.tx.QueryContext(ctx, "SELECT DISTINCT device_id FROM meter_minutes WHERE (gaps>0 OR resets>0) AND bucket_start>=? AND bucket_start<? AND (?='' OR device_id=?)", lo, until, device, device)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		affected[id] = true
+	}
+	return affected, rows.Err()
 }

@@ -144,8 +144,8 @@ func (s *service) shareTraffic(next func(*http.Request) trafficResult) http.Hand
 		now := s.currentTime()
 		key := r.URL.Path + "?" + r.URL.RawQuery
 		end := parseInt64(r.URL.Query().Get("end"), 0)
-		// 实时区间和账期只合并在途请求，不跨刷新保存。
-		if r.URL.Path == "/api/traffic/plan" || end >= now.Truncate(time.Minute).UnixMilli() {
+		// 账期和比较还依赖当前补传状态，与实时区间一样只合并在途请求。
+		if r.URL.Path == "/api/traffic/plan" || r.URL.Path == "/api/traffic/explore" || r.URL.Path == "/api/traffic/insights" || end >= now.Truncate(time.Minute).UnixMilli() {
 			key += "\x00" + strconv.FormatInt(now.UnixMilli()/minuteMS, 10)
 			end = 0
 		}
