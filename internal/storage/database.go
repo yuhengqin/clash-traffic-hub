@@ -59,6 +59,10 @@ func initialize(db *sql.DB, deviceID string) error {
 		ON CONFLICT(device_id) DO NOTHING`, deviceID, deviceID); err != nil {
 		return err
 	}
+	// 设备列表按设备查找最新分钟，已有的版本 5 数据库也需要这个索引。
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_minutes_device_start ON minutes(device_id, bucket_start)`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

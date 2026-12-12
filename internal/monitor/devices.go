@@ -8,6 +8,18 @@ import (
 	"traffic-monitor/internal/storage"
 )
 
+// Agent 最新的流量可能已归档，本机则可能只有分钟明细。
+const devicesQuery = `
+	SELECT d.device_id, COALESCE(NULLIF(d.display_name, ''), d.device_id),
+	       d.device_id = :local, d.heartbeat_ms, d.last_seen_at, d.last_upload_at, d.last_clock_offset_ms,
+	       MAX(d.last_bucket_end, COALESCE((
+	           SELECT m.bucket_start + :minute FROM minutes AS m
+	           WHERE m.device_id = d.device_id ORDER BY m.bucket_start DESC LIMIT 1
+	       ), 0))
+	FROM devices AS d
+	ORDER BY d.device_id = :local DESC, d.device_id
+`
+
 func (s *service) handleDevices(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeMethodNotAllowed(w)
@@ -31,16 +43,7 @@ func (s *service) handleDevices(w http.ResponseWriter, r *http.Request) {
 		bufferedEnd = max(bufferedEnd, entry.BucketEnd)
 	}
 	s.trafficMu.RUnlock()
-	rows, err := s.db.QueryContext(r.Context(), `
-		SELECT d.device_id, COALESCE(NULLIF(d.display_name, ''), d.device_id),
-		       d.device_id = :local, COALESCE(d.heartbeat_ms,0), COALESCE(d.last_seen_at, 0), COALESCE(d.last_upload_at, 0),
-		       COALESCE(d.last_clock_offset_ms, 0), MAX(COALESCE(d.last_bucket_end, 0), COALESCE((
-		           SELECT bucket_end FROM traffic_aggregated AS a WHERE a.device_id = d.device_id
-		           ORDER BY bucket_start DESC, bucket_end DESC LIMIT 1
-		       ), 0))
-		FROM devices AS d
-		ORDER BY d.device_id = :local DESC, d.device_id
-	`, sql.Named("local", deviceID))
+	rows, err := s.db.QueryContext(r.Context(), devicesQuery, sql.Named("local", deviceID), sql.Named("minute", minuteMS))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
