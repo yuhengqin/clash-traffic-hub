@@ -12,6 +12,7 @@ import (
 )
 
 type trafficLog struct {
+	Providers     []string `json:"providers,omitempty"`
 	Timestamp     int64    `json:"timestamp"`
 	SourceIP      string   `json:"sourceIP"`
 	Host          string   `json:"host"`
@@ -182,17 +183,18 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 			return errMeterLimit
 		}
 		remaining -= uploadDelta + downloadDelta
-		filtered := s.filterDirectTraffic && isDirectConnection(conn.Chains)
+		explicit, known := false, false
+		for _, hop := range conn.Chains {
+			hop = strings.TrimSpace(hop)
+			explicit = explicit || strings.EqualFold(hop, directOutboundName)
+			known = known || hop != ""
+		}
+		filtered := s.filterDirectTraffic && explicit
 		// 总量回退的这一帧仅沿用原排行语义，不能将重置前后的流量硬凑成差额。
 		if !reset {
 			meter.LinkedUp += uploadDelta
 			meter.LinkedDown += downloadDelta
-			explicit, known := false, false
-			for _, hop := range conn.Chains {
-				hop = strings.TrimSpace(hop)
-				explicit = explicit || strings.EqualFold(hop, directOutboundName)
-				known = known || hop != ""
-			}
+
 			if explicit {
 				meter.DirectUp += uploadDelta
 				meter.DirectDown += downloadDelta
@@ -212,14 +214,19 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		if logs == nil {
 			logs = make([]trafficLog, 0, len(payload.Connections)-i)
 		}
+		chains := sanitizeChains(conn.Chains)
+		if !known {
+			chains = []string{"Unknown"}
+		}
 		logs = append(logs, trafficLog{
 			Timestamp:     nowMS,
 			SourceIP:      defaultString(conn.Metadata.SourceIP, "Inner"),
 			Host:          defaultString(firstNonEmpty(conn.Metadata.Host, conn.Metadata.DestinationIP), "Unknown"),
 			DestinationIP: strings.TrimSpace(conn.Metadata.DestinationIP),
 			Process:       defaultString(conn.Metadata.Process, "Unknown"),
-			Outbound:      outboundName(conn.Chains),
-			Chains:        sanitizeChains(conn.Chains),
+			Outbound:      outboundName(chains),
+			Chains:        chains,
+			Providers:     providerNames(conn.ProviderChains),
 			RuleGroup:     ruleGroupLabel(conn.Rule, conn.RulePayload),
 			Upload:        uploadDelta,
 			Download:      downloadDelta,
@@ -323,15 +330,6 @@ func outboundName(chains []string) string {
 // the connection counts as direct traffic.
 const directOutboundName = "DIRECT"
 
-func isDirectConnection(chains []string) bool {
-	for _, hop := range sanitizeChains(chains) {
-		if strings.EqualFold(hop, directOutboundName) {
-			return true
-		}
-	}
-	return false
-}
-
 func sanitizeChains(chains []string) []string {
 	if len(chains) == 0 {
 		return []string{directOutboundName}
@@ -361,14 +359,34 @@ func sanitizeChains(chains []string) []string {
 	return cleaned
 }
 
-func parseChains(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return []string{"DIRECT"}
-	}
+type trafficRoute struct {
+	Nodes     []string `json:"nodes"`
+	Providers []string `json:"providers"`
+}
 
-	var chains []string
-	if err := json.Unmarshal([]byte(raw), &chains); err != nil {
-		return []string{raw}
+func providerNames(raw []string) []string {
+	var names []string
+	for _, name := range raw {
+		name = strings.TrimSpace(name)
+		if name != "" && !strings.Contains(name, "://") && !containsString(names, name) {
+			names = append(names, name)
+		}
 	}
-	return sanitizeChains(chains)
+	return names
+}
+
+// 无订阅信息时沿用节点数组。存在来源时一起纳入统计路径和去重指纹，
+// 同名节点属于不同订阅时不会合并。无来源的旧记录保持未知。
+func decodeRoute(raw string) trafficRoute {
+	var r trafficRoute
+	if strings.HasPrefix(raw, "{") && json.Unmarshal([]byte(raw), &r) == nil {
+		return r
+	}
+	if json.Unmarshal([]byte(raw), &r.Nodes) != nil && strings.TrimSpace(raw) != "" {
+		r.Nodes = []string{raw}
+	}
+	return r
+}
+func parseChains(raw string) []string {
+	return sanitizeChains(decodeRoute(raw).Nodes)
 }

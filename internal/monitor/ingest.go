@@ -130,6 +130,14 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 			return 0, err
 		}
 	}
+	// 采样位图不能证明同一批次的其余路径已经抵达。同代次空心跳不清除待续状态。
+	if payload.More {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO app_settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "partial_batch:"+payload.DeviceID, payload.Epoch); err != nil {
+			return 0, err
+		}
+	} else if _, err = tx.ExecContext(ctx, "DELETE FROM app_settings WHERE key=? AND (value<>? OR ?)", "partial_batch:"+payload.DeviceID, payload.Epoch, len(payload.Buckets) > 0); err != nil {
+		return 0, err
+	}
 	// 新设备即使只有心跳，也会改变全部设备的历史采样覆盖率。
 	var known bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id=?)", payload.DeviceID).Scan(&known); err != nil {
@@ -151,6 +159,13 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	if payload.Providers != nil {
+		s.mu.Lock()
+		if previous := s.providers[payload.DeviceID]; previous == nil || previous.Fetched <= payload.Providers.Fetched {
+			s.setProvidersLocked(payload.DeviceID, payload.Providers)
+		}
+		s.mu.Unlock()
 	}
 	if earliest != math.MaxInt64 {
 		s.reads.invalidate(earliest)

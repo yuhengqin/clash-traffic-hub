@@ -23,13 +23,14 @@ type controllableProxyGroup struct {
 }
 
 type connection struct {
-	ID          string   `json:"id"`
-	Upload      int64    `json:"upload"`
-	Download    int64    `json:"download"`
-	Chains      []string `json:"chains"`
-	Rule        string   `json:"rule"`
-	RulePayload string   `json:"rulePayload"`
-	Metadata    struct {
+	ProviderChains []string `json:"providerChains"`
+	ID             string   `json:"id"`
+	Upload         int64    `json:"upload"`
+	Download       int64    `json:"download"`
+	Chains         []string `json:"chains"`
+	Rule           string   `json:"rule"`
+	RulePayload    string   `json:"rulePayload"`
+	Metadata       struct {
 		SourceIP      string `json:"sourceIP"`
 		Host          string `json:"host"`
 		DestinationIP string `json:"destinationIP"`

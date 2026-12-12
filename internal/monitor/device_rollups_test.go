@@ -149,8 +149,9 @@ func TestDeviceRollupBillingAndLateUpload(t *testing.T) {
 	check(day, second, 3, 6, 4)
 	var n int
 	mustOK(t, s.db.QueryRow("SELECT COUNT(*) FROM device_rollups").Scan(&n))
-	if n != 2 {
-		t.Fatalf("expected only two daily segments, got %d", n)
+	check(first, second, 2, 4, 2)
+	if n != 3 {
+		t.Fatalf("expected three preserved daily segments, got %d", n)
 	}
 	readSyncResponse[map[string]bool](t, syncTestRequest(t, h, "DELETE", "/api/traffic/logs", nil))
 	mustOK(t, s.db.QueryRow("SELECT COUNT(*) FROM device_rollups").Scan(&n))

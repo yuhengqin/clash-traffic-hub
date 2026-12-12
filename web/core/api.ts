@@ -3,7 +3,7 @@ import type { Usage, Catalog, Detail, Group, Point, Ranking, Settings, SwitchEve
 type Params = Record<string, number | string | undefined>
 interface Options {
   params?: Params
-  method?: "GET" | "PUT" | "DELETE"
+  method?: "GET" | "PUT" | "POST" | "DELETE"
   payload?: unknown
   signal?: AbortSignal
 }
@@ -90,6 +90,7 @@ export function createApiClient(getDeviceSource: () => string) {
 
   return {
     abort, read, write,
+    refreshProviders: <T>() => latest("providers", signal => request<T>("subscriptions/providers", { method: "POST", signal })),
     fetchCatalog: (live = false) => read<Catalog>("catalog", "devices", { live: live ? 1 : undefined }),
     fetchUsage: (period: string) => read<Usage | null>("usage", "traffic/plan", { period }),
     fetchAggregate: (params: Params) => read<Ranking[]>("ranking", "traffic/aggregate", params),

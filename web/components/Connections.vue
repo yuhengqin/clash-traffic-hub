@@ -16,7 +16,7 @@ const process = (row: Detail) => row.process && row.process !== "Unknown" ? row.
 <template>
   <div class="connections">
     <div class="host-label row">{{ hostLabel }} <CopyText :label="hostLabel" :text="host" /></div>
-    <article v-for="row in rows" :key="JSON.stringify([row.deviceId,row.sourceIP,row.destinationIP,row.process,row.chains,row.outbound])" class="connection">
+    <article v-for="row in rows" :key="JSON.stringify([row.deviceId,row.sourceIP,row.destinationIP,row.process,row.chains,row.outbound,row.ruleGroup,row.providers])" class="connection">
       <div>
         <strong><CopyText v-if="process(row)" label="进程" :text="process(row)" /><template v-else>未知进程</template></strong>
         <span class="muted">{{ deviceName(row.deviceId) }}</span>
@@ -32,6 +32,8 @@ const process = (row: Detail) => row.process && row.process !== "Unknown" ? row.
       <div>
         <span class="muted">代理链路</span>
         <CopyText v-if="chain(row)" label="代理链路" :text="chain(row)" /><span v-else>未知</span>
+        <span class="muted">规则 {{ row.ruleGroup && row.ruleGroup !== "unknown" ? row.ruleGroup : "未知" }}</span>
+        <span v-if="row.providers?.length" class="muted">订阅 {{ row.providers.join(" → ") }}</span>
       </div>
       <div class="traffic-total">
         <strong>{{ formatBytes(row.total) }}</strong>
