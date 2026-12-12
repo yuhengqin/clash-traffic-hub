@@ -35,7 +35,7 @@ const process = (row: Detail) => row.process && row.process !== "Unknown" ? row.
       </div>
       <div class="traffic-total">
         <strong>{{ formatBytes(row.total) }}</strong>
-        <span class="muted">上传 {{ formatBytes(row.upload) }}　下载 {{ formatBytes(row.download) }}</span>
+        <span class="muted amounts"><span>上传 {{ formatBytes(row.upload) }}</span><span>下载 {{ formatBytes(row.download) }}</span></span>
       </div>
     </article>
   </div>

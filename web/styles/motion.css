@@ -1,0 +1,62 @@
+/* 高频选择可中途反向。光标、框选、窗口调整直接跟随输入，不套用过渡。 */
+@media (prefers-reduced-motion: no-preference) {
+  .plain, .link, .dimensions button, .source, .traffic-table tbody tr, .legend button::before,
+  dialog input, dialog select, .status-dot {
+    transition-property: background-color, border-color, color, opacity, scale;
+    transition-duration: var(--quick);
+    transition-timing-function: var(--settle);
+  }
+  :is(.plain, .link, .dimensions button):enabled:active:not([aria-disabled=true], .name) {
+    scale: .965;
+    transition-duration: var(--press);
+  }
+  .dimensions button:active { background: var(--tint); }
+  .moving[data-highlight]::before, .segmented::before, .online .tabler-icon-chevron-down, .traffic-table thead svg, .track i {
+    transition: transform var(--move) var(--settle);
+  }
+  .n-button, .n-button__border, .n-button__state-border, .n-checkbox .n-checkbox-box,
+  .n-checkbox .n-checkbox-box__border, .n-checkbox .n-checkbox-box__icon, .n-input .n-input__state-border {
+    transition-duration: var(--quick);
+  }
+  .n-button .n-base-wave { display: none; }
+
+  @keyframes fade { from { opacity: 0; } }
+  @keyframes readout { from { opacity: .58; transform: translateY(2px); } }
+  @keyframes replace-icon { from { opacity: .5; transform: scale(.82) rotate(-16deg); } }
+  @keyframes spin { to { transform: rotate(1turn); } }
+  @keyframes arrive { from { opacity: .35; transform: translateY(4px); } }
+  @keyframes drill { from { opacity: .55; transform: translateX(var(--direction, 6px)); } }
+  .swap { animation: replace-icon var(--quick) var(--settle); }
+  .spin { animation: spin .75s linear infinite; }
+  .value:not(.placeholder) { animation: readout var(--quick) var(--settle); }
+  .pending, .placeholder, .skeleton { animation: fade var(--quick) var(--settle) 100ms backwards; }
+  .arrive, .form [role=alert], .group select { animation: arrive var(--quick) var(--settle); }
+  @media (max-width: 767px) {
+    .searching .search { animation: arrive var(--quick) var(--settle); }
+  }
+  .explorer.backward { --direction: -6px; }
+  .explorer:is(.forward, .backward) :is(tbody, .connections) { animation: drill var(--move) var(--settle); }
+  #trendChart.plotted { animation: fade var(--move) var(--settle); }
+  .peak-text, #trendTooltip { animation: fade var(--quick) var(--settle); }
+  .peak::before { transition: scale var(--quick) var(--settle); }
+  .peak:hover::before, .peak:focus-visible::before { scale: 1.2; }
+
+  .modal-enter-active, .toast-enter-active, .reveal-enter-active {
+    transition: opacity var(--move) var(--settle), translate var(--move) var(--settle), scale var(--move) var(--settle);
+  }
+  .modal-leave-active, .toast-leave-active, .reveal-leave-active {
+    transition: opacity var(--quick) var(--exit), translate var(--quick) var(--exit), scale var(--quick) var(--exit);
+    pointer-events: none;
+  }
+  .modal-enter-from, .modal-leave-to { opacity: 0; translate: 0 8px; scale: .984; }
+  .modal-enter-active::backdrop { transition: opacity var(--move) var(--settle); }
+  .modal-leave-active::backdrop { transition: opacity var(--quick) var(--exit); }
+  .modal-enter-from::backdrop, .modal-leave-to::backdrop { opacity: 0; }
+  .toast-enter-from, .toast-leave-to { opacity: 0; translate: 0 8px; }
+  .reveal-enter-from, .reveal-leave-to { opacity: 0; translate: 0 -4px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important; transition: none !important; scroll-behavior: auto !important;
+  }
+}

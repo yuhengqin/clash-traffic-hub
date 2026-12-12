@@ -44,6 +44,17 @@ func (s *service) handleDevices(w http.ResponseWriter, r *http.Request) {
 		LocalControls: localControls, RetentionDays: s.currentRetentionDays(), DomainGroupingEnabled: s.currentDomainGroupingEnabled(),
 		HubMode: s.hubMode, LocalDeviceID: deviceID, Devices: make([]deviceInfo, 0),
 	}
+	if localControls {
+		// 只公开状态类别，控制器地址、密钥和原始错误都不进入设备目录。
+		s.mu.Lock()
+		result.SamplingStatus = s.samplingStatus
+		if s.mihomoSettings.URL == "" {
+			result.SamplingStatus = "unconfigured"
+		} else if result.SamplingStatus == "" {
+			result.SamplingStatus = "waiting"
+		}
+		s.mu.Unlock()
+	}
 	for rows.Next() {
 		var device deviceInfo
 		if err := rows.Scan(&device.DeviceID, &device.DisplayName, &device.IsLocal, &device.HeartbeatMS, &device.LastSeenAt,
@@ -78,6 +89,7 @@ type deviceInfo struct {
 }
 
 type devicesResponse struct {
+	SamplingStatus        string       `json:"samplingStatus,omitempty"`
 	LocalControls         bool         `json:"localControls"`
 	RetentionDays         int          `json:"retentionDays"`
 	DomainGroupingEnabled bool         `json:"domainGroupingEnabled"`

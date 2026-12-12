@@ -80,11 +80,11 @@ async function launchHub(dir) {
   return { server, origin: "http://" + address }
 }
 
-async function openPage(browser, origin, width, height, mock) {
+async function openPage(browser, origin, width, height, mock, reducedMotion = "reduce", touch = width < 768) {
   const phone = width < 768
   const page = await browser.newPage({
-    viewport: { width, height }, isMobile: phone, hasTouch: phone, timezoneId: "UTC", colorScheme: "light",
-    reducedMotion: "reduce", locale: "zh-CN",
+    viewport: { width, height }, isMobile: phone, hasTouch: touch, timezoneId: "UTC", colorScheme: "light",
+    reducedMotion, locale: "zh-CN",
   })
   const errors = []
   page.on("pageerror", error => errors.push(error.message))
@@ -153,6 +153,13 @@ async function checkAnalysis(browser, origin, width, height) {
   await ready(page)
   assert.equal(await page.locator("#rankingSearch").inputValue(), "git")
   assert.equal(await page.evaluate(() => document.activeElement.dataset.label), "git")
+  if (phone) {
+    await page.locator("#rankingSearch").fill("")
+    assert.equal(await page.evaluate(() => document.activeElement.id), "rankingSearch")
+    assert.equal(await page.locator(".clear-query:visible, .search-toggle:visible").count(), 1)
+    await page.click(".search-toggle")
+    assert.equal(await page.locator("#rankingSearch").isVisible(), false)
+  }
   await page.click('[data-mode="summary"]')
   await ready(page)
   assert.equal(await page.locator('[data-dimension="host"]').getAttribute("aria-pressed"), "true")
@@ -171,6 +178,9 @@ async function checkChart(browser, origin, phone) {
   if (phone) {
     await chart.tap({ position: { x: 180, y: 78 } })
     await page.locator("#trendTooltip").waitFor()
+    await chart.tap({ position: { x: 180, y: 78 } })
+    await page.locator("#trendTooltip").waitFor({ state: "detached" })
+    await chart.tap({ position: { x: 180, y: 78 } })
     await page.getByText("放大该时段", { exact: true }).tap()
   } else {
     const box = await chart.boundingBox()
@@ -230,7 +240,16 @@ async function checkPermissions(browser, origin) {
     await page.click("#clearTrafficBtn")
     const confirm = page.locator("dialog").last()
     assert.match(await confirm.innerText(), /所有设备的流量明细/)
-    await confirm.getByText("取消", { exact: true }).click()
+    assert.equal(await page.evaluate(() => document.activeElement.innerText), "取消")
+    await page.keyboard.press("Enter")
+    await page.locator("#clearConfirmBtn").waitFor({ state: "detached" })
+    await page.fill("#retentionDays", "7")
+    await page.click("#settingsForm button[type=submit]")
+    await page.getByText("缩短期限并保存", { exact: true }).waitFor()
+    assert.match(await confirm.innerText(), /120 天缩短到 28 天/)
+    await page.keyboard.press("Escape")
+    await page.locator("dialog").nth(1).waitFor({ state: "detached" })
+    assert.equal(await page.locator("#retentionDays").inputValue(), "7")
     await page.fill("#retentionDays", "35")
     await page.route("**/api/settings", route => route.fulfill({ status: 500, json: { error: "测试保存失败" } }))
     await page.locator("#settingsForm button[type=submit]").click()
@@ -244,44 +263,83 @@ async function checkPermissions(browser, origin) {
 }
 
 async function checkAgent(browser, origin) {
-  const config = { enabled: false, restoreEnabled: false, thresholdBytesPerMinute: 0, cooldownSeconds: 0, restoreQuietMinutes: 0, groupTargets: [] }
+  const config = { enabled: false, restoreEnabled: false, thresholdBytesPerMinute: 500 * scale, cooldownSeconds: 0, restoreQuietMinutes: 0,
+    groupTargets: [{ groupName: "暂时离线", targetProxy: "C", enabled: false }] }
   let saved = null
+  let firstRun = true, groupsFail = false, submitted, writes = 0, switchWrites = 0
   const pending = Promise.withResolvers()
   const { page, done } = await openPage(browser, origin, 390, 844, async page => {
     await page.route("**/api/devices*", route => route.fulfill({ json: {
       hubMode: false, localDeviceId: "local", devices: [{ deviceId: "local", isLocal: true }],
-      localControls: true, retentionDays: 30, domainGroupingEnabled: true,
+      localControls: true, retentionDays: 30, domainGroupingEnabled: true, samplingStatus: firstRun ? "unconfigured" : "denied",
     } }))
-    await page.route("**/api/settings", route => route.fulfill({ json: route.request().method() === "PUT"
-      ? { ok: true, url: "http://controller.test" }
-      : { mihomo: { url: "", secret: "" }, filterDirectTraffic: false, domainGroupingEnabled: true, retentionDays: 30 } }))
+    await page.route("**/api/settings", route => {
+      if (route.request().method() === "PUT") {
+        submitted = route.request().postDataJSON()
+        writes++
+        firstRun = !submitted.mihomo.url
+        return route.abort("failed")
+      }
+      return route.fulfill({ json: submitted || { mihomo: { url: "", secret: "" }, filterDirectTraffic: false, domainGroupingEnabled: true, retentionDays: 30 } })
+    })
     await page.route("**/api/auto-switch/settings", route => {
-      if (route.request().method() === "PUT") saved = route.request().postDataJSON()
+      if (route.request().method() === "PUT") {
+        saved = route.request().postDataJSON()
+        if (++switchWrites === 1) return route.abort("failed")
+      }
       return route.fulfill({ json: saved || config })
     })
     await page.route("**/api/auto-switch/groups", async route => {
       await pending.promise
+      if (groupsFail) return route.fulfill({ status: 500, json: {} })
       await route.fulfill({ json: [{ name: "自动选择", type: "select", now: "A", all: ["A", "B"] }] })
     })
-    await page.route("**/api/auto-switch/events", route => route.fulfill({ json: [] }))
+    await page.route("**/api/auto-switch/events", route => route.fulfill({ status: 503, json: {} }))
   })
   const dialog = page.locator("dialog").last()
   await page.waitForSelector("#settingsUrl")
   assert.match(await dialog.innerText(), /连接 Mihomo/)
   assert.equal(await page.locator("#clearTrafficBtn").count(), 0)
+  assert.equal(await page.locator("#retentionDays").count(), 0)
   await page.keyboard.press("Escape")
-  assert.ok(await dialog.isVisible())
-  await page.fill("#settingsUrl", "http://controller.test")
-  await page.click("#settingsForm button[type=submit]")
+  await dialog.waitFor({ state: "detached" })
+  assert.equal(await page.locator("#dataSource").count(), 0)
+  await page.reload()
   await page.click("#settingsBtn")
+  await page.fill("#retentionDays", "40")
+  await page.click("#settingsForm button[type=submit]")
+  await dialog.waitFor({ state: "detached" })
+  assert.equal(submitted.preferencesOnly, true)
+  assert.equal(writes, 1)
+  await page.getByRole("button", { name: "连接 Mihomo" }).click()
+  await page.fill("#settingsUrl", "not-an-address")
+  await page.click("#settingsForm button[type=submit]")
+  await page.locator("#urlError").waitFor()
+  assert.ok(firstRun)
+  await page.fill("#settingsUrl", "9090")
+  await page.click("#settingsForm button[type=submit]")
+  await page.getByText(/Mihomo 拒绝访问/).waitFor()
+  assert.equal(writes, 2)
+  assert.equal(submitted.mihomo.url, "http://127.0.0.1:9090")
+  await page.getByRole("button", { name: "检查设置" }).click()
   await page.click("#clearTrafficBtn")
   assert.match(await dialog.innerText(), /尚未上报/)
   await dialog.getByText("取消", { exact: true }).click()
+  await page.locator("#clearConfirmBtn").waitFor({ state: "detached" })
   await page.keyboard.press("Escape")
   await page.click("#autoSwitchBtn")
+  await page.getByText("触发记录读取失败", { exact: false }).first().waitFor()
+  assert.equal(await page.locator("#autoRestoreQuietMinutes").count(), 0)
+  const toggle = page.getByText("启用自动切换", { exact: true })
+  await toggle.click()
+  assert.equal(await page.locator("#autoSwitchThreshold").inputValue(), "500")
+  assert.equal(await page.locator("#autoSwitchCooldown").inputValue(), "0")
   await page.fill("#autoSwitchThreshold", "222")
   pending.resolve()
+  await page.getByText("自动选择", { exact: true }).click()
   await page.locator(".group select").selectOption("B")
+  const saveRect = await page.locator("#autoSwitchForm button[type=submit]").boundingBox()
+  assert.ok(saveRect.y >= 0 && saveRect.y + saveRect.height <= 844)
   assert.equal(await page.locator("#autoSwitchThreshold").inputValue(), "222")
   await page.getByText("刷新策略组", { exact: true }).click()
   await page.locator("#autoSwitchForm button[type=submit]:enabled").waitFor()
@@ -289,8 +347,19 @@ async function checkAgent(browser, origin) {
   assert.equal(await page.locator("#autoSwitchThreshold").inputValue(), "222")
   await page.click("#autoSwitchForm button[type=submit]")
   await page.locator("dialog").waitFor({ state: "detached" })
-  assert.equal(saved.groupTargets[0].targetProxy, "B")
+  assert.equal(saved.groupTargets.find(item => item.groupName === "自动选择").targetProxy, "B")
   assert.equal(saved.thresholdBytesPerMinute, 222 * scale)
+  assert.equal(switchWrites, 1)
+  assert.equal(saved.cooldownSeconds, 0)
+  assert.deepEqual(saved.groupTargets[0], config.groupTargets[0])
+  groupsFail = true
+  const previous = saved
+  await page.click("#autoSwitchBtn")
+  await page.getByText(/无法更新策略组/).waitFor()
+  await toggle.click()
+  await page.click("#autoSwitchForm button[type=submit]")
+  await dialog.waitFor({ state: "detached" })
+  assert.deepEqual(saved, { ...previous, enabled: false })
   await done()
 }
 
@@ -343,6 +412,155 @@ async function checkEdgeCases(browser, origin) {
   await done()
 }
 
+async function checkMotionAndHistory(browser, origin) {
+  const { page, done } = await openPage(browser, origin, 1366, 768, null, "no-preference")
+  await ready(page)
+  await page.fill("#rankingSearch", "Mac")
+  await page.click('[data-label="mac"]')
+  await ready(page, "secondary")
+  await page.click('[data-range="7d"]')
+  await ready(page, "secondary")
+  await page.click("#clearFocusBtn")
+  await ready(page)
+  await page.click("#undoBtn")
+  await ready(page, "secondary")
+  assert.equal(await page.evaluate(() => history.state.depth), 1)
+  await page.click(".back")
+  await ready(page)
+  await page.locator('[data-range="7d"][aria-pressed=true]').waitFor()
+  await page.click("#clearFiltersBtn")
+  await ready(page)
+  await page.getByRole("button", { name: "撤销" }).click()
+  await ready(page)
+  assert.equal(await page.locator("#rankingSearch").inputValue(), "Mac")
+  assert.equal(await page.locator('[data-range="7d"]').getAttribute("aria-pressed"), "true")
+  await page.click('[data-range="today"]')
+  await ready(page)
+  await page.click('[data-label="mac"]')
+  await ready(page, "secondary")
+
+  // 明细慢响应时保留同一范围的趋势，用户可立刻返回，迟到的响应不能跳回明细。
+  const delayed = Promise.withResolvers()
+  await page.route("**/api/traffic/details?*", async route => {
+    await delayed.promise
+    await route.fulfill({ json: [] })
+  })
+  await page.locator("tbody .name").first().click()
+  await page.locator('[data-layer="details"][aria-busy=true]').waitFor()
+  assert.equal(await page.locator("#totalValue").innerText(), "21.84 GB")
+  assert.ok(await page.locator("#trendChart svg").isVisible())
+  await page.click(".back")
+  delayed.resolve()
+  await ready(page, "secondary")
+  await page.click(".back")
+  await ready(page)
+
+  // 在过渡尚未结束时反向操作，结果和焦点仍然正确。
+  await page.evaluate(() => {
+    for (const mode of ["summary", "detail", "summary", "detail"]) document.querySelector('[data-mode="' + mode + '"]').click()
+  })
+  await ready(page)
+  await page.locator('[data-mode=detail][aria-pressed=true]').waitFor()
+  await page.click("#rangeMenuBtn")
+  await page.waitForFunction(() => document.querySelector("dialog")?.getAnimations().some(a => a.transitionProperty === "opacity"))
+  await page.keyboard.press("Escape")
+  await page.locator("dialog").waitFor({ state: "detached" })
+  assert.equal(await page.evaluate(() => document.activeElement.id), "rangeMenuBtn")
+  await page.emulateMedia({ reducedMotion: "reduce", colorScheme: "dark" })
+  await page.click("#rangeMenuBtn")
+  assert.equal(await page.locator("dialog").evaluate(el => getComputedStyle(el).opacity), "1")
+  assert.equal(await page.evaluate(() => document.getAnimations().length), 0)
+  await page.fill("#start", "2090-02-02T11:00")
+  await page.fill("#end", "2090-02-02T11:30")
+  await page.click("#rangeForm button[type=submit]")
+  await page.getByText("回到今天", { exact: true }).click()
+  await ready(page)
+  await page.click('[data-dimension="process"]')
+  await ready(page)
+  await page.locator(".copy").first().click()
+  await page.locator(".copy.copied").waitFor()
+  assert.equal(await page.locator(".explorer").getAttribute("data-layer"), "ranking")
+  await done()
+}
+
+async function checkClearOutcome(browser, origin) {
+  let calls = 0
+  const { page, done } = await openPage(browser, origin, 320, 640, async page => {
+    await page.route("**/api/traffic/logs*", route => {
+      assert.equal(route.request().method(), "DELETE")
+      assert.equal(new URL(route.request().url()).search, "")
+      calls++
+      return calls === 1 ? route.abort("failed") : route.fulfill({ json: { ok: true } })
+    })
+  })
+  await ready(page)
+  await page.selectOption("#dataSource", "local")
+  await page.click("#settingsBtn")
+  await page.click("#clearTrafficBtn")
+  await page.click("#clearConfirmBtn")
+  await page.locator("dialog").last().getByText(/未能确认是否已清除/).waitFor()
+  assert.equal(calls, 1)
+  assert.equal(await page.locator("#clearConfirmBtn").count(), 0)
+  assert.ok(await page.getByRole("button", { name: "返回看板核对" }).isVisible())
+  await page.keyboard.press("Escape")
+  await page.locator("dialog").nth(1).waitFor({ state: "detached" })
+  assert.ok(await page.locator("#clearTrafficBtn").isDisabled())
+  await page.keyboard.press("Escape")
+  await page.locator("dialog").waitFor({ state: "detached" })
+  await page.click("#refreshBtn")
+  await page.click("#settingsBtn")
+  await page.fill("#retentionDays", "45")
+  await page.click("#clearTrafficBtn")
+  await page.locator("#clearConfirmBtn").evaluate(el => { el.click(); el.click() })
+  await page.getByText(/已清除流量记录/).waitFor()
+  assert.equal(calls, 2)
+  assert.equal(await page.locator("#retentionDays").inputValue(), "45")
+  assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll("dialog")).some(d => d.scrollWidth > d.clientWidth)), false)
+  await done()
+}
+
+async function checkDeviceRecovery(browser, origin) {
+  const { page, done } = await openPage(browser, origin, 1024, 768)
+  await ready(page)
+  await page.selectOption("#dataSource", "mac")
+  await ready(page)
+  await page.route("**/api/devices*", async route => {
+    const response = await route.fetch()
+    const catalog = await response.json()
+    catalog.devices = catalog.devices.filter(item => item.deviceId !== "mac")
+    await route.fulfill({ response, json: catalog })
+  })
+  await page.click("#refreshBtn")
+  await page.getByText(/所选设备暂不可用/).waitFor()
+  assert.equal(await page.locator("#dataSource").inputValue(), "mac")
+  await page.click("#allDevicesBtn")
+  await ready(page)
+  await page.locator(".notice.error").waitFor({ state: "detached" })
+  assert.equal(await page.locator("#dataSource").inputValue(), "all")
+  await done()
+}
+
+async function checkHybridInput(browser, origin) {
+  const { page, done } = await openPage(browser, origin, 1366, 768, null, "no-preference", true)
+  await ready(page)
+  assert.ok(await page.locator('[data-range="today"]').isVisible())
+  assert.ok(await page.locator("#lastRefresh").isVisible())
+  await page.click(".peak")
+  await ready(page)
+  await page.click("#restoreRangeBtn")
+  await ready(page)
+  await page.click('[data-label="mac"]')
+  await ready(page, "secondary")
+  await page.locator("tbody .name").first().click()
+  await ready(page, "details")
+  await page.click('[data-mode="summary"]')
+  await ready(page, "secondary")
+  await page.waitForFunction(() => history.state.depth === 1)
+  await page.goBack()
+  await ready(page)
+  await done()
+}
+
 async function main() {
   assert.ok(process.platform !== "win32" && !fs.existsSync("/.dockerenv"), "仅在非容器 macOS/Linux 中运行独立的测试 Hub")
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "traffic-dashboard-"))
@@ -367,6 +585,11 @@ async function main() {
     await checkPermissions(browser, lan)
     await checkAgent(browser, origin)
     console.log("本机和局域网访问、首次配置、保存失败、清除确认与策略组草稿通过")
+    await checkMotionAndHistory(browser, origin)
+    await checkClearOutcome(browser, origin)
+    await checkDeviceRecovery(browser, origin)
+    await checkHybridInput(browser, origin)
+    console.log("跨层返回、撤销、慢响应、动效中断、减少动态和清除结果核对通过")
   } finally {
     await browser?.close()
     if (server.exitCode === null && server.signalCode === null) {

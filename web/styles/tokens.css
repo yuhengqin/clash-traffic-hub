@@ -13,7 +13,7 @@
   --accent: #125ebe;
   --tint: #edf4ff;
   --bar: #4385e5;
-  --good: #098458;
+  --good: #08744e;
   --danger: #bd2424;
   --warn: #8d480a;
   --warn-bg: #fff7e7;
@@ -22,6 +22,11 @@
   --gutter: clamp(20px, 3.2vw, 54px);
   --target: 36px;
   --wrap: 1580px;
+  --press: 80ms;
+  --quick: 140ms;
+  --move: 210ms;
+  --settle: cubic-bezier(.2, .75, .25, 1);
+  --exit: cubic-bezier(.3, .05, .5, 1);
 }
 
 :root[data-theme="dark"] {

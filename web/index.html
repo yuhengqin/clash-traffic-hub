@@ -4,13 +4,22 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Clash Traffic Hub</title>
+    <script>
+      // 在外部样式和应用脚本加载前确定主题，避免深色首屏短暂变白。
+      const root = document.documentElement
+      try {
+        const theme = localStorage.getItem("traffic-monitor:theme")
+        if (theme === "light" || theme === "dark") root.style.colorScheme = theme
+      } catch { /* 存储受限时跟随系统。 */ }
+      root.dataset.theme = root.style.colorScheme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+    </script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <script type="module" src="/app.js"></script>
   </head>
   <body>
     <div id="app"><noscript>请启用 JavaScript 查看流量看板。</noscript></div>
     <footer>
-      <span>Clash Traffic Hub v2.8.0</span>
+      <span>Clash Traffic Hub v2.9.0</span>
       <a href="https://github.com/yuhengqin/clash-traffic-hub" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="/LICENSE" target="_blank" rel="noopener">MIT License</a>
       <a href="/third-party.txt" target="_blank" rel="noopener">第三方许可</a>

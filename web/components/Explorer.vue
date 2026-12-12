@@ -2,11 +2,13 @@
 import { computed, nextTick, ref, watch, onUnmounted } from "vue"
 import { NDropdown, NInput, NPopover } from "naive-ui"
 import {
-  IconArrowLeft, IconArrowNarrowDown, IconArrowNarrowUp, IconChevronRight, IconDevices,
+  IconArrowLeft, IconArrowNarrowDown, IconChevronRight, IconDevices,
   IconFilter, IconInfoCircle, IconRoute, IconSearch, IconSortAscending, IconSortDescending,
   IconTerminal2, IconWorld, IconX,
 } from "@tabler/icons-vue"
 import { dimensions, getDirectPolicySummary, layer, metrics, setInteractiveRegion, state } from "../core/store.ts"
+import { refresh } from "../core/dashboard.ts"
+import { isPartialArchiveError } from "../core/api.ts"
 import { useNavigation } from "../core/navigation.ts"
 import { formatBytes, formatPercent } from "../core/utils.ts"
 import { byDevice, primaryName, primaryTitle, secondaryName, secondaryTitle } from "../core/labels.ts"
@@ -32,15 +34,27 @@ const page = computed(() => layer.value === "details" ? state.lists.detail : lis
 const rows = computed(() => layer.value === "ranking" ? data.ranking : data.secondary)
 const total = computed(() => rows.value.reduce((sum, row) => sum + row.total, 0))
 const search = ref<InstanceType<typeof NInput>>()
+const searchButton = ref<HTMLButtonElement>()
 const searchOpen = ref(false)
+const direction = ref<"forward" | "backward" | "">("")
 const policyOpen = ref(false)
 const term = computed(() => list.value.search.trim().toLowerCase())
+// 搜索只筛选已排序的数组，连续输入时不反复对整份排行排序。
+const ordered = computed(() => {
+  const { sort, order } = list.value
+  return rows.value.slice().sort((a, b) => order === "desc" ? b[sort] - a[sort] : a[sort] - b[sort])
+})
+const searchKeys = computed(() => {
+  const devices = layer.value === "ranking" ? analysis.dimension === "device" : byDevice.value
+  const display = name.value
+  return ordered.value.map(row => (devices ? row.label + "\n" + display(row.label) : row.label).toLowerCase())
+})
 const matches = computed(() => {
   if (layer.value === "details") return []
-  const { sort, order } = list.value
-  const subset = term.value ? rows.value.filter(row =>
-    [row.label, name.value(row.label)].some(text => text.toLowerCase().includes(term.value))) : rows.value.slice()
-  return subset.sort((a, b) => order === "desc" ? b[sort] - a[sort] : a[sort] - b[sort])
+  const keyword = term.value
+  if (!keyword) return ordered.value
+  const keys = searchKeys.value
+  return ordered.value.filter((_, index) => keys[index].includes(keyword))
 })
 const length = computed(() => layer.value === "details" ? data.details.length : matches.value.length)
 const last = computed(() => Math.max(0, Math.ceil(length.value / pageSize) - 1))
@@ -54,14 +68,17 @@ const sortOptions = (Object.keys(columns) as Series[]).flatMap(key => [
   { label: columns[key] + "从高到低", key: key + "-desc" },
   { label: columns[key] + "从低到高", key: key + "-asc" },
 ])
+const pending = computed(() => runtime.pending.has(layer.value))
+const failed = computed(() => runtime.errors[layer.value])
 const empty = computed(() => {
-  if (runtime.errors[layer.value]) return "读取失败，请刷新重试"
-  if (runtime.loading) return "正在读取…"
+  if (pending.value) return "正在读取" + title.value + "…"
+  if (isPartialArchiveError(failed.value)) return "这个时段只能按整日查看，请在上方调整范围。"
+  if (failed.value) return title.value + "读取失败"
   if (runtime.errors.trend && filters.mode === "detail") return "趋势读取失败，无法确认明细是否已过期。"
   if (metrics.value.archivedOnly && filters.mode === "detail") return "明细已过期，请切换到汇总查看"
   if (layer.value === "details") return "当前时段没有匹配的连接明细。请返回查看其他关联项或调整时间范围。"
-  if (rows.value.length) return "没有匹配的结果，请修改搜索内容"
-  return layer.value === "ranking" ? "当前范围没有可用排行" : "当前范围没有关联记录"
+  if (rows.value.length) return "当前列表中没有匹配的结果"
+  return layer.value === "ranking" ? "所选时段暂无" + dimensions[analysis.dimension] + "记录" : "所选时段暂无关联记录"
 })
 
 function sortBy(key: Series, order?: "asc" | "desc") {
@@ -79,10 +96,24 @@ function updateSearch(text: string) {
   list.value.page = 0
 }
 async function toggleSearch() {
-  searchOpen.value = !searchOpen.value
-  if (!searchOpen.value) return updateSearch("")
+  if (list.value.search) return clearSearch()
+  if (searchOpen.value) {
+    searchOpen.value = false
+    await nextTick()
+    searchButton.value?.focus({ preventScroll: true })
+    return
+  }
+  searchOpen.value = true
   await nextTick()
   search.value?.focus()
+}
+function clearSearch() {
+  updateSearch("")
+  search.value?.focus()
+}
+function escapeSearch() {
+  if (list.value.search) clearSearch()
+  else if (searchOpen.value) toggleSearch()
 }
 function changePage(delta: number) {
   page.value.page += delta
@@ -111,10 +142,14 @@ function lock(mouse?: boolean) {
   const focused = active && panel.value?.contains(active) && active.matches("input,select,:focus-visible,.copy")
   setInteractiveRegion(layer.value, hovering || !!focused)
 }
-watch(layer, (_, previous) => {
+watch(layer, (current, previous) => {
+  direction.value = current === "ranking" || previous === "details" ? "backward" : "forward"
   setInteractiveRegion(previous, false)
-  hovering = searchOpen.value = false
+  hovering = false
+  searchOpen.value = current !== "details" && !!list.value.search
 })
+watch(() => state.lists.primary, () => { searchOpen.value = !!list.value.search })
+watch(() => runtime.revision, () => { direction.value = "" }, { flush: "sync" })
 watch([last, () => runtime.loading], () => {
   if (!runtime.loading && page.value.page > last.value) page.value.page = last.value
 })
@@ -122,17 +157,17 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
 </script>
 
 <template>
-  <section ref="panel" class="explorer" :data-layer="layer" :aria-label="title"
+  <section ref="panel" class="explorer" :data-layer="layer" :aria-label="title" :aria-busy="pending" :class="direction"
     @focusin="lock()" @focusout="nextTick(() => lock())" @keydown="navigateRows"
     @pointerleave="lock(false)">
-    <div v-if="analysis.focus" class="breadcrumb row">
+    <div v-if="analysis.focus" class="breadcrumb row arrive">
       <button class="plain back" @click="back()"><IconArrowLeft />{{ layer === "details" ? "返回分布" : "返回排行" }}</button>
       <button v-if="layer === 'details'" class="link" @click="back(2)">{{ primaryTitle }}</button>
       <span>{{ primaryName(analysis.focus) }}</span>
       <template v-if="analysis.secondary"><IconChevronRight /><span>{{ secondaryName(analysis.secondary) }}</span></template>
     </div>
     <div class="table-title row" :class="{ searching: searchOpen || term }">
-      <h2>{{ title }}</h2>
+      <h2 class="arrive" :key="title">{{ title }}</h2>
       <NPopover v-model:show="policyOpen" trigger="click" placement="bottom-start" :show-arrow="false">
         <template #trigger>
           <button class="plain policy" aria-label="查看统计范围" title="查看统计范围" :aria-expanded="policyOpen" @keydown.esc="policyOpen = false"><IconInfoCircle /></button>
@@ -143,19 +178,22 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
           <p>{{ metrics.countCard.note }}</p>
         </div>
       </NPopover>
-      <template v-if="layer !== 'details'">
-        <NInput ref="search" clearable class="search" :value="list.search" :placeholder="'搜索' + itemLabel"
+      <template v-if="layer !== 'details' && (rows.length || term || searchOpen || pending)">
+        <NInput ref="search" class="search" :value="list.search" :placeholder="'搜索' + itemLabel"
           :input-props="{ 'aria-label': '搜索' + itemLabel, id: layer + 'Search' }"
-          @update:value="updateSearch" @keydown.esc="updateSearch('')">
+          @update:value="updateSearch" @keydown.esc="escapeSearch" @focus="searchOpen = true">
           <template #prefix><IconSearch /></template>
+          <template #suffix v-if="list.search">
+            <button class="plain clear-query" aria-label="清除搜索内容" @mousedown.prevent @click.stop="clearSearch"><IconX /></button>
+          </template>
         </NInput>
-        <button class="plain mobile search-toggle" :aria-label="searchOpen || term ? '关闭搜索' : '搜索' + itemLabel"
-          @click="term && !searchOpen ? updateSearch('') : toggleSearch()">
-          <IconX v-if="searchOpen || term" /><IconSearch v-else />
+        <button ref="searchButton" class="plain mobile search-toggle" :aria-label="list.search ? '清除搜索内容' : searchOpen ? '关闭搜索' : '搜索' + itemLabel"
+          :aria-expanded="!!(searchOpen || term)" @click="toggleSearch">
+          <IconX v-if="searchOpen || term" class="swap" /><IconSearch v-else class="swap" />
         </button>
-        <NDropdown trigger="click" :options="sortOptions" :value="list.sort + '-' + list.order" @select="chooseSort">
-          <button class="plain sort" aria-label="选择排序方式">
-            <IconSortDescending v-if="list.order === 'desc'" /><IconSortAscending v-else />{{ columns[list.sort] }}
+        <NDropdown v-if="rows.length > 1 || pending" trigger="click" :options="sortOptions" :value="list.sort + '-' + list.order" @select="chooseSort">
+          <button class="plain sort" :aria-label="'选择排序方式，当前按' + columns[list.sort] + (list.order === 'desc' ? '降序' : '升序')">
+            <IconSortDescending v-if="list.order === 'desc'" class="swap" /><IconSortAscending v-else class="swap" />{{ columns[list.sort] }}
           </button>
         </NDropdown>
       </template>
@@ -163,10 +201,11 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
     <p v-if="analysis.dimension === 'rule' && layer === 'ranking'" class="rule-note muted">
       占比按已识别规则流量计算。未提供规则的流量仍计入顶部指标。
     </p>
-    <div v-if="!length" class="empty" role="status">
+    <div v-if="!length" class="empty" role="status" :class="{ pending }">
       {{ empty }}
-      <button v-if="!runtime.loading && layer !== 'details' && term" class="link" @click="updateSearch('')">清除搜索</button>
-      <button v-if="!runtime.loading && layer === 'details'" class="link" @click="back()">返回分布</button>
+      <button v-if="failed && !isPartialArchiveError(failed)" class="link" :disabled="runtime.loading" @click="refresh()">重试{{ title }}</button>
+      <button v-else-if="!pending && layer !== 'details' && term" class="link" @click="clearSearch">清除搜索</button>
+      <button v-else-if="!pending && layer === 'details'" class="link" @click="back()">返回分布</button>
     </div>
     <Connections v-else-if="layer === 'details'" :rows="data.details.slice(start, start + pageSize)"
       @pointerover="($event: PointerEvent) => { if ($event.pointerType === 'mouse') lock(true) }" />
@@ -178,14 +217,16 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
           <th v-for="(label,key) in columns" :key :class="key" scope="col"
             :aria-sort="list.sort === key ? (list.order === 'asc' ? 'ascending' : 'descending') : undefined">
             <button class="plain" :data-sort="key" @click="sortBy(key)">
-              {{ label }}<template v-if="list.sort === key"><IconArrowNarrowDown v-if="list.order === 'desc'" /><IconArrowNarrowUp v-else /></template>
+              {{ label }}<IconArrowNarrowDown v-if="list.sort === key" :class="{ ascending: list.order === 'asc' }" />
             </button>
           </th>
           <th scope="col" class="share">流量占比</th><th v-if="drillable" aria-label="查看下一级"></th>
         </tr>
       </thead>
-      <tbody>
-        <tr v-for="row in records" :key="row.label" @click="enter(row.label)">
+      <tbody :key="layer + analysis.dimension">
+        <tr v-for="row in records" :key="row.label"
+          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel]"
+          @click="drillable && enter(row.label)">
           <th scope="row">
             <CopyText :text="row.labelText" :label="itemLabel" :disabled="!copyable || row.label === 'Unknown'">
               <component :is="drillable ? 'button' : 'span'" class="plain name" :data-label="row.label" :title="row.labelText">
@@ -194,14 +235,14 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
                 <span v-else>{{ row.labelText.slice(0,row.index) }}<mark>{{ row.labelText.slice(row.index,row.index + term.length) }}</mark>{{ row.labelText.slice(row.index + term.length) }}</span>
               </component>
             </CopyText>
-            <span class="mobile bytes">上传 {{ formatBytes(row.upload) }}　下载 {{ formatBytes(row.download) }}</span>
+            <span class="mobile bytes"><span>上传 {{ formatBytes(row.upload) }}</span><span>下载 {{ formatBytes(row.download) }}</span></span>
           </th>
           <td class="upload">{{ formatBytes(row.upload) }}</td>
           <td class="download">{{ formatBytes(row.download) }}</td>
           <td class="total" :aria-label="'总量 ' + formatBytes(row.total)"><strong>{{ formatBytes(row.total) }}</strong></td>
           <td class="share" :aria-label="'流量占比 ' + formatPercent(row.total, total)">
             <div class="row">
-              <span class="track"><i :style="{ width: (total ? row.total / total * 100 : 0) + '%' }"></i></span>
+              <span class="track"><i :style="{ transform: 'scaleX(' + (total ? row.total / total : 0) + ')' }"></i></span>
               <span>{{ formatPercent(row.total, total) }}</span>
             </div>
           </td>

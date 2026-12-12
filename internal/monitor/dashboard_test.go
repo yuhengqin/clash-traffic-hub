@@ -128,7 +128,7 @@ func TestDashboardEntryPoint(t *testing.T) {
 		t.Fatalf("首页别名 ETag %s，期望 %s", got, tag)
 	}
 	for _, want := range []string{
-		`<title>Clash Traffic Hub</title>`, "Clash Traffic Hub v2.8.0",
+		`<title>Clash Traffic Hub</title>`, "Clash Traffic Hub v2.9.0",
 		`href="https://github.com/yuhengqin/clash-traffic-hub"`, `href="/LICENSE"`,
 	} {
 		if !strings.Contains(page.Body.String(), want) {

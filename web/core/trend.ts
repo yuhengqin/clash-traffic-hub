@@ -15,7 +15,7 @@ export function around(point: PlotPoint, { start, endExclusive }: Bounds, now = 
     return { start: Math.max(start, point.timestamp), endExclusive: Math.min(endExclusive, point.endExclusive) }
   }
   const span = endExclusive - start
-  const duration = Math.min(span, span > 3600000 ? 3600000 : 900000)
+  const duration = Math.min(span, span > 3600000 ? 3600000 : span > 900000 ? 900000 : 60000)
   const center = (point.timestamp + Math.min(now, point.endExclusive)) / 2
   const from = Math.min(Math.max(Math.floor((center - duration / 2) / 60000) * 60000, start), endExclusive - duration)
   return { start: from, endExclusive: from + duration }

@@ -1,6 +1,23 @@
 const pad = (value: number) => String(value).padStart(2, "0")
 const units = ["B", "KB", "MB", "GB", "TB", "PB"]
 
+/** 仅为本机简写补齐 HTTP 地址。其他主机必须由用户指定协议。 */
+export function controllerAddress(value: string, secret: string, allowEmpty: boolean) {
+  let address = value.trim().replace(/\/+$/, "")
+  if (!address) {
+    if (allowEmpty && !secret.trim() && !value.trim()) return ""
+    throw new RangeError(allowEmpty ? "请填写控制器地址，或同时留空地址和密钥。" : "请填写本机控制器端口或完整地址。")
+  }
+  if (/^\d+$/.test(address)) address = "127.0.0.1:" + address
+  if (/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/i.test(address)) address = "http://" + address
+  const invalid = new RangeError("请填写有效的 HTTP 或 HTTPS 地址，地址中不要包含密钥、查询参数或片段。")
+  let url
+  try { url = new URL(address) } catch { throw invalid }
+  if (!/^https?:\/\/[^/]/i.test(address) || /[?#\\\s]/.test(address) || url.username || url.password || url.port === "0") throw invalid
+  if (/\/connections$/i.test(url.pathname)) throw new RangeError("请使用控制器根地址，去掉末尾的 /connections。")
+  return address
+}
+
 /** 按 1024 进位显示字节数，保留两位小数，小于 1 KB 时显示整字节。 */
 export function formatBytes(bytes: number) {
   if (!Number.isFinite(bytes) || bytes < 0) return "—"
@@ -48,9 +65,9 @@ export function formatRelativeTime(ts: number, now = Date.now()) {
   return `${Math.floor(seconds / 86400)} 天前`
 }
 
-/** 自动切换阈值转为表单的整数 MB，未启用的零阈值留空。 */
+/** 保留已保存的非整 MB 阈值，零阈值留空。 */
 export function bytesToMegabytes(bytes: number) {
-  return Number.isFinite(bytes) && bytes > 0 ? String(Math.round(bytes / 1048576)) : ""
+  return Number.isFinite(bytes) && bytes > 0 ? String(bytes / 1048576) : ""
 }
 
 /** 从阈值输入得到整数字节，空值对应未设阈值。 */
@@ -58,9 +75,9 @@ export function megabytesToBytes(mb: number | string) {
   return Math.round(Number(mb) * 1048576)
 }
 
-/** 将冷却秒数转为表单的整数分钟。 */
+/** 保留不足一分钟的冷却时间。 */
 export function secondsToMinutes(sec: number) {
-  return Number.isFinite(sec) && sec >= 0 ? String(Math.round(sec / 60)) : ""
+  return Number.isFinite(sec) && sec >= 0 ? String(sec / 60) : ""
 }
 
 /**

@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -61,6 +62,14 @@ func (s *service) collectOnce(ctx context.Context) {
 	resp, err := s.fetchConnections(ctx, settings)
 	if err != nil {
 		if ctx.Err() == nil {
+			s.mu.Lock()
+			if generation == s.controllerGeneration {
+				s.samplingStatus = "failed"
+				if errors.Is(err, errControllerDenied) {
+					s.samplingStatus = "denied"
+				}
+			}
+			s.mu.Unlock()
 			log.Printf("读取 Mihomo 连接失败：%v", err)
 		}
 		return
@@ -81,14 +90,20 @@ func (s *service) collectOnce(ctx context.Context) {
 		s.lastUploadTotal = resp.UploadTotal
 		s.lastDownloadTotal = resp.DownloadTotal
 		s.collectorBaselineReady = true
+		s.samplingStatus = "baseline"
 		s.mu.Unlock()
 		return
 	}
 	s.mu.Unlock()
 
+	status := "active"
 	if err := s.processConnections(ctx, resp); err != nil {
+		status = "failed"
 		log.Printf("process connections: %v", err)
 	}
+	s.mu.Lock()
+	s.samplingStatus = status
+	s.mu.Unlock()
 }
 
 func (s *service) currentTime() time.Time {

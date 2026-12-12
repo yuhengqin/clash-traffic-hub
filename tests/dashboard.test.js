@@ -8,8 +8,8 @@ import {
   useArchiveSummary, zoomToWindow,
 } from "../web/core/store.ts"
 import { around, plottable, verticalScale } from "../web/core/trend.ts"
-import { formatPercent } from "../web/core/utils.ts"
-import { createApiClient } from "../web/core/api.ts"
+import { controllerAddress, formatPercent, bytesToMegabytes, megabytesToBytes, secondsToMinutes } from "../web/core/utils.ts"
+import { createApiClient, UnconfirmedWrite } from "../web/core/api.ts"
 
 const minute = 60000
 const hour = 60 * minute
@@ -199,4 +199,36 @@ test("坐标轴使用统一单位，刻度覆盖最大值且小流量不显示�
     if (max < 1024) assert.equal(scale.interval % 1, 0)
   }
   assert.equal(verticalScale(1.08 * 1024 ** 3).formatter(.4 * 1024 ** 3), "0.4 GB")
+})
+
+test("只补齐明确的本机端口，远端地址、Hub 留空与无效输入分开处理", () => {
+  assert.equal(controllerAddress(" 9090 ", "", false), "http://127.0.0.1:9090")
+  assert.equal(controllerAddress("[::1]:9090/", "", false), "http://[::1]:9090")
+  assert.equal(controllerAddress("https://controller.test/subpath/", "", false), "https://controller.test/subpath")
+  assert.equal(controllerAddress("", "", true), "")
+  for (const address of ["", "0", "70000", "proxy.test:8080", "file:///etc", "https://a@b", "https://b?c", "http://b/connections"]) {
+    assert.throws(() => controllerAddress(address, "", false), RangeError)
+  }
+  assert.throws(() => controllerAddress("", "nonempty", true), RangeError)
+})
+
+test("保留非整 MB 阈值、0 秒和非整分钟冷却，短区间可继续放大", () => {
+  for (const bytes of [1, 850001, 500 * 1048576]) assert.equal(megabytesToBytes(bytesToMegabytes(bytes)), bytes)
+  for (const sec of [0, 1, 35, 90]) assert.equal(Math.round(Number(secondsToMinutes(sec)) * 60), sec)
+  const bounds = { start: now, endExclusive: now + 3 * minute }
+  assert.deepEqual(around({ timestamp: now, endExclusive: now + minute }, bounds, now + 2 * minute),
+    { start: now, endExclusive: now + minute })
+})
+
+test("清除请求丢失响应时不重试，不把未知结果视为失败或成功", async t => {
+  setup(t)
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const requests = []
+  globalThis.fetch = async (url, init) => {
+    requests.push([url.pathname + url.search, init.method])
+    throw new TypeError("connection lost")
+  }
+  await assert.rejects(createApiClient(() => "mac").clearTraffic(), UnconfirmedWrite)
+  assert.deepEqual(requests, [["/api/traffic/logs", "DELETE"]])
 })

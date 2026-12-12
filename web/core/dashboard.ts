@@ -1,7 +1,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue"
-import { createApiClient, isAbortError } from "./api.ts"
+import { createApiClient, isAbortError, isPartialArchiveError } from "./api.ts"
 import {
-  state, applyDeviceCatalog, applySnapshot, isLoopbackHost, presetRange, queryParams,
+  state, applyDeviceCatalog, applySnapshot, deviceMissing, isLoopbackHost, presetRange, promptForController, queryParams,
   refreshRange, setFocus, setSecondary, shouldRequestLive, summaryMaxDays,
 } from "./store.ts"
 import type { Region, Snapshot, SwitchSettings } from "./models.ts"
@@ -14,11 +14,12 @@ const channels = Object.keys(regions) as Region[]
 let generation = 0
 
 export const status = computed(() => {
+  if (deviceMissing.value) return "所选设备暂不可用。请切回全部设备，或选择其他设备。"
   if (runtime.catalogError) return runtime.catalogError
-  const failed = channels.filter(key => runtime.errors[key]).map(key => regions[key])
+  const failed = channels.filter(key => runtime.errors[key] && !isPartialArchiveError(runtime.errors[key])).map(key => regions[key])
   if (!failed.length) return ""
-  const stamp = runtime.lastUpdated ? `，上次完整更新于 ${formatDateTime(runtime.lastUpdated)}` : ""
-  return `${failed.join("、")}读取失败${stamp}。请调整范围或刷新重试。`
+  const stamp = runtime.lastUpdated ? `，仍显示 ${formatDateTime(runtime.lastUpdated)} 的数据` : ""
+  return `${failed.join("、")}读取失败${stamp}。`
 })
 
 export const message = ref("")
@@ -49,7 +50,8 @@ function stopReading() {
   for (const key of channels) api.abort(key)
 }
 
-// 仅在所有请求完成后提交本轮结果。滚动窗口失败时保留整批旧数据与时间边界。
+// 查询变化时只清除范围已失效的区域。进入连接明细不应让上方的趋势图闪空。
+const displayed = new Map<Region, string>()
 async function loadTraffic(changed = false) {
   stopReading()
   const ticket = generation
@@ -57,13 +59,21 @@ async function loadTraffic(changed = false) {
     ? presetRange(filters.range, Date.now(), summaryMaxDays()) : filters
   const rolling = bounds.start !== filters.start || bounds.endExclusive !== filters.endExclusive
   const params = queryParams({ ...state, filters: { ...filters, ...bounds } })
+  const queries = { ...params, ranking: params.aggregate }
+  const signature = (key: Region) => JSON.stringify([filters.device, settings.domainGroupingEnabled, queries[key]])
   const snapshot: Partial<Snapshot> = {}
   const errors: typeof runtime.errors = {}
   runtime.loading = true
+  runtime.pending.clear()
   if (changed) {
     runtime.errors = {}
     runtime.lastUpdated = 0
-    applySnapshot({ ranking: [], trend: [], secondary: [], details: [] }, true)
+    for (const key of channels) {
+      if (displayed.get(key) === signature(key)) continue
+      applySnapshot({ [key]: [] }, true)
+      displayed.delete(key)
+      if (queries[key]) runtime.pending.add(key)
+    }
   }
 
   async function collect<K extends Region>(key: K, request: Promise<Snapshot[K]>) {
@@ -91,18 +101,22 @@ async function loadTraffic(changed = false) {
   ])
   if (ticket !== generation) return
   runtime.loading = false
+  runtime.pending.clear()
   runtime.errors = errors
   if (Object.keys(errors).length === 0) runtime.lastUpdated = Date.now()
-  else if (rolling) return
+  else if (rolling || runtime.lastUpdated) return
   if (rolling) Object.assign(filters, bounds)
   if (analysis.secondary && snapshot.secondary && !snapshot.secondary.some(row => row.label === analysis.secondary)) {
     snapshot.details = []
+  }
+  for (const key of channels) {
+    if (snapshot[key]) displayed.set(key, signature(key))
   }
   applySnapshot(snapshot, changed)
 }
 
 function canRefresh() {
-  return runtime.ready && !document.hidden && !settings.open && !autoSwitch.open && !settings.required
+  return runtime.ready && !document.hidden && !settings.open && !autoSwitch.open
 }
 
 async function renewCatalog() {
@@ -130,11 +144,12 @@ function reloadScope(groupingChanged: boolean) {
 export function afterSettings(reason: "cleared" | "saved", groupingChanged = false) {
   api.abort("catalog")
   if (reason === "saved") loadBadge()
+  if (reason === "cleared") displayed.clear()
+  renewCatalog()
   if (reason === "cleared" && analysis.focus) {
     setFocus(null)
     return
   }
-  renewCatalog()
   reloadScope(groupingChanged)
 }
 
@@ -160,33 +175,33 @@ async function boot() {
     runtime.loading = false
   }
   runtime.ready = true
-  settings.required = !runtime.hubMode && runtime.localControls && !settings.mihomo?.url
-  if (settings.required) {
-    settings.open = true
-    return
-  }
+  promptForController()
   if (shouldRequestLive()) renewCatalog()
   loadTraffic(true)
 }
 
-export function refresh(manual = true) {
+export async function refresh(manual = true) {
   if (!runtime.ready) {
     if (manual) boot()
     return
   }
-  if (!canRefresh()) return
-  renewCatalog()
-  if (manual || !runtime.loading) loadTraffic()
+  if (!canRefresh() || runtime.loading || runtime.refreshing) return
+  runtime.refreshing = manual
+  try {
+    await Promise.all([renewCatalog(), loadTraffic()])
+  } finally {
+    runtime.refreshing = false
+  }
 }
 
 export function useDashboard() {
   watch(() => runtime.revision, () => {
-    if (!runtime.ready || settings.required) return
+    if (!runtime.ready) return
     if (canRefresh()) renewCatalog()
     loadTraffic(true)
   }, { flush: "sync" })
   let timer: number
-  const onVisible = () => { if (!document.hidden) refresh() }
+  const onVisible = () => { if (!document.hidden) refresh(false) }
   onMounted(() => {
     boot()
     timer = window.setInterval(() => refresh(false), 10000)

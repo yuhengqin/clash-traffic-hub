@@ -22,6 +22,17 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+func TestExistingDashboardFailureShowsOneRecoveryMessage(t *testing.T) {
+	previous := showMessageBox
+	t.Cleanup(func() { showMessageBox = previous })
+	var messages []string
+	showMessageBox = func(text string) { messages = append(messages, text) }
+	reportPlatformFatal(fmt.Errorf("%w: %w", errExistingDashboard, errors.New("test failure")))
+	if len(messages) != 1 || !strings.Contains(messages[0], "打开看板") || strings.Contains(messages[0], "无法启动") {
+		t.Fatalf("重复启动的提示不正确: %v", messages)
+	}
+}
+
 func overrideExecutable(t *testing.T, exePath string) {
 	t.Helper()
 	previous := osExecutable

@@ -2,9 +2,66 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestLocalSamplingStatus(t *testing.T) {
+	t.Setenv("TRAFFIC_MONITOR_LAN_HOST", "")
+	s := newTestService(t)
+	s.hubMode = true
+	handler := s.routes()
+	check := func(want string) {
+		t.Helper()
+		for _, lan := range []bool{false, true} {
+			rec := dashboardRequest(handler, "GET", "/api/devices", lan, "")
+			var result map[string]any
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+				t.Fatalf("devices HTTP %d", rec.Code)
+			}
+			status, ok := result["samplingStatus"]
+			if lan && ok || !lan && status != want {
+				t.Fatalf("LAN=%v，采样状态 %v，期望本机 %q、局域网不返回", lan, status, want)
+			}
+			if strings.Contains(rec.Body.String(), "private.example") {
+				t.Fatal("采样状态泄露控制器配置")
+			}
+		}
+	}
+	check("unconfigured")
+	s.setMihomoSettings(mihomoSettings{URL: "http://private.example"})
+	check("waiting")
+	sample := func(code int, body string, change bool) {
+		s.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if change {
+				s.setMihomoSettings(mihomoSettings{URL: "http://new.private.example"})
+			}
+			w := httptest.NewRecorder()
+			w.WriteHeader(code)
+			w.WriteString(body)
+			return w.Result(), nil
+		})}
+		s.collectOnce(context.Background())
+	}
+	const valid = `{"connections":[],"uploadTotal":0,"downloadTotal":0}`
+	sample(401, "", false)
+	check("denied")
+	sample(200, "{}", false)
+	check("failed")
+	sample(200, valid, false)
+	check("baseline")
+	sample(200, valid, false)
+	check("active")
+	sample(503, "", false)
+	check("failed")
+	sample(200, valid, false)
+	check("active")
+	sample(403, "", true)
+	check("waiting")
+}
 
 func TestProcessConnectionsBuffersAggregatesWithoutPersistingRawLogs(t *testing.T) {
 	svc := newTestService(t)

@@ -5,8 +5,9 @@ import { init, use, graphic, type ECharts } from "echarts/core"
 import { LineChart, type LineSeriesOption } from "echarts/charts"
 import { GridComponent } from "echarts/components"
 import { SVGRenderer } from "echarts/renderers"
-import type { PlotPoint, Series } from "../core/models.ts"
-import { computeDerivedMetrics, setInteractiveRegion, state, zoomToWindow } from "../core/store.ts"
+import type { Bounds, PlotPoint, Series } from "../core/models.ts"
+import { computeTrend, setInteractiveRegion, setRange, state, zoomToWindow } from "../core/store.ts"
+import { isPartialArchiveError } from "../core/api.ts"
 import { around, intervals, plottable, tick, verticalScale } from "../core/trend.ts"
 import { formatBytes, formatDateTime } from "../core/utils.ts"
 
@@ -19,18 +20,20 @@ const series = { total: "总量", upload: "上传", download: "下载" }
 const visible = reactive<Record<Series, boolean>>({ total: true, upload: true, download: true })
 const keys = Object.keys(series) as Series[]
 const enabled = computed(() => keys.filter(key => visible[key]))
-const touch = matchMedia("(max-width: 767px), (pointer: coarse)")
-const metrics = computed(() => computeDerivedMetrics())
+const metrics = computed(() => computeTrend())
 const points = computed(() => metrics.value.plotPoints.filter(p => !p.future))
 const peak = computed(() => metrics.value.peakPoint)
 const active = ref(-1)
 const anchor = ref(-1)
 const selected = computed(() => points.value[active.value])
 const cursor = ref(0), startX = ref(0), width = ref(0)
+const future = computed(() => !!data.trend.length && !points.value.length)
+const zoomable = computed(() => filters.endExclusive - filters.start > 60000)
 const marker = shallowRef<{ left: number; top: number }>()
 let chart: ECharts
 let resize: ResizeObserver
 let keyboard = false
+let inspected: Bounds | undefined
 let touched: number | null = null
 let press: { id: number; index: number; x: number; y: number; mouse: boolean } | null = null
 
@@ -40,11 +43,16 @@ const note = computed(() => {
   return selected.value?.inProgress ? "进行中" : ""
 })
 const empty = computed(() => {
-  if (!data.trend.length && runtime.loading) return "正在读取趋势…"
-  if (!data.trend.length && runtime.errors.trend) return "趋势读取失败，请刷新重试"
+  if (runtime.pending.has("trend")) return "正在读取趋势…"
+  if (isPartialArchiveError(runtime.errors.trend)) return "此时段没有可拆分的趋势"
+  if (!data.trend.length && runtime.errors.trend) return "趋势读取失败，请重试"
+  if (future.value) return "所选时段尚未开始"
   if (metrics.value.archivedOnly) return "该时段没有可精确绘制的流量"
   if (!metrics.value.total && !data.ranking.length && !runtime.errors.ranking) {
-    return "所选时间范围内没有可用记录。可能当时无流量、尚未开始采集，或历史数据已超过保留期限。"
+    if (runtime.hubMode && filters.device === "all" && data.devices.length === 1 && !data.devices[0].lastBucketEnd) {
+      return "还没有收到流量。请在采集设备上设置此中心的上报地址。"
+    }
+    return "所选时段暂无流量，试试其他时间范围。"
   }
   if (!points.value.length) return "该时段尚未开始"
   return ""
@@ -56,9 +64,24 @@ function toggle(key: Series) {
 }
 
 function updateCursor() {
-  if (active.value < 0) return
+  if (active.value < 0 || empty.value) return
   cursor.value = chart.convertToPixel({ xAxisIndex: 0 }, active.value) as number
   startX.value = anchor.value < 0 ? cursor.value : chart.convertToPixel({ xAxisIndex: 0 }, anchor.value) as number
+}
+
+const tickStep = computed(() => {
+  const minimum = points.value.length * (metrics.value.bucketMs === 3600000 ? 110 : 70) / width.value
+  return [1, 2, 3, 4, 6, 8, 12, 18, 24, 36, 48, 72, 96, 120, 180, 365].find(n => n >= minimum)
+    ?? Math.ceil(minimum)
+})
+
+function positionOverlay() {
+  if (empty.value) return
+  if (peak.value?.total && visible.total) {
+    const [x, y] = chart.convertToPixel({ seriesIndex: 0 }, [points.value.indexOf(peak.value), peak.value.total]) as number[]
+    marker.value = { left: x, top: y }
+  }
+  updateCursor()
 }
 
 // ECharts 负责坐标和折线，操作始终映射回原始时间桶，放大后由整个看板重新查询。
@@ -75,10 +98,9 @@ function draw() {
   const color = (key: string) => styles.getPropertyValue("--" + key).trim()
   const rows = points.value
   const bucket = metrics.value.bucketMs
-  const minimumStep = rows.length * (bucket === 3600000 ? 110 : 70) / width.value
-  const spacing = [1, 2, 3, 4, 6, 8, 12, 18, 24, 36, 48, 72, 96, 120, 180, 365].find(n => n >= minimumStep)
   const font = { color: color("muted"), fontFamily: "system-ui", fontSize: narrow ? 10 : 11, hideOverlap: true }
   let maximum = 0
+  const isolated = rows.some((p, i) => plottable(p) && !plottable(rows[i - 1]) && !plottable(rows[i + 1]))
   const lines: LineSeriesOption[] = enabled.value.map(key => ({
     type: "line", name: key, silent: true, animation: false,
     data: rows.map((p, i) => {
@@ -88,6 +110,7 @@ function draw() {
       if (!plottable(rows[i - 1]) && !plottable(rows[i + 1])) return { value: p[key], symbolSize: 6 }
       return p[key]
     }),
+    showSymbol: isolated,
     showAllSymbol: true, symbol: "circle", symbolSize: 0, connectNulls: false,
     lineStyle: { color: color(key), width: key === "total" ? 2 : 1.45 },
     itemStyle: { color: color(key) }, z: key === "total" ? 4 : 3,
@@ -102,7 +125,7 @@ function draw() {
     xAxis: {
       type: "category", data: rows.map(p => String(p.timestamp)), boundaryGap: false,
       axisLine: { show: false }, axisTick: { show: false },
-      axisLabel: { ...font, interval: (spacing ?? Math.ceil(minimumStep)) - 1,
+      axisLabel: { ...font, interval: tickStep.value - 1,
         formatter: (ts: string) => tick(+ts, bucket) },
     },
     yAxis: {
@@ -112,16 +135,19 @@ function draw() {
     },
     series: lines,
   }, { notMerge: true })
-  if (peak.value?.total && visible.total) {
-    const [x, y] = chart.convertToPixel({ seriesIndex: 0 }, [rows.indexOf(peak.value), peak.value.total]) as number[]
-    marker.value = { left: x, top: y }
-  }
-  updateCursor()
+  positionOverlay()
 }
 
+function inspect() {
+  if (inspected) return
+  inspected = { start: filters.start, endExclusive: filters.endExclusive }
+  setInteractiveRegion("trend", true)
+}
 function reset() {
+  if (press && box.value?.hasPointerCapture(press.id)) box.value.releasePointerCapture(press.id)
   active.value = anchor.value = -1
   touched = press = null
+  inspected = undefined
   keyboard = false
   setInteractiveRegion("trend", false)
 }
@@ -131,8 +157,8 @@ function nearest(event: PointerEvent) {
   return Math.max(0, Math.min(points.value.length - 1, Math.round(index)))
 }
 function zoom(point?: PlotPoint) {
-  if (!point || !plottable(point)) return
-  const { start, endExclusive } = around(point, filters)
+  if (!point || !plottable(point) || !zoomable.value) return
+  const { start, endExclusive } = around(point, inspected ?? filters)
   reset()
   zoomToWindow(start, endExclusive)
 }
@@ -140,11 +166,12 @@ function select() {
   const first = points.value[Math.min(active.value, anchor.value)]
   const last = points.value[Math.max(active.value, anchor.value)]
   if (!first || !last) return reset()
+  const { start, endExclusive } = inspected ?? filters
   reset()
-  zoomToWindow(first.timestamp, last.endExclusive)
+  zoomToWindow(Math.max(start, first.timestamp), Math.min(endExclusive, last.endExclusive))
 }
 function mouse(event: PointerEvent) {
-  return event.pointerType === "mouse" && !touch.matches
+  return event.pointerType === "mouse"
 }
 function down(event: PointerEvent) {
   if (!event.isPrimary || event.button !== 0 || empty.value) return
@@ -152,7 +179,7 @@ function down(event: PointerEvent) {
   const index = nearest(event)
   press = { id: event.pointerId, x: event.clientX, y: event.clientY, index, mouse: mouse(event) }
   anchor.value = -1
-  setInteractiveRegion("trend", true)
+  inspect()
   if (press.mouse) {
     box.value!.setPointerCapture(event.pointerId)
     active.value = index
@@ -160,7 +187,7 @@ function down(event: PointerEvent) {
 }
 function move(event: PointerEvent) {
   if (!mouse(event) || empty.value || (press && event.pointerId !== press.id)) return
-  setInteractiveRegion("trend", true)
+  inspect()
   keyboard = false
   active.value = nearest(event)
   if (press && Math.abs(event.clientX - press.x) >= 4) anchor.value = press.index
@@ -176,8 +203,8 @@ function up(event: PointerEvent) {
   } else if (down.mouse && visible.total && selected.value === peak.value && peak.value.total) {
     zoom(peak.value)
   } else if (!down.mouse && Math.hypot(event.clientX - down.x, event.clientY - down.y) <= 10) {
+    if (touched === selected.value?.timestamp) return reset()
     touched = selected.value?.timestamp ?? null
-    setInteractiveRegion("trend", false)
   } else reset()
 }
 function keydown(event: KeyboardEvent) {
@@ -185,7 +212,7 @@ function keydown(event: KeyboardEvent) {
   event.preventDefault()
   if (event.key === "Escape") return reset()
   keyboard = true
-  setInteractiveRegion("trend", true)
+  inspect()
   if (active.value < 0) active.value = peak.value ? points.value.indexOf(peak.value) : 0
   if (event.key === "Enter") return anchor.value >= 0 ? select() : zoom(selected.value)
   anchor.value = event.shiftKey ? (anchor.value >= 0 ? anchor.value : active.value) : -1
@@ -206,7 +233,16 @@ watch([points, enabled, () => props.dark, empty], () => {
 }, { flush: "post" })
 onMounted(() => {
   chart = init(chartElement.value!, undefined, { renderer: "svg" })
-  resize = new ResizeObserver(() => { chart.resize(); draw() })
+  resize = new ResizeObserver(() => {
+    const el = chartElement.value!
+    if (!el.clientWidth || (chart.getWidth() === el.clientWidth && chart.getHeight() === el.clientHeight)) return
+    const step = tickStep.value, narrow = width.value < 560
+    width.value = el.clientWidth
+    chart.resize()
+    // resize 已更新坐标。仅在刻度密度或窄屏边界变化时重建图表选项。
+    if (step !== tickStep.value || narrow !== (width.value < 560)) draw()
+    else positionOverlay()
+  })
   resize.observe(chartElement.value!)
   window.addEventListener("blur", reset)
   document.addEventListener("pointerdown", outside)
@@ -230,29 +266,34 @@ onBeforeUnmount(() => {
       <span class="muted">每 {{ intervals[metrics.bucketMs] }}</span>
       <span class="muted average" v-if="metrics.averageBytesPerBucket !== null">均值 {{ formatBytes(metrics.averageBytesPerBucket) }}</span>
       <span v-if="metrics.hasInProgress" class="muted current">当前时段未结束</span>
-      <div class="legend row" role="group" aria-label="显示曲线">
+      <span v-if="!empty && zoomable" class="muted chart-hint">拖动选择时段</span>
+      <div v-if="!empty || runtime.pending.has('trend')" class="legend row" role="group" aria-label="显示曲线">
         <button v-for="(label, k) in series" :key="k" :data-series="k" :aria-pressed="visible[k]"
-          :aria-disabled="visible[k] && enabled.length === 1" class="plain" @click="toggle(k)">{{ label }}</button>
+          :aria-disabled="visible[k] && enabled.length === 1" :title="visible[k] && enabled.length === 1 ? '至少保留一条曲线' : (visible[k] ? '隐藏' : '显示') + label"
+          class="plain" @click="toggle(k)">{{ label }}</button>
       </div>
     </div>
-    <div ref="box" id="trendChartWrap" tabindex="0" role="group" aria-label="流量趋势" aria-describedby="trendHelp"
+    <div ref="box" id="trendChartWrap" :tabindex="empty ? -1 : 0" role="group" aria-label="流量趋势" aria-describedby="trendHelp"
+      :aria-busy="runtime.pending.has('trend')"
       @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="reset"
       @pointerleave="!press && !keyboard && mouse($event) && reset()"
       @blur="keyboard && reset()" @keydown="keydown">
-      <div id="trendChart" ref="chartElement" aria-hidden="true"></div>
+      <div id="trendChart" ref="chartElement" aria-hidden="true" :class="{ plotted: !empty }"></div>
       <p class="sr-only" id="trendHelp">左右方向键选择时间点，按住 Shift 扩展选区，回车放大，Esc 取消。可拖动选择时段，或轻触查看。</p>
-      <p v-if="empty" class="chart-empty muted" role="status">{{ empty }}</p>
+      <div v-if="empty" class="chart-empty muted" :class="{ pending: runtime.pending.has('trend') }" role="status">
+        {{ empty }}<button v-if="future" class="link" @click="setRange('today')">回到今天</button>
+      </div>
       <template v-else>
-        <button v-if="marker && peak" class="peak plain" title="放大至峰值时段" aria-label="放大至峰值时段"
+        <button v-if="marker && peak && zoomable" class="peak plain" title="放大至峰值时段" aria-label="放大至峰值时段"
           :style="{ left: marker.left + 'px', top: marker.top + 'px' }" @pointerdown.stop @click.stop="zoom(peak)" @keydown.stop>
         </button>
         <span v-if="marker && peak" class="peak-text" :style="{ left: Math.max(66, Math.min(marker.left, width - 66)) + 'px', top: marker.top + 'px' }">
           {{ tick(peak.timestamp, metrics.bucketMs) }}　{{ formatBytes(peak.total) }}
         </span>
         <template v-if="selected">
-          <div class="cursor" :style="{ left: cursor + 'px' }"></div>
-          <div class="band" v-if="anchor >= 0" :style="{ left: Math.min(cursor, startX) + 'px', width: Math.max(2, Math.abs(cursor - startX)) + 'px' }"></div>
-          <div role="tooltip" id="trendTooltip" aria-live="polite" :style="{ left: Math.max(0, Math.min(width - 174, cursor + (cursor + 186 > width ? -186 : 12))) + 'px' }">
+          <div class="cursor" :style="{ transform: 'translateX(' + cursor + 'px)' }"></div>
+          <div class="band" v-if="anchor >= 0" :style="{ transform: 'translateX(' + Math.min(cursor, startX) + 'px) scaleX(' + Math.max(2, Math.abs(cursor - startX)) + ')' }"></div>
+          <div role="tooltip" id="trendTooltip" aria-live="polite" :style="{ transform: 'translateX(' + Math.max(0, Math.min(width - 174, cursor + (cursor + 186 > width ? -186 : 12))) + 'px)' }">
             <time>{{ formatDateTime(selected.timestamp) }}</time>
             <template v-if="plottable(selected)">
               <div v-for="(label, k) in series" class="row spread" :key="k">{{ label }}<strong>{{ formatBytes(selected[k]) }}</strong></div>
@@ -263,8 +304,9 @@ onBeforeUnmount(() => {
       </template>
     </div>
     <div class="touch-actions row" v-if="!empty">
-      <button class="link" :disabled="!peak?.total" @click="zoom(peak ?? undefined)"><IconZoomIn />放大至峰值时段</button>
-      <button v-if="selected" class="link" :disabled="!plottable(selected)" @click="zoom(selected)">放大该时段</button>
+      <button v-if="zoomable && peak?.total" class="link" @click="zoom(peak)"><IconZoomIn />放大至峰值时段</button>
+      <button v-if="selected && zoomable && plottable(selected)" class="link arrive" @click="zoom(selected)">放大该时段</button>
+      <span v-else-if="selected" class="muted">再次轻触可收起</span>
       <span v-else class="muted">轻触曲线查看数值</span>
     </div>
   </section>

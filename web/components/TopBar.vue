@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from "vue"
+import { computed, onUnmounted, ref } from "vue"
 import { NPopover } from "naive-ui"
-import { IconChevronDown, IconMoon, IconRefresh, IconSettings, IconSun, IconSwitchHorizontal, IconX } from "@tabler/icons-vue"
-import { canUseLocalControls, state } from "../core/store.ts"
+import { IconCheck, IconChevronDown, IconMoon, IconRefresh, IconSettings, IconSun, IconSwitchHorizontal, IconX } from "@tabler/icons-vue"
+import { canUseLocalControls, openSettings, state } from "../core/store.ts"
 import { refresh } from "../core/dashboard.ts"
 import { deviceName, health } from "../core/labels.ts"
 import { formatDateTime, formatRelativeTime } from "../core/utils.ts"
@@ -12,10 +12,31 @@ defineProps<{ dark: boolean }>()
 defineEmits<{ toggleTheme: [] }>()
 const { runtime, settings, data, autoSwitch } = state
 const statusOpen = ref(false)
+const statusButton = ref<HTMLButtonElement>()
+const refreshed = ref(false)
+let timer: number
+async function manualRefresh() {
+  refreshed.value = false
+  clearTimeout(timer)
+  const revision = runtime.revision
+  await refresh()
+  if (revision !== runtime.revision || runtime.catalogError || Object.keys(runtime.errors).length || !runtime.lastUpdated) return
+  refreshed.value = true
+  timer = window.setTimeout(() => { refreshed.value = false }, 1250)
+}
+function closeStatus() {
+  statusOpen.value = false
+  statusButton.value?.focus({ preventScroll: true })
+}
+onUnmounted(() => clearTimeout(timer))
 const onlineCount = computed(() => data.devices.filter(d => d.isLocal || d.status === "online").length)
-const updated = computed(() => runtime.lastUpdated
+const updated = computed(() => runtime.refreshing ? "正在刷新…" : runtime.lastUpdated
   ? "更新于 " + new Date(runtime.lastUpdated).toTimeString().slice(0, 8)
-  : runtime.loading ? "正在更新…" : "等待更新")
+  : runtime.loading ? "正在更新…" : "尚未完整更新")
+const samplingLabels = {
+  unconfigured: "未配置本机采集", waiting: "等待首次采样", baseline: "已连接，等待下次采样",
+  active: "最近一次采样成功", denied: "控制器拒绝访问", failed: "最近一次采集失败",
+}
 const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" : autoSwitch.enabled ? "已启用" : "未启用")
 </script>
 <template>
@@ -26,20 +47,20 @@ const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" :
         <button v-if="settings.mihomo?.url" id="autoSwitchBtn" class="plain" @click="autoSwitch.open = true">
           <IconSwitchHorizontal />自动切换<span :class="{ good: autoSwitch.enabled }">{{ switchLabel }}</span>
         </button>
-        <button id="settingsBtn" class="plain" @click="settings.open = true"><IconSettings />设置</button>
+        <button id="settingsBtn" class="plain" @click="openSettings()"><IconSettings />设置</button>
       </div>
       <NPopover v-model:show="statusOpen" trigger="click" placement="bottom-end" :disabled="!runtime.ready" :show-arrow="false">
         <template #trigger>
-          <button class="plain online" id="deviceStatusSummary" :disabled="!runtime.ready" aria-label="设备同步状态" :aria-expanded="statusOpen" @keydown.esc="statusOpen = false">
+          <button ref="statusButton" class="plain online" id="deviceStatusSummary" :disabled="!runtime.ready" aria-label="设备同步状态" :aria-expanded="statusOpen" @keydown.esc="closeStatus">
             <i v-if="runtime.ready" class="status-dot" :class="{ good: onlineCount === data.devices.length, stale: onlineCount < data.devices.length }"></i>
             {{ !runtime.ready ? '设备状态' : data.devices.length === 1 ? health(data.devices[0]) : onlineCount + " 台在线" }}
             <IconChevronDown />
           </button>
         </template>
-        <section class="device-status" @keydown.esc="statusOpen = false">
+        <section class="device-status" @keydown.esc="closeStatus">
           <div class="row spread">
             <h2>设备同步状态</h2>
-            <button class="plain" aria-label="关闭同步状态" @click="statusOpen = false"><IconX /></button>
+            <button class="plain" aria-label="关闭同步状态" @click="closeStatus"><IconX /></button>
           </div>
           <div v-for="device in data.devices" :key="device.deviceId">
             <div class="row spread">
@@ -50,18 +71,21 @@ const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" :
               最近联系 <time :title="formatDateTime(device.lastSeenAt)">{{ formatRelativeTime(device.lastSeenAt) }}</time>　
               最近流量上报 <time :title="formatDateTime(device.lastUploadAt)">{{ formatRelativeTime(device.lastUploadAt) }}</time>
             </p>
-            <p>最近流量分钟　{{ device.lastBucketEnd > 60000 ? formatDateTime(device.lastBucketEnd - 60000) : "暂无" }}</p>
+            <p v-if="device.isLocal && runtime.samplingStatus">{{ samplingLabels[runtime.samplingStatus] }}</p>
+            <p>最近流量　{{ device.lastBucketEnd > 60000 ? formatDateTime(device.lastBucketEnd - 60000) : "暂无" }}</p>
           </div>
-          <p>在线表示本机服务可访问或设备最近联系过中心，无法据此判断采集是否正常。</p>
+          <p v-if="runtime.hubMode">在线表示服务可访问或设备最近联系过中心。是否有新流量，请查看最近流量上报时间。</p>
           <p>看板{{ updated }}</p>
         </section>
       </NPopover>
       <span id="lastRefresh" class="muted" :title="runtime.lastUpdated ? formatDateTime(runtime.lastUpdated) : ''">{{ updated }}</span>
-      <button id="refreshBtn" class="plain" :disabled="runtime.loading" title="刷新" aria-label="刷新" @click="refresh()">
-        <IconRefresh />
+      <button id="refreshBtn" class="plain" :disabled="runtime.loading || runtime.refreshing" :aria-busy="runtime.refreshing" title="刷新" aria-label="刷新" @click="manualRefresh">
+        <IconCheck v-if="refreshed" class="good swap" />
+        <IconRefresh v-else :class="{ spin: runtime.refreshing }" />
+        <span role="status" class="sr-only">{{ runtime.refreshing ? '正在刷新' : refreshed ? '刷新完成' : '' }}</span>
       </button>
       <button class="plain theme" :aria-label="dark ? '切换浅色主题' : '切换深色主题'" :title="dark ? '切换浅色主题' : '切换深色主题'" @click="$emit('toggleTheme')">
-        <IconSun v-if="dark" /><IconMoon v-else />
+        <IconSun v-if="dark" class="swap" /><IconMoon v-else class="swap" />
       </button>
     </div>
   </header>

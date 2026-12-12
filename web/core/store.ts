@@ -15,6 +15,7 @@ const keys = {
   range: "traffic-monitor:selected-range",
   mode: "traffic-monitor:display-mode",
   device: "traffic-monitor:data-source",
+  setup: "traffic-monitor:setup-deferred",
 }
 
 function preference(key: keyof typeof keys, value?: string) {
@@ -111,12 +112,14 @@ export const state = reactive({
   }),
   runtime: {
     ready: false, loading: false, hubMode: false, localControls: false, localDeviceId: "",
+    refreshing: false, pending: new Set<Region>(),
+    samplingStatus: undefined as Catalog["samplingStatus"],
     lastUpdated: 0, catalogError: "", errors: {} as Partial<Record<Region, Error>>,
     notice: "", originalRangeSnapshot: null as OriginalRange, revision: 0,
     interactiveRegions: new Set<Region>(), deferred: shallowReactive<Partial<Snapshot>>({}),
   },
   settings: {
-    open: false, required: false, mihomo: null as Settings["mihomo"] | null,
+    open: false, firstRun: false, mihomo: null as Settings["mihomo"] | null,
     domainGroupingEnabled: false, filterDirectTraffic: null as boolean | null, retentionDays: 30,
   },
   autoSwitch: { open: false, enabled: null as boolean | null },
@@ -139,6 +142,8 @@ export function setRange(range: Range, bounds?: Bounds, now = Date.now()) {
   if (range === "custom" && !bounds) throw new RangeError("请选择起止时间")
   const interval = range === "custom" ? validateRange(bounds!.start, bounds!.endExclusive)
     : presetRange(range, now, summaryMaxDays())
+  if (range === state.filters.range && interval.start === state.filters.start &&
+      interval.endExclusive === state.filters.endExclusive && !state.runtime.originalRangeSnapshot) return
   Object.assign(state.filters, { range, ...interval })
   state.runtime.originalRangeSnapshot = null
   if (range !== "custom") preference("range", range)
@@ -156,6 +161,7 @@ export function refreshRange(now = Date.now()) {
 export function zoomToWindow(start: number, endExclusive: number) {
   const interval = validateRange(start, endExclusive)
   const previous = state.filters
+  if (start === previous.start && endExclusive === previous.endExclusive) return
   state.runtime.originalRangeSnapshot ??= {
     range: previous.range, start: previous.start, endExclusive: previous.endExclusive,
   }
@@ -189,13 +195,33 @@ export function canUseLocalControls(current = state) {
   return localControls && current.filters.device === localDeviceId
 }
 
+export function openSettings(firstRun = false) {
+  state.settings.firstRun = firstRun
+  state.settings.open = true
+}
+
+export function promptForController() {
+  const { runtime, settings } = state
+  if (runtime.localControls && !runtime.hubMode && !settings.mihomo?.url &&
+      preference("setup") !== runtime.localDeviceId) openSettings(true)
+}
+
+export function closeSettings() {
+  const { settings, runtime } = state
+  if (settings.firstRun && !settings.mihomo?.url) preference("setup", runtime.localDeviceId)
+  else if (settings.mihomo?.url) preference("setup", "")
+  settings.open = settings.firstRun = false
+}
+
+export const deviceMissing = computed(() => state.runtime.hubMode && state.filters.device !== "all" &&
+  !state.data.devices.some(device => device.deviceId === state.filters.device))
+
 /** 返回当前设备范围能够确认的直连统计口径，未读取到设置时保持未知。 */
 export function getDirectPolicySummary(current = state) {
-  if (current.filters.device === "all" && isMultiDeviceMode(current)) return "各设备直连统计设置可能不同"
+  if (current.filters.device === "all" && isMultiDeviceMode(current)) return "各设备可分别设置是否统计直连流量"
   const enabled = current.settings.filterDirectTraffic
-  if (!canUseLocalControls(current) || typeof enabled !== "boolean") return "直连流量统计口径未知"
-  return enabled ? "本机 DIRECT 过滤已开启（仅影响开启后新采集数据）"
-    : "本机 DIRECT 过滤已关闭（历史数据口径以采集当时为准）"
+  if (!canUseLocalControls(current) || typeof enabled !== "boolean") return "此处无法查看该设备的直连过滤设置"
+  return enabled ? "本机已过滤直连流量，历史记录不变" : "本机当前统计直连流量，历史记录不变"
 }
 
 /** 判断设备目录是否需要 live=1。与交互锁独立，首次读取目录后才能判断角色。 */
@@ -226,6 +252,7 @@ export function applyDeviceCatalog(catalog: Catalog, now = Date.now()) {
   Object.assign(state.runtime, {
     localDeviceId, localControls: isLoopbackHost() && localControls === true, hubMode: hubMode === true,
   })
+  state.runtime.samplingStatus = state.runtime.localControls ? catalog.samplingStatus : undefined
   state.data.devices = devices
   Object.assign(state.settings, { domainGroupingEnabled, retentionDays })
   const available = new Set(devices.map(item => item.deviceId))
@@ -288,8 +315,8 @@ export function setMode(mode: Mode) {
   const dimension = allowedDimension(analysis.dimension)
   if (mode === "summary" && analysis.dimension === "process") {
     const notice = analysis.focus !== null
-      ? `汇总模式不支持应用维度，已切换为主机汇总并清除应用筛选「${focusLabel(analysis)}」。`
-      : "汇总模式不支持应用维度，已切换为主机汇总。"
+      ? `汇总按主机显示，已清除应用筛选「${focusLabel(analysis)}」。`
+      : "应用仅提供明细，已显示主机汇总。"
     return resetAnalysis(dimension, notice)
   }
   if (dimension !== analysis.dimension) return resetAnalysis(dimension)
@@ -307,14 +334,14 @@ export function setDimension(dimension: Dimension) {
   if (analysis.focus !== null) {
     if (analysis.dimension === "device") {
       updateSource(analysis.focus)
-      notice = `已继承设备筛选，切换至${dimensions[dimension]}维度。`
     } else {
-      notice = `已切换到${dimensions[dimension]}维度；原${dimensions[analysis.dimension]}筛选「${focusLabel(analysis)}」无法跨维度继承，已自动清除。`
+      notice = `查看${dimensions[dimension]}时已移除${dimensions[analysis.dimension]}筛选「${focusLabel(analysis)}」。`
     }
   }
   if (dimension === "process" && filters.mode === "summary") {
     filters.mode = "detail"
     preference("mode", "detail")
+    notice ||= "应用仅提供明细，已切换到细节。"
   }
   preference("dimension", dimension)
   resetAnalysis(dimension, notice)
@@ -399,12 +426,9 @@ function itemCount({ data, analysis, settings }: typeof state) {
     note: dimension === "rule" ? "有流量的已识别规则" : "当前范围内有流量的对象" }
 }
 
-/**
- * 从未筛选的完整排行与趋势生成 指标和趋势数据。plotPoints 保留时间轴位置，
- * future 或 archivedOnly 点不绘制。focusShare 为可直接显示的文案或 null。
- */
-export function computeDerivedMetrics(current = state, now = Date.now()) {
-  const { data, filters, analysis } = current
+/** 趋势图只依赖时间范围和趋势数据。保留未来与归档缺口的位置，但不画成零流量。 */
+export function computeTrend(current = state, now = Date.now()) {
+  const { data, filters } = current
   const bucketMs = bucketSize(filters.start, filters.endExclusive)
   // 日汇总余量只标在一个桶上，同一 UTC 日的其他空桶也无法确认是零流量。
   const archivedDays = new Set()
@@ -441,6 +465,17 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
     plotPoints.push(plot)
   }
   const total = upload + download
+  return {
+    total, upload, download, bucketMs, plotPoints, peakPoint, hasArchived, hasInProgress, archivedBytes,
+    archivedOnly: hasArchived && samples === 0,
+    averageBytesPerBucket: !hasArchived && samples ? plottedBytes / samples : null,
+  }
+}
+
+export function computeDerivedMetrics(current = state, now = Date.now()) {
+  const { data, analysis } = current
+  const trend = computeTrend(current, now)
+  const { total } = trend
   const rankingTotal = data.ranking.reduce((sum, row) => sum + row.total, 0)
   let focusShare = null
   if (analysis.focus && rankingTotal > 0) {
@@ -450,12 +485,7 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
       focusShare = `占${basis}的 ${formatPercent(total, rankingTotal)}`
     }
   }
-  return {
-    total, upload, download, bucketMs, plotPoints, peakPoint, hasArchived, hasInProgress, archivedBytes,
-    archivedOnly: hasArchived && samples === 0,
-    averageBytesPerBucket: !hasArchived && samples ? plottedBytes / samples : null,
-    rankingTotal, focusShare, countCard: itemCount(current),
-  }
+  return { ...trend, rankingTotal, focusShare, countCard: itemCount(current) }
 }
 
 export const metrics = computed(() => computeDerivedMetrics({

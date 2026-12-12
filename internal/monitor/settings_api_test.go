@@ -11,6 +11,32 @@ import (
 	"testing"
 )
 
+func TestPreferencesBeforeControllerSetup(t *testing.T) {
+	s := newTestService(t)
+	handler := s.routes()
+	put := func(controller mihomoSettings, days, want int) {
+		t.Helper()
+		result := syncTestRequest(t, handler, "PUT", "/api/settings", map[string]any{
+			"mihomo": controller, "domainGroupingEnabled": false, "filterDirectTraffic": false, "retentionDays": days,
+			"preferencesOnly": controller.URL == "",
+		})
+		if result.Code != want {
+			t.Fatalf("保存偏好返回 %d，期望 %d", result.Code, want)
+		}
+	}
+	put(mihomoSettings{}, 35, 200)
+	put(mihomoSettings{Secret: "unused"}, 50, 400)
+	if s.currentRetentionDays() != 35 || s.currentDomainGroupingEnabled() || s.currentMihomoSettings() != (mihomoSettings{}) {
+		t.Fatal("跳过首次连接后无法独立保存看板偏好")
+	}
+	controller := mihomoSettings{URL: "http://controller.test"}
+	put(controller, 35, 200)
+	put(mihomoSettings{}, 50, 400)
+	if s.currentRetentionDays() != 35 || s.currentMihomoSettings() != controller {
+		t.Fatal("空白表单覆盖了正在使用的控制器")
+	}
+}
+
 func TestHandleMihomoSettingsRoundTrip(t *testing.T) {
 	svc := newTestService(t)
 

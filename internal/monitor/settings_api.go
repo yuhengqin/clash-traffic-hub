@@ -36,9 +36,10 @@ func (s *service) handleDashboardSettings(w http.ResponseWriter, r *http.Request
 			URL    *string `json:"url"`
 			Secret *string `json:"secret"`
 		} `json:"mihomo"`
-		Grouping  *bool `json:"domainGroupingEnabled"`
-		Direct    *bool `json:"filterDirectTraffic"`
-		Retention int   `json:"retentionDays"`
+		Grouping        *bool `json:"domainGroupingEnabled"`
+		Direct          *bool `json:"filterDirectTraffic"`
+		Retention       int   `json:"retentionDays"`
+		PreferencesOnly bool  `json:"preferencesOnly"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	if decoder.Decode(&input) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
@@ -48,13 +49,21 @@ func (s *service) handleDashboardSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	settings := normalizeMihomoSettings(mihomoSettings{URL: *input.Mihomo.URL, Secret: *input.Mihomo.Secret})
-	if !validControllerURL(settings.URL) && !(s.hubMode && settings.URL == "" && settings.Secret == "") {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+	// 跳过首次连接后可以先保存显示偏好，但不能用过期的空表单清掉已有采集配置。
+	controller := &settings
+	if input.PreferencesOnly {
+		if settings != (mihomoSettings{}) || s.currentMihomoSettings() != (mihomoSettings{}) {
+			writeError(w, 400, errors.New("控制器配置已变化，请重新载入看板后再保存。"))
+			return
+		}
+		controller = nil
+	} else if !validControllerURL(settings.URL) && !(s.hubMode && settings == (mihomoSettings{})) {
 		writeError(w, 400, errors.New("请填写有效的 HTTP 或 HTTPS 控制器地址，未配置控制器时请将密钥留空"))
 		return
 	}
-	s.controlMu.Lock()
-	defer s.controlMu.Unlock()
-	if err := storeSettings(s.db, &settings, map[string]string{
+	if err := storeSettings(s.db, controller, map[string]string{
 		"domain_grouping_enabled":  strconv.FormatBool(*input.Grouping),
 		"filter_direct_traffic":    strconv.FormatBool(*input.Direct),
 		"aggregate_retention_days": strconv.Itoa(input.Retention),
@@ -63,7 +72,9 @@ func (s *service) handleDashboardSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.mu.Lock()
-	s.setMihomoSettingsLocked(settings)
+	if controller != nil {
+		s.setMihomoSettingsLocked(settings)
+	}
 	s.domainGroupingEnabled, s.filterDirectTraffic, s.aggregateRetentionDays = *input.Grouping, *input.Direct, input.Retention
 	s.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true, "url": settings.URL})

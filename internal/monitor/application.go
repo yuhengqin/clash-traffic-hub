@@ -55,6 +55,7 @@ type service struct {
 	filterDirectTraffic    bool
 	lastConnections        map[string]connection
 	collectorBaselineReady bool
+	samplingStatus         string // 最近一次本机采样结果，仅在 mu 下读写。
 	lastUploadTotal        int64
 	lastDownloadTotal      int64
 	lastAutoSwitchAt       int64

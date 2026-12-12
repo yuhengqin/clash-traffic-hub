@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue"
+import { computed, reactive, ref } from "vue"
 import { NButton, NCheckbox } from "naive-ui"
-import { state, canUseLocalControls } from "../core/store.ts"
-import { afterSettings, api, toast } from "../core/dashboard.ts"
+import { state, canUseLocalControls, closeSettings } from "../core/store.ts"
+import { afterSettings, api, refresh, toast } from "../core/dashboard.ts"
+import { UnconfirmedWrite } from "../core/api.ts"
+import { controllerAddress } from "../core/utils.ts"
 import Modal from "../components/Modal.vue"
 
 const { settings, runtime } = state
+const firstRun = settings.firstRun
+const originalDays = settings.retentionDays
+const allowEmpty = runtime.hubMode || (!firstRun && !settings.mihomo?.url && !settings.mihomo?.secret)
 const draft = reactive({
   mihomo: { url: settings.mihomo?.url ?? "", secret: settings.mihomo?.secret ?? "" },
   domainGroupingEnabled: settings.domainGroupingEnabled,
@@ -13,90 +18,179 @@ const draft = reactive({
   retentionDays: settings.retentionDays,
 })
 const clearLabel = runtime.hubMode ? "清除中心数据库中所有设备的流量记录" : "清除本机全部流量记录"
-const error = ref(""), clearError = ref("")
-const busy = ref(false), confirming = ref(false)
+const modal = ref<InstanceType<typeof Modal>>(), confirmation = ref<InstanceType<typeof Modal>>()
+const error = ref(""), addressError = ref(""), confirmError = ref("")
+const urlField = ref<HTMLInputElement>()
+const busy = ref(false), uncertain = ref(false)
+const cleared = ref(false), clearUnknown = ref(false)
+const confirming = ref<"clear" | "shorten">()
+const shorter = computed(() => draft.retentionDays >= 1 && draft.retentionDays < settings.retentionDays)
+const summaryDays = computed(() => Number.isInteger(draft.retentionDays) && draft.retentionDays >= 1 && draft.retentionDays <= 365
+  ? draft.retentionDays * 4 : null)
 
+function validateAddress() {
+  addressError.value = ""
+  try {
+    draft.mihomo.url = controllerAddress(draft.mihomo.url, draft.mihomo.secret, allowEmpty)
+    return true
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err
+    addressError.value = err.message
+    urlField.value?.focus()
+    return false
+  }
+}
+function confirm(action: "clear" | "shorten") {
+  confirmError.value = ""
+  confirming.value = action
+}
+function submit() {
+  if (busy.value || confirming.value || uncertain.value || !validateAddress()) return
+  if (shorter.value) confirm("shorten")
+  else save()
+}
 async function save() {
   if (busy.value || !canUseLocalControls()) return
-  error.value = ""
+  error.value = confirmError.value = ""
   busy.value = true
   try {
-    const payload = { ...draft, mihomo: { url: draft.mihomo.url.trim(), secret: draft.mihomo.secret.trim() } }
-    const result = await api.saveSettings(payload)
-    if (!result?.ok || typeof result.url !== "string" || (!runtime.hubMode && !result.url)) {
-      throw new Error("未能确认保存结果，请检查控制器地址后重试。")
+    const payload = { ...draft, mihomo: { url: draft.mihomo.url, secret: draft.mihomo.secret.trim() } }
+    if (!uncertain.value) {
+      try {
+        const result = await api.saveSettings(!runtime.hubMode && !payload.mihomo.url
+          ? { ...payload, preferencesOnly: true } : payload)
+        if (result?.ok !== true || typeof result.url !== "string" || (!allowEmpty && !result.url)) {
+          throw new UnconfirmedWrite()
+        }
+        payload.mihomo.url = result.url
+      } catch (err) {
+        if (!(err instanceof UnconfirmedWrite)) throw err
+        uncertain.value = true
+      }
+    }
+    if (uncertain.value) {
+      const current = await api.fetchSettings()
+      if (current?.mihomo?.url !== payload.mihomo.url || current.mihomo.secret !== payload.mihomo.secret ||
+          current.retentionDays !== payload.retentionDays || current.filterDirectTraffic !== payload.filterDirectTraffic ||
+          current.domainGroupingEnabled !== payload.domainGroupingEnabled) {
+        uncertain.value = false
+        error.value = confirmError.value = "本机设置与当前输入不同。请核对后再决定是否保存。"
+        return
+      }
     }
     const changed = settings.domainGroupingEnabled !== draft.domainGroupingEnabled
-    payload.mihomo.url = result.url
-    Object.assign(settings, payload, { required: false, open: false })
+    if (payload.mihomo.url !== settings.mihomo?.url || payload.mihomo.secret !== settings.mihomo?.secret) {
+      runtime.samplingStatus = payload.mihomo.url ? "waiting" : "unconfigured"
+    }
+    Object.assign(settings, payload, { firstRun: false })
+    confirmation.value?.dismiss()
+    modal.value?.dismiss()
     toast("设置已保存")
     afterSettings("saved", changed)
   } catch (err) {
-    error.value = err instanceof Error ? err.message : "保存失败，请重试。"
+    error.value = confirmError.value = uncertain.value ? "未能确认保存结果。可重新读取本机设置核对，不会重复保存。"
+      : err instanceof Error ? err.message : "保存失败，请重试。"
   } finally {
     busy.value = false
   }
 }
 async function clear() {
-  if (busy.value || !confirming.value || settings.required || !canUseLocalControls()) return
-  clearError.value = ""
+  if (busy.value || uncertain.value || cleared.value || clearUnknown.value || confirming.value !== "clear" ||
+      firstRun || !canUseLocalControls()) return
+  confirmError.value = ""
   busy.value = true
   try {
     const result = await api.clearTraffic()
-    if (!result?.ok) throw new Error("未能确认清除结果，请刷新后核对。")
-    confirming.value = settings.open = false
-    toast("已清除全部流量记录")
+    if (result?.ok !== true) throw new UnconfirmedWrite()
+    confirmation.value?.dismiss()
+    error.value = ""
+    cleared.value = true
     afterSettings("cleared")
   } catch (err) {
-    clearError.value = err instanceof Error ? err.message : "清除失败，请重试。"
+    if (err instanceof UnconfirmedWrite) {
+      clearUnknown.value = true
+      confirmError.value = "未能确认是否已清除。请返回看板核对记录，避免重复清除。"
+    } else confirmError.value = "清除失败，请检查服务后重试。"
   } finally {
     busy.value = false
   }
 }
+function finish() {
+  closeSettings()
+  if (clearUnknown.value) refresh()
+}
+function reviewTraffic() {
+  confirmation.value?.dismiss()
+  modal.value?.dismiss()
+}
 </script>
 <template>
-  <Modal :title="settings.required ? '连接 Mihomo' : '本机设置'" :locked="busy || settings.required" @close="settings.open = false">
-    <p class="muted" v-if="settings.required">填写本机的控制器地址。保存后开始采集，首次有效采样用于建立基线。</p>
-    <p class="muted" v-else-if="runtime.hubMode">仅接收其他设备的流量时，控制器地址和密钥均可留空。</p>
-    <form id="settingsForm" @submit.prevent="save">
+  <Modal ref="modal" :title="firstRun ? '连接 Mihomo' : '本机设置'" :locked="busy" @close="finish" v-slot="{ close }">
+    <p class="muted" v-if="firstRun">填写 Clash 或 Mihomo 的外部控制器地址。首次采样后，从下一次开始统计新增流量。</p>
+    <p class="muted" v-else-if="runtime.hubMode">只接收其他设备的上报时，地址和密钥都可以留空。</p>
+    <p class="muted" v-else-if="allowEmpty">可以先保存看板偏好，填写控制器地址后再开始采集。</p>
+    <form id="settingsForm" :class="{ setup: firstRun }" @submit.prevent="submit">
       <fieldset class="form" :disabled="busy">
-        <label>Mihomo URL<input id="settingsUrl" v-model="draft.mihomo.url" type="url" inputmode="url"
-          autofocus autocomplete="off" placeholder="http://127.0.0.1:9090" :required="!runtime.hubMode" /></label>
-        <label>Secret<input id="settingsSecret" v-model="draft.mihomo.secret" type="password" autocomplete="off"
-          placeholder="未设置密钥时留空" /></label>
-        <p class="muted">保存后立即生效。重启时会优先使用启动配置中的控制器地址或密钥。</p>
-        <NCheckbox v-model:checked="draft.domainGroupingEnabled" :disabled="busy">域名分组</NCheckbox>
-        <NCheckbox v-model:checked="draft.filterDirectTraffic" :disabled="busy">过滤 DIRECT 直连流量</NCheckbox>
-        <p class="muted">仅影响开启后本机新采集的流量和相关自动切换判断，已有记录保持不变。</p>
-        <label>流量明细保留天数（1 至 365 天）
-          <input id="retentionDays" type="number" min="1" max="365" step="1" required v-model.number="draft.retentionDays" />
-        </label>
-        <p class="muted">日汇总保留时间为明细的 4 倍。缩短期限后，超期记录将在清理时删除。</p>
+        <label>控制器地址<input id="settingsUrl" ref="urlField" v-model="draft.mihomo.url" type="text" inputmode="url"
+          :autofocus="firstRun" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:9090"
+          :aria-invalid="!!addressError" :aria-describedby="addressError ? 'urlError' : 'urlHint'"
+          @input="addressError = ''" /></label>
+        <p v-if="addressError" id="urlError" role="alert">{{ addressError }}</p>
+        <p v-else id="urlHint" class="muted">本机可只填控制器端口，如 9090。请勿填代理端口。</p>
+        <label>控制器密钥（Secret）<input id="settingsSecret" v-model="draft.mihomo.secret" type="password" autocomplete="off"
+          placeholder="未设置密钥时留空" @input="addressError = ''" /></label>
+        <template v-if="!firstRun">
+          <p class="muted">重启后优先使用启动配置中的地址和密钥。</p>
+          <NCheckbox v-model:checked="draft.domainGroupingEnabled" :disabled="busy">按主域名合并子域名</NCheckbox>
+          <template v-if="draft.mihomo.url.trim()">
+            <NCheckbox v-model:checked="draft.filterDirectTraffic" :disabled="busy">过滤 DIRECT 直连流量</NCheckbox>
+            <p class="muted">仅影响本机后续的流量统计和自动切换，已有记录不变。</p>
+          </template>
+          <label>流量明细保留天数（1 至 365 天）
+            <input id="retentionDays" type="number" inputmode="numeric" min="1" max="365" step="1" required v-model.number="draft.retentionDays" />
+          </label>
+          <p v-if="summaryDays" :class="shorter ? 'danger' : 'muted'">日汇总保留 {{ summaryDays }} 天。{{ shorter ? '缩短期限后，超期记录将在清理时删除。' : '' }}</p>
+        </template>
         <p v-if="error" role="alert">{{ error }}</p>
         <div class="form-actions">
-          <NButton v-if="!settings.required" :disabled="busy" @click="settings.open = false">取消</NButton>
-          <NButton type="primary" attr-type="submit" :loading="busy && !confirming" :disabled="busy">{{ settings.required ? "保存并连接" : "保存修改" }}</NButton>
+          <NButton :disabled="busy" @click="close">{{ firstRun ? "稍后设置" : "取消" }}</NButton>
+          <NButton v-if="uncertain" type="primary" :disabled="busy" @click="save">核对保存结果</NButton>
+          <NButton v-else type="primary" attr-type="submit" :loading="busy && !confirming" :disabled="busy">{{ firstRun ? "保存并开始采集" : shorter ? "核对保留期限" : "保存修改" }}</NButton>
         </div>
       </fieldset>
     </form>
-    <section v-if="!settings.required" class="danger-zone">
-      <h3>清除流量</h3>
-      <p class="muted">清除范围不受当前设备和时间筛选条件限制。</p>
-      <NButton id="clearTrafficBtn" type="error" secondary :disabled="busy" @click="clearError = ''; confirming = true">{{ clearLabel }}</NButton>
+    <section v-if="!firstRun" class="danger-zone">
+      <p v-if="cleared" class="good" role="status">已清除流量记录。其他设置仍需单独保存。</p>
+      <template v-else>
+        <h3>清除流量</h3>
+        <p class="muted">不受当前设备和时间筛选限制。清除后无法撤销。</p>
+        <NButton id="clearTrafficBtn" type="error" secondary :disabled="busy || uncertain || clearUnknown" @click="confirm('clear')">{{ clearLabel }}</NButton>
+        <p v-if="clearUnknown" role="status">清除结果未知，关闭设置后将刷新看板。</p>
+      </template>
     </section>
   </Modal>
-  <Modal v-if="confirming" :title="clearLabel" :locked="busy" @close="confirming = false">
+  <Modal v-if="confirming" ref="confirmation" :title="confirming === 'clear' ? clearLabel : '缩短流量保留期限？'"
+    :locked="busy" @close="confirming = undefined" v-slot="{ close }">
     <div class="form">
-      <template v-if="runtime.hubMode">
-        <p>这会删除中心数据库中所有设备的流量明细和历史汇总，不受当前设备及时间筛选限制。</p>
-        <p>各设备的本地数据库不会被删除。尚未确认的上报和仍在更新的流量记录可能重新出现。</p>
+      <template v-if="confirming === 'shorten'">
+        <p>明细从 {{ originalDays }} 天缩短到 {{ draft.retentionDays }} 天，日汇总从 {{ originalDays * 4 }} 天缩短到 {{ summaryDays }} 天。</p>
+        <strong class="danger">下次清理会删除超期记录，删除后无法恢复。</strong>
       </template>
-      <p v-else>这会清除本机全部流量记录，包括尚未上报的数据。已上报到 Hub 的历史记录仍会保留，清除后不会自动从 Hub 恢复。</p>
-      <strong class="danger">此操作无法撤销。</strong>
-      <p v-if="clearError" role="alert">{{ clearError }}</p>
+      <template v-else>
+        <template v-if="runtime.hubMode">
+          <p>这会删除中心数据库中所有设备的流量明细和历史汇总，不受当前设备及时间筛选限制。</p>
+          <p>各设备的本地记录保留。尚未确认的上报和仍在更新的流量记录可能重新出现。</p>
+        </template>
+        <p v-else>这会清除本机全部流量记录，包括尚未上报的数据。已上报到 Hub 的记录仍会保留，无法自动恢复到本机。</p>
+        <strong class="danger">此操作无法撤销。</strong>
+      </template>
+      <p v-if="confirmError" role="alert">{{ confirmError }}</p>
       <div class="form-actions">
-        <NButton autofocus :disabled="busy" @click="confirming = false">取消</NButton>
-        <NButton id="clearConfirmBtn" type="error" :loading="busy" @click="clear">确认清除全部记录</NButton>
+        <NButton autofocus :disabled="busy" @click="close">取消</NButton>
+        <NButton v-if="clearUnknown && confirming === 'clear'" @click="reviewTraffic">返回看板核对</NButton>
+        <NButton v-else-if="confirming === 'clear'" id="clearConfirmBtn" type="error" :loading="busy" :disabled="busy" @click="clear">确认清除全部记录</NButton>
+        <NButton v-else-if="uncertain" :disabled="busy" @click="save">核对保存结果</NButton>
+        <NButton v-else type="error" :loading="busy" :disabled="busy" @click="save">缩短期限并保存</NButton>
       </div>
     </div>
   </Modal>

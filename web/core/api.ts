@@ -16,6 +16,9 @@ export function isPartialArchiveError(err: unknown) {
   return err instanceof Error && /早期记录|完整的 UTC 日期/.test(err.message)
 }
 
+// 连接中断时服务器可能已经提交，尤其不能自动重试清除操作。
+export class UnconfirmedWrite extends Error {}
+
 export function createApiClient(getDeviceSource: () => string) {
   const pending = new Map<string, AbortController>()
 
@@ -29,6 +32,7 @@ export function createApiClient(getDeviceSource: () => string) {
     abort(channel)
     const controller = new AbortController()
     pending.set(channel, controller)
+    const timer = setTimeout(() => controller.abort(new Error("读取超时，请检查连接后重试。")), 20000)
     try {
       const result = await run(controller.signal)
       controller.signal.throwIfAborted()
@@ -38,6 +42,7 @@ export function createApiClient(getDeviceSource: () => string) {
       controller.abort()
       throw err
     } finally {
+      clearTimeout(timer)
       if (pending.get(channel) === controller) pending.delete(channel)
     }
   }
@@ -47,7 +52,7 @@ export function createApiClient(getDeviceSource: () => string) {
     for (const [name, value] of Object.entries(params ?? {})) {
       if (value != null) url.searchParams.set(name, String(value))
     }
-    if (path.startsWith("traffic/")) url.searchParams.set("device", getDeviceSource())
+    if (method === "GET" && path.startsWith("traffic/")) url.searchParams.set("device", getDeviceSource())
     const options: RequestInit = { method, signal }
     if (payload !== undefined) {
       options.headers = { "Content-Type": "application/json" }
@@ -68,6 +73,21 @@ export function createApiClient(getDeviceSource: () => string) {
     return data
   }
 
+  async function write<T>(path: string, method: "PUT" | "DELETE", payload?: unknown) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 30000)
+    try {
+      return await request<T>(path, { method, payload, signal: controller.signal })
+    } catch (err) {
+      if (controller.signal.aborted || err instanceof TypeError || (err instanceof Error && err.cause)) {
+        throw new UnconfirmedWrite("未收到完整响应，请刷新看板核对结果。", { cause: err })
+      }
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   const read = <T>(channel: string, path: string, params?: Params) =>
     latest(channel, signal => request<T>(path, { params, signal }))
   const switchPath = "auto-switch/settings"
@@ -81,15 +101,11 @@ export function createApiClient(getDeviceSource: () => string) {
       ? "traffic/devices-by-host" : "traffic/substats", params),
     fetchDetails: (params: Params) => read<Detail[]>("details", "traffic/details", params),
     fetchSettings: () => read<Settings>("settings", "settings"),
-    saveSettings: (payload: Settings) => request<{ ok: boolean; url: string }>("settings", { method: "PUT", payload }),
-    clearTraffic: () => request<{ ok: boolean }>("traffic/logs", { method: "DELETE" }),
+    saveSettings: (payload: Settings & { preferencesOnly?: boolean }) => write<{ ok: boolean; url: string }>("settings", "PUT", payload),
+    clearTraffic: () => write<{ ok: boolean }>("traffic/logs", "DELETE"),
     fetchBadge: () => read<SwitchSettings>("autoSwitch", switchPath),
-    saveSwitch: (payload: SwitchSettings) => request<SwitchSettings>(switchPath, { method: "PUT", payload }),
-    // 三个端点属于同一次弹窗刷新，共用信号，避免互相取消。
-    fetchAutoSwitch: () => latest("autoSwitch", signal => Promise.all([
-      request<SwitchSettings>(switchPath, { signal }),
-      request<Group[]>("auto-switch/groups", { signal }),
-      request<SwitchEvent[]>("auto-switch/events", { signal }),
-    ])),
+    saveSwitch: (payload: SwitchSettings) => write<SwitchSettings>(switchPath, "PUT", payload),
+    fetchGroups: () => read<Group[]>("groups", "auto-switch/groups"),
+    fetchEvents: () => read<SwitchEvent[]>("events", "auto-switch/events"),
   }
 }

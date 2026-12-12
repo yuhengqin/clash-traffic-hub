@@ -37,3 +37,16 @@ export function presetLabel(value: Preset) {
 export const rangeLabel = computed(() => filters.range === "custom"
   ? formatDateTime(filters.start) + " 至 " + formatDateTime(filters.endExclusive - 1)
   : presetLabel(filters.range))
+
+export const scopeDates = computed(() => {
+  if (filters.range === "today") return ""
+  if (filters.range === "custom") return rangeLabel.value
+  const start = formatDateTime(filters.start)
+  const end = formatDateTime(filters.endExclusive - 1)
+  if (filters.range === "1h") {
+    const offset = start.slice(0, 10) === end.slice(0, 10) ? 11 : 5
+    return start.slice(offset) + " 至 " + end.slice(offset)
+  }
+  if (filters.range === "yesterday") return start.slice(0, 10)
+  return start.slice(0, 10) + " 至 " + end.slice(0, 10)
+})

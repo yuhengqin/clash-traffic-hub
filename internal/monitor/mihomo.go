@@ -163,6 +163,8 @@ func (s *service) switchProxyGroup(ctx context.Context, settings mihomoSettings,
 	return nil
 }
 
+var errControllerDenied = errors.New("Mihomo 拒绝访问，请检查控制器密钥和访问权限")
+
 func (s *service) fetchConnections(ctx context.Context, settings mihomoSettings) (*connectionsResponse, error) {
 	if settings.URL == "" {
 		return nil, errors.New("mihomo url is not configured")
@@ -188,6 +190,9 @@ func (s *service) fetchConnections(ctx context.Context, settings mihomoSettings)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, errControllerDenied
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}

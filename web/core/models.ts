@@ -16,6 +16,7 @@ export interface Navigation {
   originalRangeSnapshot: OriginalRange
   scrollY: number
   focus: string | null
+  control?: string
 }
 export interface Device {
   deviceId: string
@@ -27,6 +28,7 @@ export interface Device {
   status: string
 }
 export interface Catalog {
+  samplingStatus?: "unconfigured" | "waiting" | "baseline" | "active" | "denied" | "failed"
   localDeviceId: string
   localControls: boolean
   hubMode: boolean

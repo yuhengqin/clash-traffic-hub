@@ -41,8 +41,9 @@ const (
 )
 
 var (
-	secondInstanceWait = 5 * time.Second
-	trayReadyTimeout   = 5 * time.Second
+	secondInstanceWait   = 5 * time.Second
+	trayReadyTimeout     = 5 * time.Second
+	errExistingDashboard = errors.New("无法打开正在运行的看板")
 )
 
 // windowsDataDir returns the directory next to the executable that holds the
@@ -538,13 +539,13 @@ func (s *traySupervisor) run(stop <-chan struct{}) {
 		case <-menu.openPageClicks:
 			if err := s.openURL(s.dashboardURL); err != nil {
 				log.Printf("open dashboard %s: %v", s.dashboardURL, err)
-				showMessageBox(fmt.Sprintf("打开统计页失败：\n\n%v", err))
+				showMessageBox("无法打开默认浏览器。请在浏览器中访问\n" + s.dashboardURL)
 			}
 		case <-menu.autoStartClicks:
 			if autoStartEnabled {
 				if err := s.store.Disable(); err != nil {
 					log.Printf("disable autostart: %v", err)
-					showMessageBox(fmt.Sprintf("关闭开机自动启动失败：\n\n%v", err))
+					showMessageBox("未能关闭开机自动启动。请在 Windows 的「启动应用」中检查，或从托盘重试。")
 					continue
 				}
 				autoStartEnabled = false
@@ -552,7 +553,7 @@ func (s *traySupervisor) run(stop <-chan struct{}) {
 			} else {
 				if err := s.store.Enable(s.exePath); err != nil {
 					log.Printf("enable autostart: %v", err)
-					showMessageBox(fmt.Sprintf("设置开机自动启动失败：\n\n%v", err))
+					showMessageBox("未能开启开机自动启动。下次登录后请手动运行程序，或从托盘重试。")
 					continue
 				}
 				autoStartEnabled = true
@@ -607,8 +608,7 @@ func runPlatform() error {
 		windows.CloseHandle(mutexHandle)
 		log.Printf("another instance is running in this session; opening its dashboard")
 		if openErr := openDashboardFromMetadata(metaPath, secondInstanceWait, shellOpenURL); openErr != nil {
-			showErrorMessageBox(fmt.Sprintf("%s 正在运行，但无法打开统计页。请从系统托盘重试。\n\n%v", productName, openErr))
-			return openErr
+			return fmt.Errorf("%w: %w", errExistingDashboard, openErr)
 		}
 		return nil
 	}
@@ -716,10 +716,10 @@ func runPlatform() error {
 		systray.SetIcon(trayIconBytes)
 		systray.SetTitle("")
 		systray.SetTooltip(productName)
-		openItem := systray.AddMenuItem("打开统计页", "在默认浏览器中打开统计页")
+		openItem := systray.AddMenuItem("打开看板", "在默认浏览器中打开流量看板")
 		autoStartItem := systray.AddMenuItemCheckbox("开机自动启动", "登录 Windows 时自动启动 "+productName, initialAutoStart)
 		systray.AddSeparator()
-		quitItem := systray.AddMenuItem("退出", "停止采集并将数据落盘后退出")
+		quitItem := systray.AddMenuItem("退出", "停止采集并保存流量记录后退出")
 		menuCh <- trayMenu{
 			openPageClicks:  openItem.ClickedCh,
 			autoStartClicks: autoStartItem.ClickedCh,
@@ -771,7 +771,11 @@ func runPlatform() error {
 
 func reportPlatformFatal(err error) {
 	log.Printf("fatal: %v", err)
-	showErrorMessageBox(fmt.Sprintf("%s 无法启动。请查看程序旁 data 文件夹中的 traffic-monitor.log。\n\n%v", productName, err))
+	if errors.Is(err, errExistingDashboard) {
+		showMessageBox(productName + " 已在运行，但无法打开看板。请右键单击系统托盘图标，选择「打开看板」。")
+		return
+	}
+	showMessageBox(fmt.Sprintf("%s 无法正常运行。请查看程序旁 data 文件夹中的 traffic-monitor.log。\n\n%v", productName, err))
 	if windowsLog != nil {
 		windowsLog.Close()
 	}
