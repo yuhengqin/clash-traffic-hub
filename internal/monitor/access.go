@@ -22,6 +22,25 @@ type accessList struct {
 	agents map[string][sha256.Size]byte
 }
 
+// encoding/json 默认会合并重复对象并忽略字段大小写。授权文件必须逐项精确匹配。
+func accessObject(d *json.Decoder, read func(string) bool) bool {
+	t, err := d.Token()
+	if err != nil || t != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]bool)
+	for d.More() {
+		k, err := d.Token()
+		name, ok := k.(string)
+		if err != nil || !ok || seen[name] || !read(name) {
+			return false
+		}
+		seen[name] = true
+	}
+	t, err = d.Token()
+	return err == nil && t == json.Delim('}')
+}
+
 func loadAccess(path string) (*accessList, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -38,7 +57,25 @@ func loadAccess(path string) (*accessList, error) {
 	if stat, err := f.Stat(); err != nil || !stat.Mode().IsRegular() || stat.Size() > 1<<20 {
 		return nil, invalid
 	}
-	if dec.Decode(&cfg) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || cfg.Agents == nil {
+	parsed := accessObject(dec, func(name string) bool {
+		switch name {
+		case "viewerSHA256":
+			return dec.Decode(&cfg.Viewer) == nil
+		case "agentsSHA256":
+			cfg.Agents = map[string]string{}
+			return accessObject(dec, func(id string) bool {
+				var digest string
+				if dec.Decode(&digest) != nil {
+					return false
+				}
+				cfg.Agents[id] = digest
+				return true
+			})
+		default:
+			return false
+		}
+	})
+	if !parsed || dec.Decode(new(json.RawMessage)) != io.EOF || cfg.Agents == nil {
 		return nil, invalid
 	}
 	acl := &accessList{agents: map[string][sha256.Size]byte{}}
@@ -87,11 +124,14 @@ func (cfg *config) loadAccessSettings() error {
 		if err != nil {
 			return err
 		}
+		if _, ok := acl.agents[localDeviceID(cfg.DeviceID)]; ok {
+			return errors.New("上报许可名单不可包含 Hub 自身的设备 ID")
+		}
 		cfg.Access = acl
 	}
 	if file := os.Getenv("TRAFFIC_MONITOR_UPLOAD_TOKEN_FILE"); file != "" {
 		target, err := url.Parse(cfg.UploadURL)
-		if err != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" {
+		if err != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.EscapedPath() != "" && target.EscapedPath() != "/" || target.ForceQuery || target.RawQuery != "" || strings.Contains(cfg.UploadURL, "#") {
 			return errors.New("启用设备令牌时请填写不含凭据和参数的 HTTPS Hub 地址")
 		}
 		f, err := os.Open(file)

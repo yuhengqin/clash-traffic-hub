@@ -140,6 +140,9 @@ func (s *service) checkHub(ctx context.Context, client *http.Client, wait time.D
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errors.New("Hub 未接受设备凭据，请核对设备 ID 和上报令牌")
+	}
 	if resp.StatusCode != http.StatusOK || len(data) > 4096 || json.Unmarshal(data, &result) != nil ||
 		!result.Metering || result.ProtocolVersion != replication.ProtocolVersion || result.ServerTimeMS <= 0 || result.HubID == "" || result.WaitMS < 0 || result.WaitMS > wait.Milliseconds()+2000 {
 		return errors.New("无法验证 Hub，请检查地址并先升级 Hub")
@@ -315,6 +318,9 @@ func (s *service) sendUpload(ctx context.Context, client *http.Client, payload r
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == 401 || resp.StatusCode == 403 {
+			return errors.New("Hub 拒绝上报，请核对授权设备、令牌和地址")
+		}
 		return fmt.Errorf("hub returned HTTP %d", resp.StatusCode)
 	}
 	// 心跳的合法确认是 0，缺少 accepted 字段不能解释为 0。
