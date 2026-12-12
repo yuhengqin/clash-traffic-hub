@@ -152,8 +152,7 @@ func (s *service) querySummarySecondary(ctx context.Context, dimension, primary 
 		if dimension == "hostDevice" {
 			group = "device_id"
 		}
-		filter, args := s.hostFilterArgs(primary)
-		return s.queryByFilters(ctx, group, filter, args, start, end, device...)
+		return s.queryByFilters(ctx, group, pathFilter{s.hostTerm(primary)}, start, end, device...)
 	case "subdomain":
 		dimension = "host"
 	}

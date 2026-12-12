@@ -9,61 +9,68 @@ func aggregateEntryOverlapsRange(entry aggregatedEntry, start, end int64) bool {
 	return entry.BucketEnd > start && entry.BucketStart <= end
 }
 
-func matchesAggregateEntryFilters(entry aggregatedEntry, filter string, args []any) bool {
-	if filter == "" {
-		return true
-	}
+// 条件只由内部列名和绑定值组成。数据库与尚未刷盘的分钟共用同一组条件，
+// 同一项中的多值取并集，各项之间取交集，排除作用于该项的整个集合。
+type pathTerm struct {
+	column          string
+	values          []string
+	suffix, exclude bool
+}
+type pathFilter []pathTerm
 
-	clauses := strings.Split(filter, " AND ")
-	argIdx := 0
-	for _, clause := range clauses {
-		clause = strings.TrimSpace(clause)
-		if argIdx >= len(args) {
-			return false
-		}
-		// Handle compound clause: (col = ? OR col LIKE ?)
-		// Used for normalized-host LIKE expansion. Consumes 2 args.
-		if strings.HasPrefix(clause, "(") && strings.HasSuffix(clause, ")") {
-			if argIdx+1 >= len(args) {
-				return false
-			}
-			inner := clause[1 : len(clause)-1]
-			parts := strings.SplitN(inner, " OR ", 2)
-			if len(parts) != 2 {
-				return false
-			}
-			col := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(parts[0]), "= ?"))
-			col = strings.TrimSpace(strings.TrimSuffix(col, " = ?"))
-			fieldVal := aggregateEntryFieldValue(entry, col)
-			exactVal := fmt.Sprint(args[argIdx])
-			likePattern := fmt.Sprint(args[argIdx+1])
-			if fieldVal != exactVal && !matchesLikePattern(fieldVal, likePattern) {
-				return false
-			}
-			argIdx += 2
-			continue
-		}
-		// Handle simple clause: col = ?
-		column := strings.TrimSpace(strings.TrimSuffix(clause, "= ?"))
-		column = strings.TrimSpace(strings.TrimSuffix(column, " = ?"))
-		if column == "" {
-			return false
-		}
-		if aggregateEntryFieldValue(entry, column) != fmt.Sprint(args[argIdx]) {
-			return false
-		}
-		argIdx++
-	}
+func equal(column, value string) pathTerm { return pathTerm{column: column, values: []string{value}} }
 
-	return argIdx == len(args)
+func (f pathFilter) match(e aggregatedEntry) bool {
+	for _, term := range f {
+		actual := aggregateEntryFieldValue(e, term.column)
+		matched := false
+		for _, v := range term.values {
+			if actual == v || term.suffix && strings.HasSuffix(actual, "."+v) {
+				matched = true
+				break
+			}
+		}
+		if matched == term.exclude {
+			return false
+		}
+	}
+	return true
 }
 
-// matchesLikePattern matches the "%.suffix" pattern (prefix wildcard only).
-func matchesLikePattern(value, pattern string) bool {
-	if strings.HasPrefix(pattern, "%.") {
-		return strings.HasSuffix(value, pattern[1:])
+func (f pathFilter) sql(device []string) (string, []any) {
+	var clauses []string
+	var args []any
+	if id := specificDevice(device); id != "" {
+		clauses = append(clauses, "device_id = ?")
+		args = append(args, id)
 	}
-	return value == pattern
+	for _, term := range f {
+		var parts []string
+		for _, v := range term.values {
+			parts = append(parts, term.column+" = ?")
+			args = append(args, v)
+			if term.suffix {
+				// 用字面后缀，不让域名中的下划线或百分号成为 SQL 通配符。
+				parts = append(parts, "substr("+term.column+",-length(?)) = ?")
+				args = append(args, "."+v, "."+v)
+			}
+		}
+		clause := strings.Join(parts, " OR ")
+		if len(parts) > 1 {
+			clause = "(" + clause + ")"
+		}
+		if term.exclude {
+			clause = "NOT (" + clause + ")"
+		}
+		clauses = append(clauses, clause)
+	}
+	return strings.Join(clauses, " AND "), args
+}
+
+func (s *service) hostTerm(host string) pathTerm {
+	t := equal("host", host)
+	t.suffix = s.currentDomainGroupingEnabled()
+	return t
 }
 
 func aggregateEntryFieldValue(entry aggregatedEntry, column string) string {
@@ -106,17 +113,6 @@ func dimensionColumn(dimension string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported dimension %q", dimension)
 	}
-}
-
-func deviceFilter(device []string, filter string, args []any) (string, []any) {
-	id := specificDevice(device)
-	if id == "" {
-		return filter, args
-	}
-	if filter != "" {
-		filter = " AND " + filter
-	}
-	return "device_id = ?" + filter, append([]any{id}, args...)
 }
 
 func specificDevice(device []string) string {
