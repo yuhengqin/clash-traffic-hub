@@ -3,12 +3,13 @@ import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, watch } fro
 import { NButton, NCheckbox } from "naive-ui"
 import Modal from "../components/Modal.vue"
 import ChargeCard from "../components/ChargeCard.vue"
+import DeviceProxies from "../components/DeviceProxies.vue"
 import { api } from "../core/dashboard.ts"
 import { isAbortError, UnconfirmedWrite } from "../core/api.ts"
 import { state, isLoopbackHost } from "../core/store.ts"
 import { deviceName } from "../core/labels.ts"
 import { formatBytes, formatDateTime, formatInputDateTime } from "../core/utils.ts"
-import { parseRates, splitNames, type Book, type Charge, type Sources, type Source } from "../core/subscriptions.ts"
+import { parseRates, splitNames, type Book, type Charge, type Sources, type Source, type ObservedUsage } from "../core/subscriptions.ts"
 
 defineEmits<{ close: [] }>()
 const gb = 1024 ** 3
@@ -16,6 +17,8 @@ const editable = computed(() => state.runtime.localControls && isLoopbackHost())
 const book = shallowRef<Book>()
 const usage = shallowRef<Charge[]>()
 const sources = shallowRef<Sources>()
+const observed = shallowRef<ObservedUsage>()
+const observedError = ref("")
 const current = ref(true)
 const editing = ref(false)
 const loading = ref(false)
@@ -23,19 +26,29 @@ const saving = ref(false)
 const refreshing = ref(false)
 const error = ref(""), sourceError = ref(""), notice = ref("")
 const nameInput = ref<HTMLInputElement>()
-const draft = reactive({ id: 0, name: "", gb: "", day: 1, zone: "", start: "", active: true, nodes: "", providers: "", rates: "" })
+const draft = reactive({ id: 0, device: "", allProxies: false, flClash: false, name: "", gb: "", day: 1, zone: "", start: "", active: true, nodes: "", providers: "", rates: "" })
 const history = computed(() => book.value?.plans.find(p => p.id === draft.id)?.changes.slice().reverse() ?? [])
+const sourceOptions = computed(() => sources.value?.sources.filter(s => !draft.device || draft.device === s.device) ?? [])
+const profile = computed(() => sources.value?.profiles?.[draft.device])
+const nodeOptions = computed(() => [...new Set(observed.value?.devices.find(d => d.device === draft.device)?.nodes.map(n => n.name))])
 let revision = 0
 async function load() {
   const ticket = ++revision
   error.value = ""
   loading.value = true
+  observedError.value = ""
+  if (!current.value) api.abort("observedProxies")
+  const overview = current.value ? api.read<ObservedUsage>("observedProxies", "traffic/subscription-sources").catch(err => {
+    if (ticket === revision && !isAbortError(err)) observedError.value = "设备代理用量读取失败，请刷新重试。"
+  }) : undefined
   try {
-    const [rows, data] = await Promise.all([
+    const [rows, data, summary] = await Promise.all([
       api.read<Charge[]>("subscriptions", "traffic/subscriptions", { period: current.value ? "current" : "previous" }),
       editable.value ? api.read<Book>("book", "subscriptions") : undefined,
+      overview,
     ])
     if (ticket !== revision) return
+    observed.value = summary || undefined
     usage.value = rows
     book.value = data
   } catch (err) {
@@ -52,13 +65,14 @@ async function loadSources(refresh = false) {
     if (!isAbortError(err)) sourceError.value = "无法读取订阅，可手动填写名称。"
   } finally { refreshing.value = false }
 }
-async function edit(id = 0) {
+async function edit(id = 0, device = "") {
   if (!editable.value || !book.value) return
   const plan = book.value.plans.find(p => p.id === id)
   if (id && !plan) { error.value = "套餐已变化，请刷新。"; return }
   const rule = plan?.changes.at(-1)
   Object.assign(draft, {
-    id, name: rule?.name ?? "", gb: rule ? String(rule.quotaBytes / gb) : "",
+    id, device: plan?.device ?? device, allProxies: rule?.allProxies ?? !!device, flClash: rule?.flClash ?? false,
+    name: rule?.name ?? (device ? deviceName(device) + " 套餐" : ""), gb: rule?.quotaBytes ? String(rule.quotaBytes / gb) : "",
     day: plan?.resetDay ?? 1, zone: plan?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     start: formatInputDateTime(plan?.since || Date.now()), active: rule?.active ?? true,
     nodes: rule?.include?.join("\n") ?? "", providers: rule?.providers?.join("\n") ?? "",
@@ -66,14 +80,20 @@ async function edit(id = 0) {
   })
   editing.value = true
   error.value = notice.value = ""
+  sources.value = undefined
   loadSources()
   await nextTick()
   nameInput.value?.focus()
 }
 function useSource(s: Source) {
+  if (!draft.id && !draft.device && !draft.providers && !draft.nodes) draft.device = s.device
   if (!draft.name) draft.name = s.name
   if (!draft.gb && s.quotaBytes) draft.gb = String(s.quotaBytes / gb)
   draft.providers = splitNames(draft.providers + "\n" + s.name).join("\n")
+}
+function linkProfile(checked: boolean) {
+  draft.flClash = checked
+  if (checked && !draft.gb && profile.value) draft.gb = String(profile.value.quotaBytes / gb)
 }
 function back() {
   if (saving.value) return
@@ -83,20 +103,22 @@ function back() {
 }
 async function save() {
   if (!book.value || !editable.value || saving.value) return
-  const quotaBytes = Math.round(Number(draft.gb) * gb)
+  const allProxies = !!draft.device && draft.allProxies
+  const quotaBytes = draft.gb === "" && allProxies ? undefined : Math.round(Number(draft.gb) * gb)
   const since = draft.day === 0 ? new Date(draft.start).getTime() : 0
-  const include = splitNames(draft.nodes), providers = splitNames(draft.providers)
-  if (!draft.name.trim() || !Number.isSafeInteger(quotaBytes) || quotaBytes <= 0 || !Number.isInteger(draft.day) ||
+  const include = allProxies ? [] : splitNames(draft.nodes), providers = allProxies ? [] : splitNames(draft.providers)
+  if (!draft.name.trim() || (quotaBytes != null && (!Number.isSafeInteger(quotaBytes) || quotaBytes <= 0)) || !Number.isInteger(draft.day) ||
       !Number.isFinite(since) || since > Date.now() || !draft.zone.trim()) {
     error.value = "请检查名称、额度、重置日和起算时间。"
     return
   }
-  if (!include.length && !providers.length) { error.value = "至少填写一个订阅来源、节点或策略组。"; return }
+  if (!allProxies && !include.length && !providers.length) { error.value = "至少填写一个订阅来源、节点或策略组。"; return }
   saving.value = true
   error.value = ""
   try {
     const result = await api.write<{revision: number}>("subscriptions", "PUT", {
       revision: book.value.revision, id: draft.id, name: draft.name.trim(), quotaBytes, providers, include,
+      device: draft.device, allProxies, flClash: allProxies && draft.flClash,
       resetDay: draft.day, timeZone: draft.zone.trim(), since, active: draft.active, rates: parseRates(draft.rates),
     })
     if (result.revision !== book.value.revision + 1) throw new UnconfirmedWrite()
@@ -110,7 +132,7 @@ async function save() {
   } finally { saving.value = false }
 }
 watch(current, () => { usage.value = undefined; load() }, { immediate: true })
-onUnmounted(() => { revision++; for (const key of ["book","providers","subscriptions"]) api.abort(key) })
+onUnmounted(() => { revision++; for (const key of ["book","providers","subscriptions","observedProxies"]) api.abort(key) })
 </script>
 
 <template>
@@ -126,46 +148,72 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
           <NButton v-if="editable" id="newSubscription" type="primary" :disabled="loading || !book" @click="edit()">添加套餐</NButton>
         </div>
       </div>
-      <p class="muted">全部设备 · 各套餐独立估算。重叠的规则可能计入多个套餐。{{ !editable ? '请在本机地址管理套餐。' : '' }}</p>
+      <p v-if="usage?.length" class="muted">每份套餐按各自的设备和规则统计，重叠的用量不宜相加。</p>
       <p v-if="notice" class="notice" role="status">{{ notice }}</p>
       <p v-if="error" role="alert">{{ error }}</p>
       <p v-else-if="loading" class="empty" role="status">正在核算用量…</p>
-      <p v-else-if="!usage?.length" class="empty">{{ current ? '尚未添加独立套餐。原有每月套餐仍在总览显示。' : '没有可查看的上周期套餐。' }}</p>
-      <div v-else class="plans-list">
-        <ChargeCard v-for="v in usage" :key="v.id" :value="v" :editable :previous="!current" @edit="edit(v.id)" />
-      </div>
+      <template v-else>
+        <div v-if="usage?.length" class="plans-list">
+          <ChargeCard v-for="v in usage" :key="v.id" :value="v" :editable :previous="!current" @edit="edit(v.id)" />
+        </div>
+        <p v-else-if="current" class="muted">还未设置独立套餐。添加套餐并填写重置日后，可按账期查看用量与预测。</p>
+        <p v-else class="empty">没有可查看的上周期套餐。</p>
+        <p v-if="observedError" role="alert">{{ observedError }}</p>
+        <DeviceProxies v-else-if="current && observed" :data="observed" :editable @add="edit(0, $event)" />
+        <p v-if="!editable" class="muted view-only">当前为只读视图。请在 {{ deviceName(state.runtime.localDeviceId) }} 上通过本机地址管理这里的套餐。</p>
+      </template>
     </template>
     <form v-else class="form tariff-form" id="subscriptionForm" @submit.prevent="save" :inert="saving">
       <div class="fields">
         <label>套餐名称<input ref="nameInput" v-model="draft.name" required maxlength="120" /></label>
-        <label>总额度（GB）<input v-model="draft.gb" type="number" step="any" min="0" required inputmode="decimal" /></label>
+        <label>总额度（GB）<input v-model="draft.gb" type="number" step="any" min="0" :required="!draft.allProxies" :placeholder="draft.allProxies ? '不清楚可留空' : ''" inputmode="decimal" /></label>
         <label>每月重置日（0 为不重置）<input v-model.number="draft.day" type="number" min="0" max="31" :disabled="!!draft.id" required /></label>
         <label>账期时区<input v-model="draft.zone" placeholder="Asia/Shanghai" :disabled="!!draft.id" required /></label>
       </div>
       <label v-if="draft.day === 0">起算时间（浏览器本地时间）<input v-model="draft.start" type="datetime-local" :disabled="!!draft.id" required /></label>
+      <label>计入设备
+        <select v-model="draft.device" :disabled="!!draft.id" @change="draft.flClash = false; draft.allProxies = false">
+          <option value="">全部设备</option>
+          <option v-for="d in state.data.devices" :key="d.deviceId" :value="d.deviceId">{{ deviceName(d.deviceId) }} · {{ d.deviceId }}</option>
+        </select>
+      </label>
+      <NCheckbox v-if="draft.device" v-model:checked="draft.allProxies">计入这台设备的全部代理流量</NCheckbox>
+      <p v-if="draft.allProxies" class="muted">包括这台设备的所有代理节点，不含直连和未知出口。不同套餐共用设备时请按订阅或节点筛选。</p>
       <div class="row spread plans-bar">
-        <h3>订阅来源</h3>
+        <h3>{{ draft.allProxies ? "订阅报告" : "订阅来源" }}</h3>
         <button class="link" type="button" :disabled="refreshing || !state.settings.mihomo?.url" @click="loadSources(true)">刷新本机订阅</button>
       </div>
       <p v-if="sourceError || sources?.unavailable" class="muted" role="status">{{ sourceError || '上次读取本机订阅失败，已有报告可能过期。' }}</p>
-      <div v-if="sources?.sources.length" class="sources row">
-        <button v-for="s in sources.sources" :key="s.device + '/' + s.name" type="button" class="plain" @click="useSource(s)">
-          {{ s.name }} · {{ deviceName(s.device) }}{{ s.quotaBytes ? ' · ' + formatBytes(s.quotaBytes) : '' }}
-        </button>
-      </div>
-      <div class="fields">
-        <label>订阅名称（每行一个）<textarea v-model="draft.providers" rows="3" placeholder="可选上方订阅或手动输入"></textarea></label>
-        <label>节点或策略组（每行一个）<textarea v-model="draft.nodes" rows="3" placeholder="按出口或代理链中的完整名称匹配"></textarea></label>
-      </div>
-      <p class="muted">至少填写一栏。同时填写时两栏都要命中，每栏中任一名称匹配即可。缺少来源的历史不会猜测归属。</p>
+      <template v-if="draft.allProxies">
+        <NCheckbox v-if="profile || draft.flClash" :checked="draft.flClash" @update:checked="linkProfile">使用这台设备的 FlClash 订阅报告单独预测</NCheckbox>
+        <p v-if="profile" class="muted">已用 {{ formatBytes(profile.usedBytes) }} / {{ formatBytes(profile.quotaBytes) }}，更新于 {{ formatDateTime(profile.updated) }}。只在该订阅与套餐账期一致时勾选。</p>
+        <p v-else-if="!refreshing && !sourceError" class="muted">尚未收到这台设备的 FlClash 报告。仍可统计设备用量。</p>
+      </template>
+      <template v-else>
+        <div v-if="sourceOptions.length" class="sources row">
+          <button v-for="s in sourceOptions" :key="s.device + '/' + s.name" type="button" class="plain" @click="useSource(s)">
+            {{ s.name }} · {{ deviceName(s.device) }}{{ s.quotaBytes ? ' · ' + formatBytes(s.quotaBytes) : '' }}
+          </button>
+        </div>
+        <div v-if="nodeOptions.length" class="sources row">
+          <span class="muted">最近使用的节点</span>
+          <button v-for="node in nodeOptions" :key="node" type="button" class="plain" @click="draft.nodes = splitNames(draft.nodes + '\n' + node).join('\n')">{{ node }}</button>
+        </div>
+        <div class="fields">
+          <label>订阅名称（每行一个）<textarea v-model="draft.providers" rows="3" placeholder="可选上方订阅或手动输入"></textarea></label>
+          <label>节点或策略组（每行一个）<textarea v-model="draft.nodes" rows="3" placeholder="按出口或代理链中的完整名称匹配"></textarea></label>
+        </div>
+        <p class="muted">至少填写一栏。同时填写时两栏都要命中，每栏中任一名称匹配即可。缺少来源的历史不会猜测归属。</p>
+      </template>
       <label>节点倍率（可选）<textarea v-model="draft.rates" rows="2" placeholder="东京 01 = 1.5"></textarea></label>
       <p class="muted">默认 1 倍。优先使用出口倍率，其次取代理链中首个匹配项。{{ draft.id ? '修改从下一分钟生效。' : '首次添加按所填规则估算已有历史。' }}</p>
       <NCheckbox v-if="draft.id" v-model:checked="draft.active">继续累计新用量</NCheckbox>
       <details v-if="history?.length">
         <summary>规则历史（{{ history.length }} 版）</summary>
         <div v-for="rule in history" :key="rule.from" class="history">
-          <b>{{ rule.from ? formatDateTime(rule.from) + " 起" : "首版" }}</b> · {{ rule.name }} · {{ formatBytes(rule.quotaBytes) }} · {{ rule.active ? "启用" : "暂停" }}
-          <p>{{ [...(rule.providers ?? []), ...(rule.include ?? [])].join("、") }}</p>
+          <b>{{ rule.from ? formatDateTime(rule.from) + " 起" : "首版" }}</b> · {{ rule.name }} · {{ rule.quotaBytes ? formatBytes(rule.quotaBytes) : "额度未知" }} · {{ rule.active ? "启用" : "暂停" }}
+          <p v-if="rule.allProxies">本设备全部代理流量{{ rule.flClash ? " · 对照 FlClash 报告" : "" }}</p>
+          <p v-else>{{ [...(rule.providers ?? []), ...(rule.include ?? [])].join("、") }}</p>
           <p v-for="(price,key) in rule.rates" :key>{{ key }} × {{ price / 1000 }}</p>
         </div>
       </details>
@@ -181,6 +229,9 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
 <style scoped>
 .plans-bar, .sources { flex-wrap: wrap; }
 .plans-bar { margin-bottom: 8px; }
+.view-only { padding-top: 12px; }
+.sources button { max-width: 100%; overflow-wrap: anywhere; }
+.plans-list > * { min-width: 0; }
 .plans-bar [aria-pressed="true"], .sources button { color: var(--accent); background: var(--tint); }
 .plans-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 0 26px; }
 .tariff-form .fields { align-items: start; }

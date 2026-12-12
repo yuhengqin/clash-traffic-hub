@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,18 +35,19 @@ var isContainerRuntime = func() bool {
 }
 
 type config struct {
-	BackupDir      string
-	TLS            *tls.Config
-	Access         *accessList
-	uploadToken    string
-	ListenAddr     string
-	MihomoURL      string
-	MihomoSecret   string
-	DeviceID       string
-	HubMode        bool
-	UploadURL      string
-	UploadInterval time.Duration
-	PollInterval   time.Duration
+	FlClashProfileID int64
+	BackupDir        string
+	TLS              *tls.Config
+	Access           *accessList
+	uploadToken      string
+	ListenAddr       string
+	MihomoURL        string
+	MihomoSecret     string
+	DeviceID         string
+	HubMode          bool
+	UploadURL        string
+	UploadInterval   time.Duration
+	PollInterval     time.Duration
 }
 
 var (
@@ -77,6 +80,13 @@ func loadConfig() (config, error) {
 		MihomoSecret:   getenv("MIHOMO_SECRET", ""),
 	}
 
+	if raw := getenv("TRAFFIC_MONITOR_FLCLASH_PROFILE", ""); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if runtime.GOOS != "darwin" || err != nil || id <= 0 {
+			return config{}, errors.New("TRAFFIC_MONITOR_FLCLASH_PROFILE 仅支持 macOS 上有效的 FlClash 配置编号")
+		}
+		cfg.FlClashProfileID = id
+	}
 	if cfg.BackupDir != "" && !filepath.IsAbs(cfg.BackupDir) {
 		return config{}, errors.New("TRAFFIC_MONITOR_BACKUP_DIR 必须使用绝对路径")
 	}

@@ -52,6 +52,9 @@ async function seed(origin) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         protocolVersion, hubId, deviceId: id, displayName, epoch: "0123456789abcdef0123456789abcdef",
+        providers: id === "mac" ? { fetched: Date.now(), items: [], flClash: {
+          quotaBytes: 96 * 1024 ** 3, usedBytes: 15 * 1024 ** 3, updated: Date.now() - 10 * minute,
+        } } : undefined,
         health: id === "mac" ? { sampling: "active", lastSample: +now - minute, pollMs: 15000, queued: 3, databaseBytes: 16777216, filterDirect: true } : undefined,
         clientSentAtMs: Date.now(), buckets,
       }),
@@ -790,6 +793,15 @@ async function checkSubscriptions(browser, origin, lan) {
   const { page, done } = await openPage(browser, origin, 1366, 768)
   await ready(page)
   await page.click("#subscriptionsBtn")
+  const observed = page.locator(".device-usage")
+  await observed.nth(3).waitFor()
+  assert.equal(await observed.count(), 4)
+  assert.equal(await page.locator(".charge").count(), 0)
+  assert.match(await observed.filter({ hasText: "MacBook Pro" }).innerText(), /21.84 GB/)
+  assert.match(await observed.filter({ hasText: "Windows" }).innerText(), /9.90 GB/)
+  assert.equal(await page.getByText("连接未标明订阅来源").count(), 4)
+  assert.equal(await page.getByText("FlClash 订阅报告", { exact: true }).count(), 0)
+  if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: ".codex/observed.png" })
   await page.click("#newSubscription")
   await page.getByLabel("套餐名称").fill("工作套餐")
   await page.getByLabel("总额度（GB）").fill("80")
@@ -817,6 +829,30 @@ async function checkSubscriptions(browser, origin, lan) {
   await page.locator(".charge").nth(1).waitFor()
   assert.equal(await page.locator("dialog").evaluate(el => el.scrollWidth > el.clientWidth), false)
   if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: ".codex/subscriptions.png" })
+  await page.getByRole("button", { name: "为 MacBook Pro 添加套餐" }).click()
+  assert.equal(await page.getByLabel("计入设备").inputValue(), "mac")
+  await page.getByLabel("每月重置日（0 为不重置）").fill(String(new Date(start - 3 * 86400000).getUTCDate()))
+  await page.getByText("使用这台设备的 FlClash 订阅报告单独预测").click()
+  assert.equal(await page.getByLabel("总额度（GB）").inputValue(), "96")
+  await submit.click()
+  const macPlan = page.locator(".charge").nth(2)
+  await macPlan.getByText("FlClash 订阅报告", { exact: true }).waitFor()
+  assert.match(await macPlan.innerText(), /15.00 GB/)
+  assert.match(await macPlan.innerText(), /21.84 GB/)
+  assert.match(await macPlan.innerText(), /预计本期用量/)
+  await page.getByRole("button", { name: "为 Windows 添加套餐" }).click()
+  await page.getByLabel("每月重置日（0 为不重置）").fill(String(new Date(start - 3 * 86400000).getUTCDate()))
+  await submit.click()
+  const unknown = page.locator(".charge").nth(3)
+  await unknown.getByText(/额度未知/).waitFor()
+  assert.match(await unknown.innerText(), /9.90 GB/)
+  assert.equal(await unknown.locator("progress").count(), 0)
+  await page.route("**/api/traffic/subscription-sources?*", route => route.fulfill({ status: 503, json: { error: "暂不可用" } }), { times: 1 })
+  await page.locator("dialog").getByRole("button", { name: "刷新", exact: true }).click()
+  await page.getByText(/设备代理用量读取失败/).waitFor()
+  assert.equal(await page.locator(".charge").count(), 4)
+  await page.locator("dialog").getByRole("button", { name: "刷新", exact: true }).click()
+  await observed.nth(3).waitFor()
   await page.keyboard.press("Escape")
   await done()
   const phone = await openPage(browser, lan, 390, 844)
@@ -830,7 +866,30 @@ async function checkSubscriptions(browser, origin, lan) {
   if (process.env.DASHBOARD_SHOTS) await phone.page.screenshot({ path: ".codex/subscriptions-phone.png" })
   await phone.page.locator("dialog").getByText("上周期", { exact: true }).click()
   await phone.page.locator(".charge").nth(1).waitFor()
+  assert.equal(await phone.page.locator(".device-usage").count(), 0)
+  assert.equal(await phone.page.getByText("FlClash 订阅报告", { exact: true }).count(), 0)
   await phone.done()
+  for (const width of [320, 1366]) {
+    const view = await openPage(browser, lan, width, width === 320 ? 780 : 900)
+    const p = view.page
+    await ready(p)
+    if (width === 320) await p.click(".theme")
+    await p.click("#subscriptionsBtn")
+    await p.locator(".charge").nth(3).waitFor()
+    const dialog = p.locator("dialog")
+    await dialog.getByText("FlClash 订阅报告", { exact: true }).waitFor()
+    assert.equal(await dialog.locator(".device-usage").count(), 4)
+    assert.equal(await dialog.getByText("按设备添加").count(), 0)
+    assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth), false)
+    assert.ok(!view.queries.some(url => url.pathname.startsWith("/api/subscriptions")))
+    if (process.env.DASHBOARD_SHOTS) {
+      await dialog.locator(".charge").nth(2).evaluate(el => el.scrollIntoView({ block: "center" }))
+      await p.screenshot({ path: ".codex/scope-" + width + ".png" })
+    }
+    await p.keyboard.press("Escape")
+    await dialog.waitFor({ state: "hidden" })
+    await view.done()
+  }
 }
 
 async function main() {

@@ -19,6 +19,7 @@ type reportedProvider struct {
 	replication.ProviderUsage
 }
 type providerWire struct {
+	Vehicle string    `json:"vehicleType"`
 	Updated time.Time `json:"updatedAt"`
 	Info    *struct {
 		Upload   *int64 `json:"upload"`
@@ -43,7 +44,7 @@ func (s *service) runProviders(ctx context.Context) {
 	}
 }
 
-func (s *service) refreshProviders(ctx context.Context) (fetchErr error) {
+func (s *service) refreshProviders(ctx context.Context) error {
 	s.mu.Lock()
 	s.providerRequest++
 	ticket := s.providerRequest
@@ -52,18 +53,36 @@ func (s *service) refreshProviders(ctx context.Context) (fetchErr error) {
 	if cfg.URL == "" {
 		return nil
 	}
-	defer func() {
-		if fetchErr != nil && ctx.Err() == nil {
-			s.mu.Lock()
-			if gen == s.controllerGeneration && ticket == s.providerRequest {
-				s.providerUnavailable = true
-			}
-			s.mu.Unlock()
+	items, fetchErr := s.controllerProviders(ctx, cfg)
+	snap := replication.ProviderSnapshot{Items: items}
+	if id := s.cfg.FlClashProfileID; id > 0 {
+		// 两类数据独立。缺失或已切换的本机配置必须撤下旧报告，不能阻断流量上报。
+		var err error
+		snap.FlClash, err = readFlClash(ctx, id, cfg.URL)
+		if err != nil && fetchErr == nil {
+			fetchErr = err
 		}
-	}()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen != s.controllerGeneration || ticket != s.providerRequest {
+		return errors.New("采集地址已变化，请重试")
+	}
+	if fetchErr == nil || s.cfg.FlClashProfileID > 0 {
+		snap.Fetched = s.currentTime().UnixMilli()
+		s.setProvidersLocked(localDeviceID(s.deviceID), &snap)
+	}
+	s.providerUnavailable = fetchErr != nil
+	return fetchErr
+}
+
+func (s *service) controllerProviders(ctx context.Context, cfg mihomoSettings) ([]replication.ProviderUsage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.URL+"/providers/proxies", nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if cfg.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.Secret)
@@ -75,12 +94,12 @@ func (s *service) refreshProviders(ctx context.Context) (fetchErr error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	unavailable := errors.New("控制器暂未提供可用的订阅信息")
 	if resp.StatusCode != http.StatusOK {
-		return unavailable
+		return nil, unavailable
 	}
 	var payload struct {
 		Providers map[string]providerWire `json:"providers"`
@@ -88,11 +107,12 @@ func (s *service) refreshProviders(ctx context.Context) (fetchErr error) {
 	limit := &io.LimitedReader{R: resp.Body, N: 16 << 20}
 	dec := json.NewDecoder(limit)
 	if dec.Decode(&payload) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || limit.N <= 0 || payload.Providers == nil {
-		return unavailable
+		return nil, unavailable
 	}
 	snap := replication.ProviderSnapshot{Fetched: s.currentTime().UnixMilli(), Items: []replication.ProviderUsage{}}
 	for name, p := range payload.Providers {
-		if name == "default" || strings.Contains(name, "://") || strings.TrimSpace(name) == "" {
+		// Compatible 是策略组生成的兼容条目，不能用来识别订阅。
+		if strings.EqualFold(p.Vehicle, "Compatible") || name == "default" || strings.Contains(name, "://") || strings.TrimSpace(name) == "" {
 			continue
 		}
 		item := replication.ProviderUsage{Name: name}
@@ -114,17 +134,10 @@ func (s *service) refreshProviders(ctx context.Context) (fetchErr error) {
 		snap.Items = append(snap.Items, item)
 	}
 	if !snap.Valid() {
-		return unavailable
+		return nil, unavailable
 	}
 	sort.Slice(snap.Items, func(i, j int) bool { return snap.Items[i].Name < snap.Items[j].Name })
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if gen != s.controllerGeneration || ticket != s.providerRequest {
-		return errors.New("采集地址已变化，请重试")
-	}
-	s.setProvidersLocked(localDeviceID(s.deviceID), &snap)
-	s.providerUnavailable = false
-	return nil
+	return snap.Items, nil
 }
 
 func (s *service) setProvidersLocked(device string, p *replication.ProviderSnapshot) {
@@ -132,6 +145,18 @@ func (s *service) setProvidersLocked(device string, p *replication.ProviderSnaps
 		s.providers = map[string]*replication.ProviderSnapshot{}
 	}
 	s.providers[device] = p
+}
+
+func (s *service) profileReports() map[string]*replication.FlClashUsage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reports := map[string]*replication.FlClashUsage{}
+	for device, snap := range s.providers {
+		if snap.FlClash != nil {
+			reports[device] = snap.FlClash
+		}
+	}
+	return reports
 }
 
 func (s *service) providerReports() []reportedProvider {
@@ -162,7 +187,11 @@ func (s *service) handleProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		if err := s.refreshProviders(r.Context()); err != nil {
-			writeError(w, 502, errors.New("无法读取本机订阅，请检查控制器是否支持订阅信息"))
+			if errors.Is(err, errProfileUnavailable) {
+				writeError(w, 502, errProfileUnavailable)
+			} else {
+				writeError(w, 502, errors.New("无法读取本机订阅，请检查控制器是否支持订阅信息"))
+			}
 			return
 		}
 	}
@@ -170,5 +199,5 @@ func (s *service) handleProviders(w http.ResponseWriter, r *http.Request) {
 	failed := s.providerUnavailable
 	s.mu.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, map[string]any{"sources": s.providerReports(), "unavailable": failed})
+	writeJSON(w, 200, map[string]any{"sources": s.providerReports(), "profiles": s.profileReports(), "unavailable": failed})
 }

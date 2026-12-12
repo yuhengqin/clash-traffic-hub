@@ -179,6 +179,7 @@ func (s *service) routes() http.Handler {
 	mux.HandleFunc("/api/subscriptions/providers", s.handleProviders)
 	mux.HandleFunc("/api/subscriptions", s.handleSubscriptions)
 	mux.HandleFunc("/api/traffic/subscriptions", s.shareTraffic(s.handleSubscriptionUsage))
+	mux.HandleFunc("/api/traffic/subscription-sources", s.shareTraffic(s.handleSubscriptionSources))
 	mux.HandleFunc("/api/settings", s.handleDashboardSettings)
 	mux.HandleFunc("/api/settings/mihomo", s.handleMihomoSettings)
 	mux.HandleFunc("/api/settings/domain-grouping", s.handleDomainGroupingSettings)

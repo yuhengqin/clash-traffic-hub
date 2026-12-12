@@ -125,6 +125,9 @@ async function checkAgentFlow(dir) {
         assert.equal(m.unknownUp + m.unknownDown, 5)
         assert.equal(m.residualUp + m.residualDown, 11)
       }
+      const observed = await server.api("traffic/subscription-sources")
+      assert.deepEqual(observed.devices.map(d => [d.device, d.bytes, d.unknownBytes, d.nodes[0].name, d.nodes[0].providers]),
+        [["west", 800, 5, "shared", ["west"]], ["east", 400, 5, "shared", ["east"]]])
       const [plan] = await server.api("traffic/subscriptions")
       assert.equal(plan.rawBytes, 400)
       assert.equal(plan.usedBytes, 600)

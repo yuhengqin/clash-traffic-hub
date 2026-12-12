@@ -34,7 +34,7 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 | HTTP 权限、设备与设置 | `routes.go`、`access.go`、`devices.go`、`diagnostics.go`、`settings.go`、`settings_api.go` |
 | 看板查询 | `traffic_api.go`、`query.go`、`details.go`、`summary.go`、`trend.go`、`billing.go` |
 | 对账、交叉分析与洞察 | `meter.go`、`explore.go`、`walk.go`、`filters.go`、`insights.go`，读快照见 `traffic_snapshot.go` |
-| 订阅、独立套餐与费率 | `providers.go`、`subscriptions.go`、`subscription_usage.go`，归档切分见 `internal/storage/billing.go` |
+| 订阅、独立套餐与费率 | `providers.go`、`flclash.go`、`subscriptions.go`、`subscription_usage.go`、`subscription_sources.go`，归档切分见 `internal/storage/billing.go` |
 | 在线备份与离线恢复 | `backup.go`、`offline.go`，生命周期见 `application.go` |
 | Agent 上报和 Hub 接收 | `uploader.go`、`watch.go`、`ingest.go`，两端共用 `internal/replication/` 的协议、校时和在线判定 |
 | SQLite 初始化、分级汇总与过期清理 | `internal/storage/` 下的 `database.go`、`schema.sql`、`meter.go`、`summary.go`、`retention.go`，调度见 `maintenance.go` |

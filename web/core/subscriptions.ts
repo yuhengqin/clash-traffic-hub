@@ -1,13 +1,16 @@
 export interface Rule {
   name: string
   active: boolean
-  quotaBytes: number
+  quotaBytes?: number
+  allProxies?: boolean
+  flClash?: boolean
   include: string[]
   providers: string[]
   rates: Record<string, number>
 }
 export interface Subscription {
   id: number
+  device?: string
   timeZone: string
   resetDay: number
   since: number
@@ -18,13 +21,27 @@ export interface Source {
   name: string; device: string; fetched: number; updated?: number
   quotaBytes?: number; usedBytes?: number; expire?: number
 }
-export interface Sources { sources: Source[]; unavailable: boolean }
+export interface ProfileReport {
+  usedBytes: number; quotaBytes: number; expire?: number; updated: number
+}
+export interface Sources { sources: Source[]; profiles?: Record<string, ProfileReport>; unavailable: boolean }
+export interface ObservedDevice {
+  device: string; bytes: number; unknownBytes: number; coverage: string; pending: boolean; interrupted: boolean
+  nodes: { name: string; providers?: string[]; bytes: number }[]
+  nodeCount: number
+}
+export interface ObservedUsage { start: number; until: number; inexact: boolean; devices: ObservedDevice[] }
+interface ProfileCharge {
+  status: "current" | "outside" | "stale" | "unavailable" | "mismatch" | "expires" | "inactive"
+  report?: ProfileReport; forecast?: number; exhaustion?: number; dailyBudget?: number
+}
 export interface Charge {
   id: number; name: string; active: boolean; start: number; end: number; until: number; zone: string
-  rawBytes: number; usedBytes: number; quotaBytes: number; forecast?: number; exhaustion?: number; dailyBudget?: number
+  device?: string; flClash?: ProfileCharge
+  rawBytes: number; usedBytes: number; quotaBytes?: number; forecast?: number; exhaustion?: number; dailyBudget?: number
   pending: boolean; interrupted: boolean; inexact: boolean; historyGap: boolean; missingSourceBytes: number; coverage: string
   days: { start: number; bytes: number }[]
-  top: Record<string, { name: string; bytes: number }[]>
+  top: Record<string, { name: string; bytes: number; device?: string; providers?: string[] }[]>
   reports?: Source[]
 }
 
@@ -57,7 +74,7 @@ export function cycleDate(ms: number, zone: string) {
 // 按已保存的 UTC 日分段生成累计折线。最后一个点用精确合计，避免逐日取整引入偏差。
 export function projection(v: Charge) {
   if (v.interrupted || v.pending || !v.end || !usageKnown(v) || v.coverage !== "observed" || v.inexact || v.historyGap || v.missingSourceBytes) return
-  const scale = Math.max(v.quotaBytes, v.usedBytes, v.forecast ?? 0)
+  const scale = Math.max(v.quotaBytes ?? 0, v.usedBytes, v.forecast ?? 0, 1)
   const x = (t: number) => 1000 * (Math.min(t, v.end) - v.start) / (v.end - v.start)
   const y = (n: number) => 144 - n / scale * 134
   const line = ["0,144"]
@@ -68,6 +85,6 @@ export function projection(v: Charge) {
     if (t < v.until) line.push(x(t) + "," + y(used))
   }
   line.push(x(v.until) + "," + y(v.usedBytes))
-  return { line: line.join(" "), current: x(v.until), used: y(v.usedBytes), quota: y(v.quotaBytes),
+  return { line: line.join(" "), current: x(v.until), used: y(v.usedBytes), quota: v.quotaBytes ? y(v.quotaBytes) : undefined,
     end: v.forecast == null ? undefined : y(v.forecast) }
 }

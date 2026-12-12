@@ -16,18 +16,21 @@ import (
 // 首次配置可按当前规则估算保留期内的历史。后续规则仅从下个分钟边界生效。
 // 账期日历固定，改变重置方式请停用旧套餐、建立独立的新套餐。
 type subscriptionRule struct {
-	Name      string           `json:"name"`
-	Active    bool             `json:"active"`
-	Quota     int64            `json:"quotaBytes"`
-	Include   []string         `json:"include"`
-	Providers []string         `json:"providers"`
-	Rates     map[string]int64 `json:"rates"`
+	AllProxies bool             `json:"allProxies,omitempty"`
+	FlClash    bool             `json:"flClash,omitempty"`
+	Name       string           `json:"name"`
+	Active     bool             `json:"active"`
+	Quota      int64            `json:"quotaBytes,omitempty"`
+	Include    []string         `json:"include"`
+	Providers  []string         `json:"providers"`
+	Rates      map[string]int64 `json:"rates"`
 }
 type subscriptionChange struct {
 	From int64 `json:"from"`
 	subscriptionRule
 }
 type subscriptionCalendar struct {
+	Device   string `json:"device,omitempty"`
 	ID       int64  `json:"id"`
 	ResetDay int    `json:"resetDay"`
 	TimeZone string `json:"timeZone"`
@@ -87,10 +90,20 @@ func (e subscriptionEdit) validate(now int64) error {
 	name := func(s string) bool {
 		return s != "" && s == strings.TrimSpace(s) && len(s) <= 512 && !strings.ContainsAny(s, "\r\n\x00") && !strings.Contains(s, "://")
 	}
-	if !name(e.Name) || e.Quota <= 0 || e.Quota > 1<<53-1 || e.ID < 0 {
+	if !name(e.Name) || e.Quota < 0 || (e.Quota == 0 && !e.AllProxies) || e.Quota > 1<<53-1 || e.ID < 0 {
 		return errors.New("请填写套餐名称和有效额度")
 	}
-	if len(e.Include)+len(e.Providers) == 0 || len(e.Include)+len(e.Providers) > 256 || len(e.Rates) > 256 {
+	if e.Device == "all" || e.Device != normalizeDeviceQuery(e.Device) {
+		return errors.New("请选择有效的计入设备")
+	}
+	filterCount := len(e.Include) + len(e.Providers)
+	if e.FlClash && !e.AllProxies {
+		return errors.New("FlClash 的订阅报告只能与单设备全部代理流量对照")
+	}
+	if e.AllProxies && (e.Device == "" || filterCount != 0) {
+		return errors.New("计入全部代理流量时，请指定一台设备并清空订阅和节点筛选")
+	}
+	if (!e.AllProxies && filterCount == 0) || filterCount > 256 || len(e.Rates) > 256 {
 		return errors.New("请填写订阅来源或计入的节点和策略组，最多 256 项")
 	}
 	for _, list := range [][]string{e.Include, e.Providers} {
@@ -148,6 +161,15 @@ func (s *service) saveSubscription(ctx context.Context, e subscriptionEdit) (int
 	if book.Revision != e.Revision {
 		return 409, errors.New("套餐刚被修改，请重新打开后核对")
 	}
+	if e.Device != "" {
+		var found bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id=?)", e.Device).Scan(&found); err != nil {
+			return 500, err
+		}
+		if !found {
+			return 400, errors.New("找不到这台设备，请刷新后重新选择")
+		}
+	}
 	l, err := storage.ReadLimitsContext(ctx, tx)
 	if err != nil {
 		return 500, err
@@ -174,7 +196,7 @@ func (s *service) saveSubscription(ctx context.Context, e subscriptionEdit) (int
 			return 404, errors.New("找不到此套餐")
 		}
 		if item.subscriptionCalendar != e.subscriptionCalendar {
-			return 400, errors.New("无法修改已有套餐的账期日历，请新建套餐")
+			return 400, errors.New("已有套餐的设备范围和账期不能修改，请新建套餐")
 		}
 		from := now/minuteMS*minuteMS + minuteMS
 		latest := item.Changes[len(item.Changes)-1].From

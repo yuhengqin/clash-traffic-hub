@@ -235,6 +235,10 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 			s.mu.Lock()
 			payload.Providers = s.providers[deviceID]
 			s.mu.Unlock()
+			// 重启后尚未读取到订阅（含停用授权或控制器不可用）时明确撤回旧报告。
+			if payload.Providers == nil {
+				payload.Providers = &replication.ProviderSnapshot{Fetched: payload.ClientSentAtMS, Items: []replication.ProviderUsage{}}
+			}
 		}
 		if err := s.sendUpload(ctx, client, payload); err != nil {
 			return err

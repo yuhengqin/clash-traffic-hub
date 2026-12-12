@@ -10,13 +10,29 @@ type ProviderUsage struct {
 	Expire  int64  `json:"expire,omitempty"`
 	Updated int64  `json:"updated,omitempty"`
 }
+
+// FlClash 本机缓存只取计量数字。未提供用量与真实的零用量必须区分。
+type FlClashUsage struct {
+	Used    *int64 `json:"usedBytes"`
+	Total   int64  `json:"quotaBytes"`
+	Expire  int64  `json:"expire,omitempty"`
+	Updated int64  `json:"updated"`
+}
+
+func (u FlClashUsage) Valid() bool {
+	return u.Used != nil && *u.Used >= 0 && *u.Used <= MaxMinuteBytes &&
+		u.Total > 0 && u.Total <= MaxMinuteBytes && u.Updated > 0 && u.Updated <= 253402300799999 &&
+		u.Expire >= 0 && u.Expire <= 253402300799999
+}
+
 type ProviderSnapshot struct {
 	Fetched int64           `json:"fetched"`
 	Items   []ProviderUsage `json:"items"`
+	FlClash *FlClashUsage   `json:"flClash,omitempty"`
 }
 
 func (p ProviderSnapshot) Valid() bool {
-	if p.Fetched <= 0 || p.Fetched > 253402300799999 || len(p.Items) > 256 {
+	if p.Fetched <= 0 || p.Fetched > 253402300799999 || len(p.Items) > 256 || (p.FlClash != nil && !p.FlClash.Valid()) {
 		return false
 	}
 	seen := map[string]bool{}
