@@ -119,3 +119,34 @@ func TestObserveOnlyAndSwitchReservation(t *testing.T) {
 		t.Fatal("restart defeated cooldown")
 	}
 }
+
+func TestPauseOlderSwitchRuleAndRejectExplicitZero(t *testing.T) {
+	s := newTestService(t)
+	cfg := samplePolicy()
+	cfg.ObserveOnly = false
+	cfg.CooldownSeconds = 365*24*3600 + 60
+	cfg.SustainedMinutes = 0
+	cfg.GroupTargets[0].GroupName = " old "
+	mustOK(t, saveAutoSwitchSettings(s.db, cfg))
+	cfg.Enabled = false
+	if r := syncTestRequest(t, s.routes(), "PUT", "/api/auto-switch/settings", cfg); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	saved, err := loadAutoSwitchSettings(s.db)
+	mustOK(t, err)
+	if saved.Enabled || saved.CooldownSeconds != cfg.CooldownSeconds || saved.GroupTargets[0] != cfg.GroupTargets[0] {
+		t.Fatal(saved)
+	}
+	zero := map[string]any{"sustainedMinutes": 0, "enabled": true, "thresholdBytesPerMinute": 5, "groupTargets": samplePolicy().GroupTargets}
+	if r := syncTestRequest(t, s.routes(), "POST", "/api/auto-switch/replay", map[string]any{"days": 1, "settings": zero}); r.Code != 400 {
+		t.Fatal(r.Code)
+	}
+	if r := syncTestRequest(t, s.routes(), "PUT", "/api/auto-switch/settings", zero); r.Code != 400 {
+		t.Fatal(r.Code)
+	}
+	events, err := listAutoSwitchEvents(s.db, 5)
+	mustOK(t, err)
+	if len(events) != 0 {
+		t.Fatal(events)
+	}
+}

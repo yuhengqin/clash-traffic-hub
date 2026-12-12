@@ -13,7 +13,7 @@ const labels: Record<string, string> = {
   restored: "已恢复原节点", restore_skipped: "已跳过恢复", restore_error: "恢复失败",
 }
 const reasons: Record<string, string> = {
-  cooldown: "仍在冷却",
+  cooldown: "仍在冷却", "restore read failed": "读取恢复记录失败", "restore record failed": "未能更新恢复记录，请核对当前节点和恢复任务",
   "already selected": "已在使用该节点", "group not found": "找不到策略组",
   "selection changed manually": "节点已被手动更改", "original proxy is no longer available": "原节点已不可用",
   "cyclic auto switch target chain": "目标策略组互相指向，请修改目标节点",
@@ -153,8 +153,8 @@ async function save() {
   const threshold = megabytesToBytes(draft.threshold)
   const cooldown = Math.round(Number(draft.cooldown) * 60)
   if (draft.enabled) {
-    if (!Number.isSafeInteger(threshold) || threshold < 1 || !Number.isSafeInteger(cooldown) || cooldown < 0) {
-      error.value = "请检查每分钟阈值和冷却时间。"
+    if (!Number.isSafeInteger(threshold) || threshold < 1 || !Number.isSafeInteger(cooldown) || cooldown < 0 || cooldown > 31536000) {
+      error.value = "请检查每分钟阈值，冷却时间不得超过 365 天。"
       return
     }
     const invalid = online.value.find(group => group.target.enabled && !group.all.includes(group.target.targetProxy))
@@ -296,7 +296,7 @@ onUnmounted(() => {
         <p v-for="item in event.results" :key="item.groupName" :class="{ danger: item.status.endsWith('error') }">
           {{ item.groupName }} → {{ item.targetProxy }}　{{ labels[item.status] || "状态未知" }} {{ reason(item.message) }}
         </p>
-        <p v-if="event.error && !event.results?.length" class="danger">{{ reason(event.error) }}</p>
+        <p v-if="event.error && (!event.results?.length || event.error === 'restore record failed')" class="danger">{{ reason(event.error) }}</p>
       </article>
     </section>
   </Modal>

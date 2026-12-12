@@ -72,7 +72,14 @@ func (s *service) evaluateAutoSwitch(ctx context.Context, logs []trafficLog, now
 	s.mu.Unlock()
 	results, execErr := s.executeAutoSwitch(ctx, settings, target, nowMS, hit.Host, hit.Total)
 	if execErr != nil {
-		event.Error = "controller request failed"
+		if len(results) == 0 {
+			result.Status = "error"
+			result.Message = "controller request failed"
+			results = []autoSwitchExecutionResult{result}
+			event.Error = result.Message
+		} else {
+			event.Error = "restore record failed"
+		}
 	}
 	raw, err := json.Marshal(results)
 	if err != nil {
@@ -206,7 +213,6 @@ func (s *service) executeAutoSwitch(
 	if err != nil {
 		return nil, err
 	}
-
 	enabledTargets := enabledAutoSwitchTargets(settings)
 	groupByName := make(map[string]controllableProxyGroup, len(groups))
 	for _, group := range groups {
@@ -267,9 +273,8 @@ func (s *service) executeAutoSwitchChain(
 
 	session, hasSession, err := getAutoRestoreSession(s.db, target.GroupName)
 	if err != nil {
-		return results, err
+		return append(results, autoSwitchExecutionResult{GroupName: target.GroupName, TargetProxy: target.TargetProxy, Status: "error", Message: "restore read failed"}), err
 	}
-
 	if hasSession && group.Now != session.CurrentProxy {
 		if err := deleteAutoRestoreSession(s.db, target.GroupName); err != nil {
 			return results, err
@@ -314,7 +319,7 @@ func (s *service) executeAutoSwitchChain(
 			GroupName:   target.GroupName,
 			TargetProxy: target.TargetProxy,
 			Status:      "error",
-			Message:     err.Error(),
+			Message:     "controller request failed",
 		})
 		return results, nil
 	}
