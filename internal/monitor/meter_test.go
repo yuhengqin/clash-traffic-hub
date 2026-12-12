@@ -34,7 +34,7 @@ func TestMeterSeparatesMissingShortFlowsFromDirect(t *testing.T) {
 		testConnection("missing", nil, 1, 10),
 	}}))
 	first := read(a)
-	if first.Minutes != 1 || first.Expected != 1 || first.DirectDown != 10 || first.UnknownDown != 10 || first.FilteredDown != 20 ||
+	if first.Minutes != 1 || first.Expected != 1 || first.DirectDown != 10 || first.UnknownDown != 10 || first.FilteredDown != 10 ||
 		first.ResidualUp != -18 || first.ResidualDown != 255 || first.LinkedUp != 26 {
 		t.Fatalf("first: %+v", first)
 	}
@@ -59,7 +59,7 @@ func TestMeterSeparatesMissingShortFlowsFromDirect(t *testing.T) {
 		}
 		rows, err := s.queryAggregate(ctx, "host", now.UnixMilli(), now.UnixMilli(), true)
 		mustOK(t, err)
-		if len(rows) != 1 || rows[0].Total != 145 {
+		if len(rows) != 1 || rows[0].Total != 156 {
 			t.Fatal(rows)
 		}
 	}

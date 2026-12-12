@@ -22,7 +22,7 @@ export interface Sources { sources: Source[]; unavailable: boolean }
 export interface Charge {
   id: number; name: string; active: boolean; start: number; end: number; until: number; zone: string
   rawBytes: number; usedBytes: number; quotaBytes: number; forecast?: number; exhaustion?: number; dailyBudget?: number
-  inexact: boolean; historyGap: boolean; missingSourceBytes: number; coverage: string
+  pending: boolean; inexact: boolean; historyGap: boolean; missingSourceBytes: number; coverage: string
   days: { start: number; bytes: number }[]
   top: Record<string, { name: string; bytes: number }[]>
   reports?: Source[]
@@ -48,7 +48,7 @@ export function parseRates(value: string) {
 }
 
 export const usageKnown = (v: Charge) => v.usedBytes > 0 ||
-  (v.coverage === "observed" && !v.missingSourceBytes && !v.inexact && !v.historyGap)
+  (!v.pending && v.coverage === "observed" && !v.missingSourceBytes && !v.inexact && !v.historyGap)
 
 export function cycleDate(ms: number, zone: string) {
   return new Intl.DateTimeFormat("zh-CN", { timeZone: zone, year: "numeric", month: "short", day: "numeric" }).format(ms)
@@ -56,7 +56,7 @@ export function cycleDate(ms: number, zone: string) {
 
 // 按已保存的 UTC 日分段生成累计折线。最后一个点用精确合计，避免逐日取整引入偏差。
 export function projection(v: Charge) {
-  if (!v.end || !usageKnown(v) || v.coverage !== "observed" || v.inexact || v.historyGap || v.missingSourceBytes) return
+  if (v.pending || !v.end || !usageKnown(v) || v.coverage !== "observed" || v.inexact || v.historyGap || v.missingSourceBytes) return
   const scale = Math.max(v.quotaBytes, v.usedBytes, v.forecast ?? 0)
   const x = (t: number) => 1000 * (Math.min(t, v.end) - v.start) / (v.end - v.start)
   const y = (n: number) => 144 - n / scale * 134

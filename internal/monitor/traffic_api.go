@@ -210,7 +210,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM minutes; DELETE FROM meter_minutes; DELETE FROM idle_uploads; DELETE FROM observations;
+	if _, err := tx.Exec(`DELETE FROM app_settings WHERE key GLOB 'partial_batch:*'; DELETE FROM minutes; DELETE FROM meter_minutes; DELETE FROM idle_uploads; DELETE FROM observations;
  DELETE FROM rollups; DELETE FROM receipts; DELETE FROM agent_minutes; DELETE FROM retired;
  DELETE FROM paths; DELETE FROM labels;
  UPDATE devices SET last_upload_at=0, last_bucket_end=0;
