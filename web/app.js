@@ -423,11 +423,6 @@ function isMultiDeviceMode() {
   return state.hubMode || state.devices.length > 1
 }
 
-function usesLegacyRemote() {
-  return !isMultiDeviceMode() && state.source === "lenovo" &&
-    !state.devices.some((device) => device.deviceId === "lenovo")
-}
-
 function canUseLocalControls() {
   return isLoopbackHost() && state.source === state.localDeviceId
 }
@@ -440,7 +435,7 @@ function deviceName(id) {
   const device = state.devices.find((item) => item.deviceId === id)
   const name = device?.displayName || id
   if (name !== id) return name
-  const names = { mac: "Mac", windows: "Windows", lenovo: "Lenovo", local: "本机" }
+  const names = { mac: "Mac", windows: "Windows", local: "本机" }
   return Object.hasOwn(names, id) ? names[id] : id
 }
 
@@ -469,7 +464,6 @@ function applyDeviceCatalog(catalog, initial = false) {
     ? [new Option("全部设备", "all"), ...state.devices.map((device) =>
         new Option(deviceName(device.deviceId), device.deviceId))]
     : [new Option("本机", state.localDeviceId)]
-  if (!isMultiDeviceMode() && state.localDeviceId !== "lenovo") options.push(new Option("Lenovo", "lenovo"))
   const available = options.map((option) => option.value)
   if (initial) {
     let savedSource
@@ -498,23 +492,19 @@ function shortTime(timestamp) {
 
 function syncContextSummary() {
   const now = state.devices.find((d) => d.isLocal)?.lastSeenAt || Date.now()
-  if (usesLegacyRemote()) {
-    elements.deviceStatus.textContent = "Lenovo · 只读"
-  } else {
-    elements.deviceStatus.innerHTML = state.devices.filter((d) =>
-      state.source === "all" || state.source === d.deviceId).map((d) => {
-      const stale = !d.isLocal && (!d.lastSeenAt || now - d.lastSeenAt > STALE_MS)
-      const text = d.isLocal ? (state.hubMode ? "中心在线" : "服务在线")
-        : !d.lastSeenAt ? "等待上报" : stale ? "上报延迟" : "在线"
-      const time = d.isLocal ? d.lastBucketEnd : d.lastSeenAt
-      const stamp = time ? shortTime(time) : ""
-      const title = d.isLocal ? "最近流量记录" : "最近联系"
-      const upload = !d.isLocal && d.lastUploadAt ? ` · 最近上传流量 ${formatDateTime(d.lastUploadAt)}` : ""
-      return `<span class="device-item${stale ? " stale" : ""}" title="${title} ${stamp || "暂无"}${upload}">
-        <b>${escapeHTML(deviceName(d.deviceId))}</b> ${text} ${stamp ? `<time>${stamp}</time>` : ""}
-      </span>`
-    }).join("")
-  }
+  elements.deviceStatus.innerHTML = state.devices.filter((d) =>
+    state.source === "all" || state.source === d.deviceId).map((d) => {
+    const stale = !d.isLocal && (!d.lastSeenAt || now - d.lastSeenAt > STALE_MS)
+    const text = d.isLocal ? (state.hubMode ? "中心在线" : "服务在线")
+      : !d.lastSeenAt ? "等待上报" : stale ? "上报延迟" : "在线"
+    const time = d.isLocal ? d.lastBucketEnd : d.lastSeenAt
+    const stamp = time ? shortTime(time) : ""
+    const title = d.isLocal ? "最近流量记录" : "最近联系"
+    const upload = !d.isLocal && d.lastUploadAt ? ` · 最近上传流量 ${formatDateTime(d.lastUploadAt)}` : ""
+    return `<span class="device-item${stale ? " stale" : ""}" title="${title} ${stamp || "暂无"}${upload}">
+      <b>${escapeHTML(deviceName(d.deviceId))}</b> ${text} ${stamp ? `<time>${stamp}</time>` : ""}
+    </span>`
+  }).join("")
   if (canUseLocalControls()) elements.autoSwitchBtn.title = buildAutoSwitchSummary()
   const config = drilldownConfig[elements.dimension.value]
   const scope = state.focus ? primaryName(state.focus) : `全部${config.countLabel}`
@@ -579,18 +569,10 @@ async function fetchJSON(path, params) {
     }
   })
 
-  const headers = {}
-  const legacyRemote = path.startsWith("/api/traffic/") && usesLegacyRemote()
-  if (legacyRemote) {
-    headers["X-Traffic-Source"] = "lenovo"
-    url.searchParams.set("device", "lenovo")
-  } else if (path.startsWith("/api/traffic/") && (isMultiDeviceMode() || state.source !== "local")) {
-    url.searchParams.set("device", state.source)
-  }
-  const response = await fetch(url, {headers})
+  if (path.startsWith("/api/traffic/")) url.searchParams.set("device", state.source)
+  const response = await fetch(url)
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}))
-    if (response.status === 502 && legacyRemote) throw new Error("无法连接 Lenovo 监控服务，请检查服务器和局域网连接")
     throw new Error(payload.error || `Request failed: ${response.status}`)
   }
   return response.json()

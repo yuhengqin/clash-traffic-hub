@@ -1,0 +1,262 @@
+package monitor
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	"traffic-monitor/internal/storage"
+)
+
+// collectorShutdownTimeout bounds the wait for the collector goroutine during
+// shutdown. It is a variable so tests can shorten it.
+var collectorShutdownTimeout = 5 * time.Second
+
+type service struct {
+	deviceID               string
+	hubMode                bool
+	uploadURL              string
+	uploadInterval         time.Duration
+	uploadClient           *http.Client
+	clockOffsetMS          int64        // owned by the uploader
+	lastLoggedShiftMS      int64        // owned by the uploader
+	trafficMu              sync.RWMutex // protects buffer-to-database transfers and summary reads
+	syncVer                int64        // protected by trafficMu
+	db                     *sql.DB
+	client                 *http.Client
+	now                    func() time.Time
+	cfg                    config
+	mu                     sync.Mutex
+	mihomoSettings         mihomoSettings
+	domainGroupingEnabled  bool
+	filterDirectTraffic    bool
+	lastConnections        map[string]connection
+	collectorBaselineReady bool
+	lastUploadTotal        int64
+	lastDownloadTotal      int64
+	lastAutoSwitchAt       int64
+	lastAutoSwitchMin      int64
+	lastCleanup            time.Time
+	lastVacuum             time.Time
+	lastCheckpoint         time.Time
+	lastSummaryBuild       time.Time
+	aggregateBuffer        map[string]*aggregatedEntry
+	hostMinuteWindows      map[string]*hostTrafficWindow
+	aggregateRetentionDays int
+}
+
+// application owns the runtime components (database, service, HTTP server and
+// collector) so that every platform entrypoint can start them and later stop
+// them through one idempotent shutdown path.
+type application struct {
+	cfg           config
+	db            *sql.DB
+	svc           *service
+	server        *http.Server
+	listener      net.Listener
+	ctx           context.Context
+	cancel        context.CancelFunc
+	collectorDone chan struct{}
+	uploaderDone  chan struct{}
+	serverErr     chan error
+	shutdownOnce  sync.Once
+	shutdownErr   error
+}
+
+var webAssets fs.ReadFileFS
+
+func Run(assets fs.ReadFileFS, deviceID, uploadURL string) {
+	webAssets = assets
+	defaultDeviceID, defaultUploadURL = deviceID, uploadURL
+	if err := runPlatform(); err != nil {
+		reportPlatformFatal(err)
+		os.Exit(1)
+	}
+}
+
+func newApplication(cfg config, dbPath string) (*application, error) {
+	cfg.DeviceID = localDeviceID(cfg.DeviceID)
+	if cfg.DeviceID == "all" {
+		return nil, errors.New("TRAFFIC_MONITOR_DEVICE_ID cannot be all")
+	}
+	cfg.UploadInterval = uploadIntervalOrDefault(cfg.UploadInterval)
+	db, err := openDatabaseForDevice(dbPath, cfg.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+
+	app := &application{
+		cfg:           cfg,
+		db:            db,
+		collectorDone: make(chan struct{}),
+		serverErr:     make(chan error, 1),
+	}
+
+	closeDBOnError := func(cause error) (*application, error) {
+		if closeErr := db.Close(); closeErr != nil {
+			log.Printf("close database after failed startup: %v", closeErr)
+		}
+		return nil, cause
+	}
+
+	runtimeSettings, err := resolveMihomoSettings(db, cfg.MihomoURL, cfg.MihomoSecret)
+	if err != nil {
+		return closeDBOnError(fmt.Errorf("resolve mihomo settings: %w", err))
+	}
+
+	var syncVer int64
+	if err := db.QueryRow(`SELECT COALESCE(MAX(sync_ver), 0) FROM traffic_aggregated WHERE device_id = ?`,
+		cfg.DeviceID).Scan(&syncVer); err != nil {
+		return closeDBOnError(fmt.Errorf("load local sync version: %w", err))
+	}
+	// The cursor can outlive every aggregate after retention or a manual clear.
+	cursor, err := readUploadCursor(context.Background(), db, cfg.DeviceID)
+	if err != nil {
+		return closeDBOnError(fmt.Errorf("load upload cursor: %w", err))
+	}
+	syncVer = maxInt64(syncVer, cursor)
+
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return closeDBOnError(fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err))
+	}
+
+	svc := &service{
+		deviceID:               cfg.DeviceID,
+		hubMode:                cfg.HubMode,
+		uploadURL:              cfg.UploadURL,
+		uploadInterval:         cfg.UploadInterval,
+		syncVer:                syncVer,
+		db:                     db,
+		client:                 &http.Client{Timeout: 10 * time.Second},
+		now:                    time.Now,
+		cfg:                    cfg,
+		mihomoSettings:         runtimeSettings,
+		domainGroupingEnabled:  loadDomainGroupingEnabled(db),
+		filterDirectTraffic:    loadFilterDirectTraffic(db),
+		aggregateRetentionDays: loadRetentionDays(db),
+		lastConnections:        make(map[string]connection),
+		lastVacuum:             time.Time{},
+		aggregateBuffer:        make(map[string]*aggregatedEntry),
+		hostMinuteWindows:      make(map[string]*hostTrafficWindow),
+	}
+
+	app.svc = svc
+	app.listener = listener
+	app.server = &http.Server{
+		Handler:           svc.routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	app.ctx, app.cancel = context.WithCancel(context.Background())
+
+	return app, nil
+}
+
+func (a *application) start() {
+	collectorDone := a.collectorDone
+	go func() {
+		defer close(collectorDone)
+		a.svc.runCollector(a.ctx)
+	}()
+
+	if a.svc.uploadURL != "" {
+		a.uploaderDone = make(chan struct{})
+		go func() {
+			defer close(a.uploaderDone)
+			a.svc.runUploader(a.ctx)
+		}()
+	}
+
+	go func() {
+		log.Printf("%s listening on %s", productName, a.cfg.ListenAddr)
+		if err := a.server.Serve(a.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			select {
+			case a.serverErr <- fmt.Errorf("http server: %w", err):
+			default:
+			}
+		}
+	}()
+}
+
+func (a *application) errors() <-chan error {
+	return a.serverErr
+}
+
+func (a *application) shutdown() error {
+	a.shutdownOnce.Do(func() {
+		a.shutdownErr = a.shutdownApplication()
+	})
+	return a.shutdownErr
+}
+
+func (a *application) shutdownApplication() error {
+	a.cancel()
+
+	var errs []error
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelShutdown()
+	if err := a.server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("shutdown server: %v", err)
+		errs = append(errs, fmt.Errorf("shutdown server: %w", err))
+	}
+
+	workerCtx, stopWaiting := context.WithTimeout(context.Background(), collectorShutdownTimeout)
+	defer stopWaiting()
+	for _, worker := range []struct {
+		name string
+		done <-chan struct{}
+	}{{"collector", a.collectorDone}, {"uploader", a.uploaderDone}} {
+		if worker.done == nil {
+			continue
+		}
+		select {
+		case <-worker.done:
+		case <-workerCtx.Done():
+			errs = append(errs, fmt.Errorf("%s shutdown timed out", worker.name))
+		}
+	}
+
+	if len(errs) > 0 {
+		// HTTP handlers or the collector are still running; flushing or closing
+		// the database now would race with them. Process exit closes the DB.
+		errs = append(errs, errors.New("skipping final flush and database close: shutdown deadline exceeded"))
+		return errors.Join(errs...)
+	}
+
+	var flushErr error
+	if a.uploaderDone != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		flushErr = a.svc.flushAggregateEntriesContext(ctx, func(*aggregatedEntry) bool { return true })
+		if err := a.svc.syncOnce(ctx); err != nil {
+			log.Printf("final upload failed: %v", err)
+		}
+		cancel()
+	} else {
+		flushErr = a.svc.flushAggregateBuffer()
+	}
+	if flushErr != nil {
+		errs = append(errs, fmt.Errorf("flush aggregate buffer: %w", flushErr))
+	}
+	if err := storage.BackfillSummary(a.db, time.Now().UnixMilli()); err != nil {
+		log.Printf("build traffic summary on shutdown: %v", err)
+		errs = append(errs, fmt.Errorf("build traffic summary: %w", err))
+	}
+	if err := a.db.Close(); err != nil {
+		log.Printf("close database on shutdown: %v", err)
+		errs = append(errs, fmt.Errorf("close database: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func openDatabaseForDevice(path, deviceID string) (*sql.DB, error) {
+	return storage.Open(path, localDeviceID(deviceID))
+}

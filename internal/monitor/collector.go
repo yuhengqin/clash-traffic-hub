@@ -1,0 +1,243 @@
+package monitor
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"strings"
+	"time"
+)
+
+type trafficLog struct {
+	Timestamp     int64    `json:"timestamp"`
+	SourceIP      string   `json:"sourceIP"`
+	Host          string   `json:"host"`
+	DestinationIP string   `json:"destinationIP"`
+	Process       string   `json:"process"`
+	Outbound      string   `json:"outbound"`
+	Chains        []string `json:"chains"`
+	RuleGroup     string   `json:"-"`
+	Upload        int64    `json:"upload"`
+	Download      int64    `json:"download"`
+}
+
+func (s *service) runCollector(ctx context.Context) {
+	s.collectOnce(ctx)
+
+	ticker := time.NewTicker(defaultPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.collectOnce(ctx)
+		}
+	}
+}
+
+func (s *service) collectOnce(ctx context.Context) {
+	settings := s.currentMihomoSettings()
+	if settings.URL == "" {
+		if s.hubMode {
+			s.maintainTraffic(s.currentTime())
+		}
+		return
+	}
+
+	resp, err := s.fetchConnections(ctx, settings)
+	if err != nil {
+		log.Printf("poll Mihomo connections: %v", err)
+		if s.hubMode && ctx.Err() == nil {
+			s.maintainTraffic(s.currentTime())
+		}
+		return
+	}
+	s.mu.Lock()
+	if !s.collectorBaselineReady {
+		s.lastConnections = make(map[string]connection, len(resp.Connections))
+		for _, conn := range resp.Connections {
+			s.lastConnections[conn.ID] = conn
+		}
+		s.lastUploadTotal = resp.UploadTotal
+		s.lastDownloadTotal = resp.DownloadTotal
+		s.collectorBaselineReady = true
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	if err := s.processConnections(ctx, resp); err != nil {
+		log.Printf("process connections: %v", err)
+	}
+}
+
+func (s *service) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *service) processConnections(ctx context.Context, payload *connectionsResponse) error {
+	now := s.currentTime()
+	nowMS := now.UnixMilli()
+
+	s.mu.Lock()
+	if payload.UploadTotal < s.lastUploadTotal || payload.DownloadTotal < s.lastDownloadTotal {
+		log.Printf("detected Mihomo counter reset, clearing in-memory baselines")
+		s.lastConnections = make(map[string]connection)
+	}
+
+	s.lastUploadTotal = payload.UploadTotal
+	s.lastDownloadTotal = payload.DownloadTotal
+
+	activeIDs := make(map[string]struct{}, len(payload.Connections))
+	logs := make([]trafficLog, 0, len(payload.Connections))
+
+	for _, conn := range payload.Connections {
+		activeIDs[conn.ID] = struct{}{}
+
+		prev, hasPrev := s.lastConnections[conn.ID]
+		uploadDelta := conn.Upload
+		downloadDelta := conn.Download
+
+		if hasPrev {
+			uploadDelta = conn.Upload - prev.Upload
+			downloadDelta = conn.Download - prev.Download
+		}
+
+		if uploadDelta < 0 {
+			uploadDelta = conn.Upload
+		}
+		if downloadDelta < 0 {
+			downloadDelta = conn.Download
+		}
+		if uploadDelta == 0 && downloadDelta == 0 {
+			s.lastConnections[conn.ID] = conn
+			continue
+		}
+
+		if s.filterDirectTraffic && isDirectConnection(conn.Chains) {
+			// Direct traffic is dropped from statistics while the filter is on.
+			// The baseline snapshot still advances so that turning the filter
+			// off later does not replay the skipped bytes as a single spike.
+			s.lastConnections[conn.ID] = conn
+			continue
+		}
+
+		logs = append(logs, trafficLog{
+			Timestamp:     nowMS,
+			SourceIP:      defaultString(conn.Metadata.SourceIP, "Inner"),
+			Host:          defaultString(firstNonEmpty(conn.Metadata.Host, conn.Metadata.DestinationIP), "Unknown"),
+			DestinationIP: strings.TrimSpace(conn.Metadata.DestinationIP),
+			Process:       defaultString(conn.Metadata.Process, "Unknown"),
+			Outbound:      outboundName(conn.Chains),
+			Chains:        sanitizeChains(conn.Chains),
+			RuleGroup:     ruleGroupLabel(conn.Rule, conn.RulePayload),
+			Upload:        uploadDelta,
+			Download:      downloadDelta,
+		})
+
+		s.lastConnections[conn.ID] = conn
+	}
+
+	for id := range s.lastConnections {
+		if _, ok := activeIDs[id]; !ok {
+			delete(s.lastConnections, id)
+		}
+	}
+	s.mu.Unlock()
+
+	if len(logs) > 0 {
+		if err := s.addToAggregateBuffer(logs, nowMS); err != nil {
+			return err
+		}
+		if err := s.evaluateAutoSwitch(ctx, logs, nowMS); err != nil {
+			log.Printf("auto switch evaluation: %v", err)
+		}
+	}
+	if err := s.evaluateAutoRestore(ctx, nowMS); err != nil {
+		log.Printf("auto restore evaluation: %v", err)
+	}
+
+	if err := s.flushCompletedAggregateBuckets(nowMS); err != nil {
+		log.Printf("flush aggregate buffer: %v", err)
+	}
+
+	s.maintainTraffic(now)
+	return nil
+}
+
+// unknownRuleGroup marks traffic whose matched rule was not recorded (legacy
+// rows and connections without rule info). It is hidden from the 规则 view,
+// unlike a real catch-all MATCH rule which is labelled "match" and shown.
+const unknownRuleGroup = "unknown"
+
+// ruleGroupLabel derives a display group from the Clash rule that matched a
+// connection. Rule type and payload come straight from Mihomo's /connections
+// (e.g. rule="GeoSite", rulePayload="telegram"), so a bare IP like
+// 91.108.56.108 can be surfaced as "geosite:telegram" instead of an opaque IP.
+func ruleGroupLabel(rule, rulePayload string) string {
+	rule = strings.ToLower(strings.TrimSpace(rule))
+	rulePayload = strings.TrimSpace(rulePayload)
+	if rule == "" {
+		return unknownRuleGroup
+	}
+	if rulePayload == "" {
+		return rule
+	}
+	return rule + ":" + rulePayload
+}
+
+func outboundName(chains []string) string {
+	if len(chains) == 0 || chains[0] == "" {
+		return directOutboundName
+	}
+	return chains[0]
+}
+
+// directOutboundName is the outbound Clash/Mihomo reports for connections that
+// bypass every proxy node. A chain that contains it never reached a proxy, so
+// the connection counts as direct traffic.
+const directOutboundName = "DIRECT"
+
+func isDirectConnection(chains []string) bool {
+	for _, hop := range sanitizeChains(chains) {
+		if strings.EqualFold(strings.TrimSpace(hop), directOutboundName) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeChains(chains []string) []string {
+	if len(chains) == 0 {
+		return []string{directOutboundName}
+	}
+
+	cleaned := make([]string, 0, len(chains))
+	for _, chain := range chains {
+		chain = strings.TrimSpace(chain)
+		if chain != "" {
+			cleaned = append(cleaned, chain)
+		}
+	}
+	if len(cleaned) == 0 {
+		return []string{directOutboundName}
+	}
+	return cleaned
+}
+
+func parseChains(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{"DIRECT"}
+	}
+
+	var chains []string
+	if err := json.Unmarshal([]byte(raw), &chains); err != nil {
+		return []string{raw}
+	}
+	return sanitizeChains(chains)
+}

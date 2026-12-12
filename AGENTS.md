@@ -7,27 +7,24 @@ These instructions apply to the entire repository. If a deeper directory later g
 ## Project Overview
 
 - `traffic-monitor` is a Go service that polls Mihomo `/connections`, aggregates traffic into SQLite, and serves an embedded web UI.
-- The single Go binary supports a multi-device **Hub + Push Agent** architecture: each device runs an independent collector with its own local SQLite buffer, and Agents periodically push completed 1-minute buckets (`POST /api/ingest/buckets`) to a central Hub (`TRAFFIC_MONITOR_HUB_MODE=true`) that serves a unified LAN dashboard (`全部设备` and per-device views). Legacy single-remote proxy (`X-Traffic-Source: lenovo`) and `gateway.py` are preserved only for backward compatibility.
-- The Go backend embeds `web/`; changes to `web/` require rebuilding the Go binary. The legacy Python gateway serves the same assets from disk.
+- The single Go binary supports a multi-device **Hub + Push Agent** architecture: each device runs an independent collector with its own local SQLite buffer, and Agents periodically push completed 1-minute buckets (`POST /api/ingest/buckets`) to a central Hub (`TRAFFIC_MONITOR_HUB_MODE=true`) that serves a unified LAN dashboard (`全部设备` and per-device views).
+- The Go backend embeds `web/`; changes to `web/` require rebuilding the Go binary.
 - There is no frontend build step in this repository. The UI is plain static assets under `web/` embedded by Go.
 
 ## Important Files
 
-- `main.go`: application entrypoint, HTTP routes, SQLite opening, Mihomo integration, auto-switch/restore, embedded asset serving, and compile-time default injection (`defaultDeviceID`, `defaultUploadURL`).
-- `hub_storage.go`: SQLite `user_version = 2` schema migration (`device_id`, `sync_ver`, `devices`, `agent_bucket_times`), per-device summary backfill/rebuild, and device filtering helpers.
-- `hub_sync.go`: multi-device endpoints (`/api/devices`, `/api/time`, `/api/ingest/buckets`), monotonic `MAX` idempotent upsert, Agent catch-up uploader (`runUploader`), and RTT clock-offset alignment.
-- `platform_headless.go` / `platform_windows.go`: platform entrypoints (headless service on Linux/macOS/Docker; single-instance system tray and HKCU Run autostart on Windows).
-- `main_test.go`, `hub_sync_test.go`, `local_security_test.go`, `unified_proxy_test.go`, `platform_windows_test.go`: automated test coverage for backend logic, multi-device sync/migration, LAN security, remote proxy compatibility, Windows tray lifecycle, and HTML/script assertions.
+- `main.go` 只负责嵌入资源、注入编译默认值及启动应用。
+- `internal/monitor/` 按职责组织生命周期、平台入口、Mihomo 采集、自动切换、API、查询、Hub 接收与 Agent 上传。测试位于同包。
+- `internal/storage/` 负责 SQLite 打开、事务迁移和日汇总维护。
 - `web/index.html`, `web/styles.css`, `web/app.js`: embedded UI structure, styling, dynamic device selector, and API calls.
-- `gateway.py` / `test_gateway.py`: legacy loopback-only dashboard and source switcher; proxies local API requests and read-only Lenovo traffic requests.
 - `README.md`: user-facing behavior and operational expectations. Update when behavior materially changes.
 
 ## Working Agreements
 
 - Keep changes surgical. Do not refactor unrelated areas while fixing one issue.
-- Preserve independent per-device Go collectors, embedded static frontend, and local SQLite persistence; never start a second collector against an existing database. Agents push to the central Hub while keeping Mihomo configuration and auto-switch controls local to each device. The Python gateway is legacy and not required.
+- Preserve independent per-device Go collectors, embedded static frontend, and local SQLite persistence; never start a second collector against an existing database. Agents push to the central Hub while keeping Mihomo configuration and auto-switch controls local to each device.
 - `main.go` supports injecting `defaultDeviceID` and `defaultUploadURL` via `-ldflags -X` at build time; runtime environment variables (`TRAFFIC_MONITOR_DEVICE_ID`, `TRAFFIC_MONITOR_UPLOAD_URL`) still override compiled defaults.
-- Prefer extending existing patterns in `main.go`, `hub_storage.go`, `hub_sync.go`, and the current frontend files over introducing new layers or frameworks.
+- Prefer extending existing patterns in `internal/monitor/`, `internal/storage/`, and the current frontend files over introducing new layers or frameworks.
 - Do not add Node-based tooling, frontend bundlers, or new production dependencies unless explicitly requested.
 - Avoid changing persisted behavior, API payloads, or database defaults unless the task requires it. When you do, update tests.
 
@@ -47,8 +44,8 @@ These instructions apply to the entire repository. If a deeper directory later g
 ## Validation
 
 - Run `go test ./...` after code changes.
-- Run `python -m unittest test_gateway` for gateway changes and `node --check web/app.js` for JavaScript changes. Go SQLite builds require CGO and a C compiler.
-- If you change HTTP handlers, persistence rules, multi-device sync, or auto-switch behavior, add or update tests in `main_test.go`, `hub_sync_test.go`, `local_security_test.go`, or `unified_proxy_test.go`.
+- Run `node --check web/app.js` for JavaScript changes. Go SQLite builds require CGO and a C compiler.
+- If you change HTTP handlers, persistence rules, multi-device sync, or auto-switch behavior, add or update tests in the corresponding Go package.
 - If you change UI copy or layout, sanity-check the affected HTML/CSS/JS together and avoid leaving mismatched labels or dead selectors.
 
 ## Commit Scope

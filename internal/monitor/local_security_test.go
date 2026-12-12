@@ -1,4 +1,4 @@
-package main
+package monitor
 
 import (
 	"context"
@@ -38,7 +38,7 @@ func TestLocalDashboardRejectsCrossOriginAndUntrustedHost(t *testing.T) {
 	}
 }
 
-func TestLanHostOnlyAllowsReadOnlyTraffic(t *testing.T) {
+func TestNonHubAlwaysRequiresLoopback(t *testing.T) {
 	t.Setenv("TRAFFIC_MONITOR_LAN_HOST", "192.168.0.105")
 	s := &service{}
 	h := s.withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
@@ -46,7 +46,7 @@ func TestLanHostOnlyAllowsReadOnlyTraffic(t *testing.T) {
 		method, path string
 		want         int
 	}{
-		{"GET", "/api/traffic/aggregate", http.StatusNoContent},
+		{"GET", "/api/traffic/aggregate", http.StatusForbidden},
 		{"GET", "/api/settings/mihomo", http.StatusForbidden},
 		{"PUT", "/api/traffic/aggregate", http.StatusForbidden},
 	} {
@@ -86,5 +86,29 @@ func TestCollectorBaselineDoesNotCountExistingConnections(t *testing.T) {
 	svc.collectOnce(context.Background())
 	if len(svc.aggregateBuffer) != 1 {
 		t.Fatalf("subsequent traffic not recorded")
+	}
+}
+
+func TestLocalNavigationAndCrossSiteApi(t *testing.T) {
+	svc := newTestService(t)
+	h := svc.routes()
+	for _, tc := range []struct {
+		path, mode, dest string
+		want             int
+	}{
+		{"/", "navigate", "document", 200},
+		{"/", "navigate", "iframe", 403},
+		{"/api/traffic/aggregate", "cors", "empty", 403},
+	} {
+		r := httptest.NewRequest("GET", "http://127.0.0.1:18081"+tc.path, nil)
+		r.RemoteAddr = "127.0.0.1:40000"
+		r.Header.Set("Sec-Fetch-Site", "cross-site")
+		r.Header.Set("Sec-Fetch-Mode", tc.mode)
+		r.Header.Set("Sec-Fetch-Dest", tc.dest)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("%s %s got %d want %d", tc.path, tc.dest, w.Code, tc.want)
+		}
 	}
 }

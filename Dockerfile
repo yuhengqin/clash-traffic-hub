@@ -7,7 +7,8 @@ RUN apk add --no-cache gcc musl-dev
 COPY go.mod go.sum ./
 RUN go mod download
 
-COPY *.go ./
+COPY main.go ./
+COPY internal ./internal
 COPY LICENSE ./
 COPY web ./web
 
