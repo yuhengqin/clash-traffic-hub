@@ -318,12 +318,26 @@ func TestLegacyReplayKeepsMergedRuleAndTotal(t *testing.T) {
 		for j := 0; j < 2; j++ {
 			mustOK(t, h.ingestBuckets(ctx, batch, now.UnixMilli()))
 		}
+		// 同一校时落点下，新主机首次分批上传，重启后合批重放。
+		a.Host, b.Host = "new.example", "new.example"
+		if i == 0 {
+			for _, row := range []replication.Bucket{a, b} {
+				mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{row}}, now.UnixMilli()))
+			}
+		} else {
+			mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{a, b}}, now.UnixMilli()))
+		}
+		mustOK(t, storage.BackfillSummary(db, now.UnixMilli()))
 		var n, upload, daily int
 		var rule string
-		mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload),MIN(rule_group) FROM traffic_aggregated").Scan(&n, &upload, &rule))
+		mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload),MIN(rule_group) FROM traffic_aggregated WHERE host=?", old.Host).Scan(&n, &upload, &rule))
 		mustOK(t, db.QueryRow("SELECT SUM(upload) FROM traffic_summary WHERE dimension='total'").Scan(&daily))
-		if n != 1 || upload != 100 || daily != 100 || rule != "B" {
+		if n != 1 || upload != 100 || daily != 210 || rule != "B" {
 			t.Fatalf("reopen %d: rows=%d upload=%d daily=%d rule=%s", i, n, upload, daily, rule)
+		}
+		mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload) FROM traffic_aggregated WHERE host='new.example'").Scan(&n, &upload))
+		if n != 2 || upload != 110 {
+			t.Fatalf("new host replay: rows=%d upload=%d", n, upload)
 		}
 		mustOK(t, db.Close())
 	}
@@ -425,5 +439,24 @@ func TestClearedAgentWaitsForCompatibleHub(t *testing.T) {
 	mustOK(t, h.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&remote))
 	if remote != 20 {
 		t.Fatalf("remote=%d", remote)
+	}
+}
+
+func TestQueuedIngestInvalidatesSummaryBuiltAcrossMidnight(t *testing.T) {
+	ctx := context.Background()
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
+	h := newSyncTestService(t, "hub", true, midnight)
+	b := syncTestBucket(midnight.UnixMilli()-minuteMS, 10)
+	batch := replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{b}}
+	received := midnight.Add(-time.Second).UnixMilli()
+	mustOK(t, h.ingestBuckets(ctx, batch, received))
+	mustOK(t, storage.BackfillSummary(h.db, midnight.UnixMilli()))
+	// 请求时间早于午夜，等待写锁期间上个 UTC 日已完成汇总。
+	batch.Buckets[0].Upload = 15
+	mustOK(t, h.ingestBuckets(ctx, batch, received))
+	rows, err := h.querySummaryAggregate("device", midnight.UnixMilli()-summaryBucketSize, midnight.UnixMilli()-1, true, "mac")
+	mustOK(t, err)
+	if len(rows) != 1 || rows[0].Upload != 15 {
+		t.Fatalf("stale rollup: %+v", rows)
 	}
 }

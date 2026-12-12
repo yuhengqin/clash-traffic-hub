@@ -61,7 +61,6 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 	}
 	defer tx.Rollback()
 
-	todayStart := nowMS / summaryBucketSize * summaryBucketSize
 	days := make(map[int64]struct{})
 	var lastBucketEnd, lastUploadAt int64
 	if len(payload.Buckets) > 0 {
@@ -109,7 +108,10 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 					ORDER BY rule_group=? DESC, id LIMIT 1`,
 					payload.DeviceID, b.BucketStart, b.BucketEnd, b.SourceIP, b.Host,
 					b.DestinationIP, b.Process, b.Outbound, chains, unknownRuleGroup).Scan(&ruleGroup)
-				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				if errors.Is(err, sql.ErrNoRows) {
+					// 只有命中旧合并行的维度需要兼容。新主机等仍按原始分钟独立计量。
+					slot.origin = b.AgentBucketStart
+				} else if err != nil {
 					return err
 				}
 			}
@@ -125,9 +127,8 @@ func (s *service) ingestBuckets(ctx context.Context, payload replication.Batch, 
 			if changed == 0 {
 				continue
 			}
-			if day := b.BucketStart / summaryBucketSize * summaryBucketSize; day < todayStart {
-				days[day] = struct{}{}
-			}
+			// 请求可能在等待写锁时跨过午夜，按实际变更的日期失效已有汇总。
+			days[b.BucketStart/summaryBucketSize*summaryBucketSize] = struct{}{}
 		}
 		lastUploadAt = nowMS
 	}
