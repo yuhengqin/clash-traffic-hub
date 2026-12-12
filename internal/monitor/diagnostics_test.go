@@ -20,6 +20,11 @@ func TestDeviceDiagnosticsAcrossHeartbeatAndOfflineQueue(t *testing.T) {
 	a.lastSampleMS = at - 1000
 	a.filterDirectTraffic = true
 	a.samplingStatus = "active"
+	a.captureFrom = at + minuteMS
+	if d := a.healthSummary(context.Background(), nil); !d.Valid() || d.ResumeAt != at+minuteMS || d.Sampling != "waiting" {
+		t.Fatal(d)
+	}
+	a.captureFrom = 0
 	var logs []trafficLog
 	for i := 0; i < 503; i++ {
 		logs = append(logs, trafficLog{Host: fmt.Sprintf("h%d.test", i), Upload: 1})

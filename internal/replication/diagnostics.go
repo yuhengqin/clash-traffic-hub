@@ -4,6 +4,7 @@ import "encoding/hex"
 
 // 仅允许固定状态与数值。诊断永远不传送原始错误、主机地址、文件路径或密钥。
 type Health struct {
+	ResumeAt      int64  `json:"resumeAt,omitempty"`
 	Sampling      string `json:"sampling"`
 	LastSample    int64  `json:"lastSample"`
 	FilterDirect  bool   `json:"filterDirect"`
@@ -30,7 +31,7 @@ func (h Health) Valid() bool {
 			return false
 		}
 	}
-	return h.LastSample >= 0 && h.LastSample <= 253402300799999 && h.PollMS >= 5000 && h.PollMS <= 60000 &&
+	return h.ResumeAt >= 0 && h.ResumeAt <= 253402300799999 && h.ResumeAt%minuteMS == 0 && h.LastSample >= 0 && h.LastSample <= 253402300799999 && h.PollMS >= 5000 && h.PollMS <= 60000 &&
 		(h.Queued == nil || *h.Queued >= 0 && *h.Queued <= QueueLimit+1) &&
 		(h.DatabaseBytes == nil || *h.DatabaseBytes >= 0 && *h.DatabaseBytes <= MaxMinuteBytes)
 }

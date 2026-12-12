@@ -10,7 +10,7 @@ import { formatDateTime, formatBytes } from "../core/utils.ts"
 interface Check extends Device {
   pending: boolean; lastClockOffsetMs: number; interrupted: boolean; covered: number
   health?: {
-    sampling: keyof typeof samplingLabels; lastSample: number; databaseBytes?: number; queued?: number; pollMs: number
+    sampling: keyof typeof samplingLabels; resumeAt?: number; lastSample: number; databaseBytes?: number; queued?: number; pollMs: number
     revision?: string; modified?: boolean; filterDirect: boolean
   }
 }
@@ -61,6 +61,7 @@ onUnmounted(() => api.abort("diagnostics"))
           最近联系 {{ time(d.lastSeenAt) }}　最近流量上报 {{ time(d.lastUploadAt) }}　中心与设备时差 {{ d.lastClockOffsetMs }} 毫秒
         </div>
         <p v-if="d.pending" class="caution">上次分批上报尚未完成，统计可能偏低。</p>
+        <p v-if="d.health?.resumeAt" class="caution">恢复后将从设备时间 {{ time(d.health.resumeAt) }} 开始重新采样。若相差较大，请核对该设备时钟。</p>
         <p v-if="d.interrupted" class="caution">最近一小时有采样中断或计数器重置，请结合流量对账检查。</p>
         <p v-if="d.health?.sampling === 'denied'" class="caution">控制器拒绝访问，请在该设备核对密钥。</p>
         <p v-if="d.health?.sampling === 'failed'" class="caution">最近采集失败，请在该设备检查控制器是否运行、地址是否正确。</p>

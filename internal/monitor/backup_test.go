@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
 	"traffic-monitor/internal/storage"
 )
 
@@ -309,4 +310,115 @@ func TestBusyBackupAllowsSamplingAndFinalFlush(t *testing.T) {
 		t.Fatal("backup blocked final flush", n)
 	}
 	close(app.backupsDone)
+}
+
+// 备份之后，旧 Agent 已把本机时间 10:02 的直连记到中心。校慢设备时钟后，
+// 从备份恢复的 Agent 在新的 10:02 采到了另一笔流量，两笔必须各自接受一次。
+func TestRestoreAfterClockCorrectionSeparatesReplayGenerations(t *testing.T) {
+	ctx := context.Background()
+	origin := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	now := origin
+	h := newSyncTestService(t, "hub", true, origin)
+	h.now = func() time.Time { return now }
+	a := newSyncTestService(t, "mac", false, origin)
+	a.now = h.now
+	connectSyncTestAgent(t, a, h.routes())
+	sample := func(s *service, id, hop string, up int64) {
+		t.Helper()
+		mustOK(t, s.processConnections(ctx, &connectionsResponse{UploadTotal: up, Connections: []connection{testConnection(id, []string{hop}, up, 0)}}))
+	}
+	restore := func(s *service, at time.Time) *service {
+		t.Helper()
+		s.cfg.BackupDir = t.TempDir()
+		_, err := s.dailyBackup(ctx, now)
+		mustOK(t, err)
+		target := filepath.Join(t.TempDir(), "out")
+		mustOK(t, offlineCommand([]string{"restore-backup", snapshotFiles(t, s.cfg.BackupDir)[0], target}))
+		file := filepath.Join(target, "traffic_monitor.db")
+		db, err := storage.Open(file, "mac")
+		mustOK(t, err)
+		_, err = loadCaptureFloor(db, at)
+		mustOK(t, err)
+		mustOK(t, db.Close())
+		app, err := newApplication(config{DeviceID: "mac", ListenAddr: "127.0.0.1:0"}, file)
+		mustOK(t, err)
+		t.Cleanup(func() { app.cancel(); app.listener.Close(); app.db.Close() })
+		app.svc.now = h.now
+		connectSyncTestAgent(t, app.svc, h.routes())
+		return app.svc
+	}
+	sample(a, "first", "proxy", 4)
+	mustOK(t, a.syncOnce(ctx))
+	r := restore(a, origin.Add(time.Minute))
+	now = origin.Add(2 * time.Minute)
+	sample(a, "old", "DIRECT", 10)
+	mustOK(t, a.syncOnce(ctx))
+	sample(r, "new", "sg", 20)
+	mustOK(t, r.syncOnce(ctx))
+	check := func(want int64) {
+		t.Helper()
+		var linked, up, direct int64
+		mustOK(t, h.db.QueryRow("SELECT SUM(linked_up),SUM(direct_up),(SELECT SUM(upload) FROM minutes) FROM meter_minutes").Scan(&linked, &direct, &up))
+		if linked != want || up != want || direct != 10 {
+			t.Fatal(linked, up, direct, want)
+		}
+	}
+	check(34)
+	again := restore(r, origin.Add(time.Minute))
+	if again.captureFrom <= now.UnixMilli() {
+		t.Fatal("capture can overwrite a minute contained in the backup")
+	}
+	now = now.Add(time.Minute)
+	sample(again, "later", "sg", 7)
+	mustOK(t, again.syncOnce(ctx))
+	check(41)
+	cursor := int64(0)
+	epochs := map[string]bool{}
+	var generations []string
+	for page := 0; page < 4; page++ {
+		b, v, err := again.readUploadBatch(ctx, cursor, 0)
+		mustOK(t, err)
+		if len(b.Buckets) == 0 || epochs[b.Epoch] || v <= cursor {
+			t.Fatal("invalid replay boundary", v, cursor, len(epochs))
+		}
+		for _, row := range b.Buckets {
+			if row.BucketStart != b.Buckets[0].BucketStart {
+				t.Fatal("mixed generations")
+			}
+		}
+		epochs[b.Epoch] = true
+		generations = append(generations, b.Epoch)
+		cursor = v
+		if !b.More {
+			break
+		}
+	}
+	if len(epochs) != 3 {
+		t.Fatal("missing upload generations", len(epochs))
+	}
+	mustOK(t, again.syncOnce(ctx))
+	check(41)
+	// 模拟第一段全过期，游标回到 0。下一段必须按实际首行选择第二个代次。
+	tx, err := again.db.Begin()
+	mustOK(t, err)
+	boundary := origin.Add(time.Minute).UnixMilli()
+	mustOK(t, storage.Expire(tx, storage.Limits{Minute: boundary, Hour: boundary, Day: boundary}, true))
+	mustOK(t, tx.Commit())
+	after, _, err := again.readUploadBatch(ctx, 0, 0)
+	mustOK(t, err)
+	if after.Epoch != generations[1] || !after.More {
+		t.Fatal("expired prefix selected wrong epoch")
+	}
+	if res := syncTestRequest(t, again.routes(), "DELETE", "/api/traffic/logs", nil); res.Code != 200 {
+		t.Fatal(res.Code)
+	}
+	var n int
+	mustOK(t, again.db.QueryRow("SELECT COUNT(*) FROM upload_epochs").Scan(&n))
+	if n != 0 {
+		t.Fatal("clear kept stale upload boundaries")
+	}
+	now = now.Add(time.Minute)
+	sample(again, "later", "sg", 10)
+	mustOK(t, again.syncOnce(ctx))
+	check(44)
 }

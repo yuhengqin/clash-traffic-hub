@@ -155,7 +155,8 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	var syncVer int64
 	if err := db.QueryRow(`SELECT MAX(COALESCE((SELECT MAX(sync_ver) FROM minutes WHERE device_id=?1 AND sync_ver>0),0),
  COALESCE((SELECT MAX(sync_ver) FROM meter_minutes WHERE device_id=?1 AND sync_ver>0),0),
- COALESCE((SELECT MAX(sync_ver) FROM idle_uploads WHERE device_id=?1),0))`,
+ COALESCE((SELECT MAX(sync_ver) FROM idle_uploads WHERE device_id=?1),0),
+ COALESCE((SELECT MAX(through_ver) FROM upload_epochs WHERE device_id=?1),0))`,
 		cfg.DeviceID).Scan(&syncVer); err != nil {
 		return closeDBOnError(fmt.Errorf("load local sync version: %w", err))
 	}

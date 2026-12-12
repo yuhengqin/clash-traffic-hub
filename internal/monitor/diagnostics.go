@@ -44,6 +44,10 @@ func (s *service) healthSummary(ctx context.Context, after *int64) replication.H
 	s.mu.Lock()
 	h := replication.Health{Sampling: s.samplingLocked(), LastSample: s.lastSampleMS, FilterDirect: s.filterDirectTraffic, PollMS: s.cfg.PollInterval.Milliseconds(), Revision: buildRevision, Modified: buildModified}
 	s.mu.Unlock()
+	if h.Sampling != "unconfigured" && s.captureFrom > s.currentTime().UnixMilli() {
+		h.ResumeAt = s.captureFrom
+		h.Sampling = "waiting"
+	}
 	if h.PollMS == 0 {
 		h.PollMS = defaultPollInterval.Milliseconds()
 	}

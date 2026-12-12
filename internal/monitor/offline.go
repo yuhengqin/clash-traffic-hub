@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"traffic-monitor/internal/storage"
 )
 
 // 离线命令永远不会启动控制器采集、托盘、HTTP 监听或上传。
@@ -100,7 +102,10 @@ func prepareRestoredDatabase(ctx context.Context, path string) error {
 		return err
 	}
 	defer tx.Rollback()
-	// 保留原始上报代次和去重收据，改变非保密实例标识，使两侧重新绑定并重放仍保留的分钟。
+	// 保留历史上报代次和去重收据。新采集使用独立代次，允许校正过的时钟再次经过同一原始分钟。
+	if err := storage.FreezeUploads(ctx, tx); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE app_settings SET value=lower(hex(randomblob(16))) WHERE key='hub_instance_id';
  DELETE FROM app_settings WHERE key GLOB 'upload_hub_id:*';
  UPDATE app_settings SET value='0' WHERE key IN ('auto_switch_enabled','auto_restore_enabled');
@@ -123,7 +128,12 @@ func loadCaptureFloor(db *sql.DB, now time.Time) (int64, error) {
 		return 0, err
 	}
 	if value == "pending" {
-		at := now.Truncate(time.Minute).Add(time.Minute).UnixMilli()
+		var last int64
+		if err := db.QueryRow("SELECT COALESCE(MAX(last_minute),0) FROM upload_epochs").Scan(&last); err != nil {
+			return 0, err
+		}
+		// 不能直接改写备份那一分钟的本地累计行。
+		at := max(now.Truncate(time.Minute).UnixMilli(), last) + minuteMS
 		_, err := db.Exec("UPDATE app_settings SET value=? WHERE key='restored_capture_from'", strconv.FormatInt(at, 10))
 		return at, err
 	}

@@ -59,7 +59,7 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 
 ## 修改与交付
 
-- 在测试目录使用内置 `verify-backup` 和 `restore-backup` 做离线验收。恢复只写新目录，保留上传代次和收据，重置中心标识、上游绑定与待执行的节点恢复任务。备份过程的 SQLite 复制与维护串行，采集不等待维护锁。禁止将副本、测试数据库或凭据提交至仓库。
+- 在测试目录使用内置 `verify-backup` 和 `restore-backup` 做离线验收。恢复只写新目录，按设备和发送版本保留历史代次（`internal/storage/upload_epochs.go`）及去重收据，新采集另用新代次，重置中心标识、上游绑定与待执行的节点恢复任务。备份过程的 SQLite 复制与维护串行，采集不等待维护锁。禁止将副本、测试数据库或凭据提交至仓库。
 - 改动聚焦当前任务，复用现有包和响应模式。看板保持紧凑，优先用 HTML 和 CSS 解决布局问题。未经明确要求不引入额外生产依赖或更换前端构建工具。
 - 用户可见行为变化时同步更新 README。改动容器配置时一并核对 `.env.example`、`docker-compose.yml`、`Dockerfile` 和 Docker 指南。按用户可见结果组织提交，排除无关改动、凭据、数据库和真实流量记录。
 - 发布流程见 [build.yml](./.github/workflows/build.yml) 和 [release.yml](./.github/workflows/release.yml)。发布前同步更新 [看板页脚](./web/index.html) 和 [TestDashboardEntryPoint](./internal/monitor/dashboard_test.go) 中的版本号，确保两处都与带 `v` 前缀的 Git 标签一致。重新构建看板后运行 Go 测试。部署状态以目标实例为准，个人地址、凭据和机器快照不写入仓库。

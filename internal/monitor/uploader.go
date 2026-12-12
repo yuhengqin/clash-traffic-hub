@@ -281,6 +281,7 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 	defer rows.Close()
 
 	batchMax := cursor
+	var through int64
 	for rows.Next() {
 		if len(batch.Buckets) == replication.BatchSize {
 			batch.More = true
@@ -288,10 +289,26 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 		}
 		var b replication.Bucket
 		var kind int
+		var version int64
 		if err := rows.Scan(&b.BucketStart, &b.BucketEnd, &b.SourceIP, &b.Host, &b.DestinationIP, &b.Process,
-			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax, &kind); err != nil {
+			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &version, &kind); err != nil {
 			return replication.Batch{}, 0, err
 		}
+		// 以实际读到的首行选代次，不能用游标加一推测，保留期可能已清除中间版本。
+		if len(batch.Buckets) == 0 {
+			var historical string
+			err := tx.QueryRowContext(ctx, "SELECT through_ver,epoch FROM upload_epochs WHERE device_id=? AND through_ver>=? ORDER BY through_ver LIMIT 1", device, version).Scan(&through, &historical)
+			if err == nil {
+				batch.Epoch = historical
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return replication.Batch{}, 0, err
+			}
+		}
+		if through > 0 && version > through {
+			batch.More = true
+			break
+		}
+		batchMax = version
 		b.ObservedOnly = kind != 0
 		if kind == 2 {
 			b.Meter, err = readMeter(ctx, tx, device, batchMax)
