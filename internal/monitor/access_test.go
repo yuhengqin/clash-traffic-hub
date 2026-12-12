@@ -82,8 +82,8 @@ func TestHubAccessRequiresRoleDeviceAndTLS(t *testing.T) {
 		t.Fatal("unexpected device")
 	}
 	a.cfg.uploadToken = view
-	if err := a.syncOnce(ctx); err == nil {
-		t.Fatal("read-only credentials accepted")
+	if err := a.syncOnce(ctx); err == nil || !strings.Contains(err.Error(), "设备凭据") {
+		t.Fatal("read-only credentials accepted or not diagnosed")
 	}
 }
 func TestAccessConfigFailsClosed(t *testing.T) {
@@ -96,6 +96,12 @@ func TestAccessConfigFailsClosed(t *testing.T) {
 	t.Setenv("TRAFFIC_MONITOR_UPLOAD_TOKEN_FILE", f)
 	if cfg.loadAccessSettings() == nil {
 		t.Fatal("insecure URL accepted")
+	}
+	for _, url := range []string{"https://hub.test/api", "https://hub.test/?", "https://hub.test/#"} {
+		cfg.UploadURL = url
+		if cfg.loadAccessSettings() == nil {
+			t.Fatal("not a root", url)
+		}
 	}
 	cfg.UploadURL = "https://hub.test"
 	mustOK(t, cfg.loadAccessSettings())
@@ -112,6 +118,27 @@ func TestAccessConfigFailsClosed(t *testing.T) {
 		mustOK(t, os.WriteFile(f, []byte(invalid), 0600))
 		if _, err := loadAccess(f); err == nil {
 			t.Fatal("bad file accepted")
+		}
+	}
+}
+
+func TestRejectDuplicateAuthorizationFields(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "access.json")
+	view := strings.Repeat("a", 64)
+	agent := strings.Repeat("b", 64)
+	for _, s := range []string{
+		`{"viewerSHA256":"%s","agentsSHA256":{"a":"%s"},"agentsSHA256":{}}`,
+		`{"viewerSHA256":"%s","agentsSHA256":{"a":"%s","a":"%s"}}`,
+		`{"ViewerSHA256":"%s","agentsSHA256":{"a":"%s"}}`,
+		`{"viewerSHA256":"%s","viewerSHA256":"%s","agentsSHA256":{}}`,
+	} {
+		args := []any{view, agent}
+		if strings.Count(s, "%s") == 3 {
+			args = append(args, strings.Repeat("d", 64))
+		}
+		mustOK(t, os.WriteFile(file, []byte(fmt.Sprintf(s, args...)), 0600))
+		if _, err := loadAccess(file); err == nil {
+			t.Fatal("ambiguous authorization accepted")
 		}
 	}
 }
