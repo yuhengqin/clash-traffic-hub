@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"traffic-monitor/internal/replication"
 	"traffic-monitor/internal/storage"
 )
 
@@ -21,15 +22,24 @@ import (
 var collectorShutdownTimeout = 5 * time.Second
 
 type service struct {
+	controlMu            sync.Mutex // 串行化控制器切换、配置写入与已完成采样的应用。
+	controllerGeneration uint64
+	windowStart          int64
+	watch                replication.Watch
+	sampled              chan struct{}
+	watching             bool // 仅上传协程访问
+	remoteInstance       string
+
 	deviceID               string
 	hubMode                bool
 	uploadURL              string
 	uploadInterval         time.Duration
 	uploadClient           *http.Client
-	clockOffsetMS          int64        // owned by the uploader
-	lastLoggedShiftMS      int64        // owned by the uploader
-	trafficMu              sync.RWMutex // protects buffer-to-database transfers and summary reads
-	syncVer                int64        // protected by trafficMu
+	clockOffsetMS          int64                         // owned by the uploader
+	lastLoggedShiftMS      int64                         // owned by the uploader
+	pendingDays            map[string]map[int64]struct{} // 仅在 trafficMu 内修改，重启时通过分钟表补建。
+	trafficMu              sync.RWMutex                  // protects buffer-to-database transfers and summary reads
+	syncVer                int64                         // protected by trafficMu
 	db                     *sql.DB
 	client                 *http.Client
 	now                    func() time.Time
@@ -48,7 +58,7 @@ type service struct {
 	lastVacuum             time.Time
 	lastCheckpoint         time.Time
 	lastSummaryBuild       time.Time
-	aggregateBuffer        map[string]*aggregatedEntry
+	aggregateBuffer        map[bucketKey]*aggregatedEntry
 	hostMinuteWindows      map[string]*hostTrafficWindow
 	aggregateRetentionDays int
 }
@@ -71,9 +81,9 @@ type application struct {
 	shutdownErr   error
 }
 
-var webAssets fs.ReadFileFS
+var webAssets fs.FS
 
-func Run(assets fs.ReadFileFS, deviceID, uploadURL string) {
+func Run(assets fs.FS, deviceID, uploadURL string) {
 	webAssets = assets
 	defaultDeviceID, defaultUploadURL = deviceID, uploadURL
 	if err := runPlatform(); err != nil {
@@ -131,6 +141,7 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 
 	svc := &service{
 		deviceID:               cfg.DeviceID,
+		sampled:                make(chan struct{}, 1),
 		hubMode:                cfg.HubMode,
 		uploadURL:              cfg.UploadURL,
 		uploadInterval:         cfg.UploadInterval,
@@ -144,8 +155,8 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		filterDirectTraffic:    loadFilterDirectTraffic(db),
 		aggregateRetentionDays: loadRetentionDays(db),
 		lastConnections:        make(map[string]connection),
-		lastVacuum:             time.Time{},
-		aggregateBuffer:        make(map[string]*aggregatedEntry),
+		lastVacuum:             time.Now(),
+		aggregateBuffer:        make(map[bucketKey]*aggregatedEntry),
 		hostMinuteWindows:      make(map[string]*hostTrafficWindow),
 	}
 
@@ -154,6 +165,7 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	app.server = &http.Server{
 		Handler:           svc.routes(),
 		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return app.ctx },
 	}
 	app.ctx, app.cancel = context.WithCancel(context.Background())
 

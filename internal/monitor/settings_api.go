@@ -3,17 +3,77 @@ package monitor
 import (
 	"encoding/json"
 	"errors"
-	"net"
+	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 )
+
+func validControllerURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
+}
+
+func (s *service) handleDashboardSettings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodGet {
+		s.mu.Lock()
+		snapshot := map[string]any{
+			"mihomo": s.mihomoSettings, "domainGroupingEnabled": s.domainGroupingEnabled,
+			"filterDirectTraffic": s.filterDirectTraffic, "retentionDays": s.aggregateRetentionDays,
+		}
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, snapshot)
+		return
+	}
+	if r.Method != http.MethodPut {
+		writeMethodNotAllowed(w)
+		return
+	}
+	var input struct {
+		Mihomo struct {
+			URL    *string `json:"url"`
+			Secret *string `json:"secret"`
+		} `json:"mihomo"`
+		Grouping  *bool `json:"domainGroupingEnabled"`
+		Direct    *bool `json:"filterDirectTraffic"`
+		Retention int   `json:"retentionDays"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	if decoder.Decode(&input) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
+		input.Mihomo.URL == nil || input.Mihomo.Secret == nil || input.Grouping == nil || input.Direct == nil ||
+		input.Retention < 1 || input.Retention > 365 {
+		writeError(w, 400, errors.New("请检查设置是否完整，保留天数应为 1 至 365 天"))
+		return
+	}
+	settings := normalizeMihomoSettings(mihomoSettings{URL: *input.Mihomo.URL, Secret: *input.Mihomo.Secret})
+	if !validControllerURL(settings.URL) && !(s.hubMode && settings.URL == "" && settings.Secret == "") {
+		writeError(w, 400, errors.New("请填写有效的 HTTP 或 HTTPS 控制器地址，未配置控制器时请将密钥留空"))
+		return
+	}
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+	if err := storeSettings(s.db, &settings, map[string]string{
+		"domain_grouping_enabled":  strconv.FormatBool(*input.Grouping),
+		"filter_direct_traffic":    strconv.FormatBool(*input.Direct),
+		"aggregate_retention_days": strconv.Itoa(input.Retention),
+	}); err != nil {
+		writeError(w, 500, errors.New("无法写入本地设置，本次修改未生效"))
+		return
+	}
+	s.mu.Lock()
+	s.setMihomoSettingsLocked(settings)
+	s.domainGroupingEnabled, s.filterDirectTraffic, s.aggregateRetentionDays = *input.Grouping, *input.Direct, input.Retention
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"ok": true, "url": settings.URL})
+}
 
 func (s *service) handleMihomoSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		settings := s.currentMihomoSettings()
-		remoteHost, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if s.hubMode && !net.ParseIP(remoteHost).IsLoopback() {
+		if local, _ := s.requestAccess(r); s.hubMode && !local {
 			settings.Secret = ""
 		}
 		writeJSON(w, http.StatusOK, settings)
@@ -25,7 +85,7 @@ func (s *service) handleMihomoSettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		payload = normalizeMihomoSettings(payload)
-		if payload.URL == "" {
+		if !validControllerURL(payload.URL) {
 			writeError(w, http.StatusBadRequest, errors.New("mihomo url is required"))
 			return
 		}
@@ -154,6 +214,19 @@ func (s *service) handleAutoSwitchSettings(w http.ResponseWriter, r *http.Reques
 		if err := validateAutoSwitchSettings(payload); err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
+		}
+		s.controlMu.Lock()
+		defer s.controlMu.Unlock()
+		if len(payload.GroupTargets) == 0 {
+			var hasTargets bool
+			if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM auto_switch_group_targets)").Scan(&hasTargets); err != nil {
+				writeError(w, 500, err)
+				return
+			}
+			if hasTargets {
+				writeError(w, 400, errors.New("策略组列表为空，已保留原配置。请刷新策略组后再保存。"))
+				return
+			}
 		}
 		if err := saveAutoSwitchSettings(s.db, payload); err != nil {
 			writeError(w, http.StatusInternalServerError, err)

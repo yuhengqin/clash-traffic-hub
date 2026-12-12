@@ -952,8 +952,8 @@ func TestTraySupervisorQuitShutsDownApplication(t *testing.T) {
 
 	// Buffer an aggregate that only a graceful shutdown flush will persist.
 	bucketStart := (time.Now().UnixMilli() / 60000) * 60000
-	h.app.svc.mu.Lock()
-	h.app.svc.aggregateBuffer["qa-flush"] = &aggregatedEntry{
+	h.app.svc.trafficMu.Lock()
+	h.app.svc.aggregateBuffer[bucketKey{}] = &aggregatedEntry{
 		BucketStart: bucketStart,
 		BucketEnd:   bucketStart + 60000,
 		SourceIP:    "192.168.1.2",
@@ -966,7 +966,7 @@ func TestTraySupervisorQuitShutsDownApplication(t *testing.T) {
 		Download:    14,
 		Count:       1,
 	}
-	h.app.svc.mu.Unlock()
+	h.app.svc.trafficMu.Unlock()
 
 	h.quitCh <- struct{}{}
 

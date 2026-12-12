@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"traffic-monitor/internal/replication"
 )
 
 func TestHubConfigEnvironment(t *testing.T) {
@@ -32,12 +34,12 @@ func TestHubConfigEnvironment(t *testing.T) {
 	t.Setenv("TRAFFIC_MONITOR_HUB_MODE", "1")
 	t.Setenv("TRAFFIC_MONITOR_UPLOAD_INTERVAL", "invalid")
 	cfg, err = loadConfig()
-	if err != nil || cfg.DeviceID != "local" || !cfg.HubMode || cfg.UploadInterval != time.Minute {
+	if err != nil || cfg.DeviceID != "local" || !cfg.HubMode || cfg.UploadInterval != 2*time.Minute {
 		t.Fatalf("unexpected defaults: %+v (%v)", cfg, err)
 	}
 }
 
-func TestMigrationV1ToV2PreservesData(t *testing.T) {
+func TestMigrationV1ToV3PreservesData(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "traffic.db")
 	db, err := sql.Open("sqlite3", path)
 	if err != nil {
@@ -73,7 +75,7 @@ func TestMigrationV1ToV2PreservesData(t *testing.T) {
 			t.Fatal(err)
 		}
 		var version int
-		if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+		if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
 			t.Fatalf("version=%d err=%v", version, err)
 		}
 		var id, versionOfRow, updated, total int64
@@ -117,8 +119,8 @@ func newSyncTestService(t *testing.T, device string, hub bool, at time.Time) *se
 	return s
 }
 
-func syncTestBucket(start, upload int64) syncBucket {
-	return syncBucket{BucketStart: start, BucketEnd: start + minuteMS, SourceIP: "192.168.0.10",
+func syncTestBucket(start, upload int64) replication.Bucket {
+	return replication.Bucket{BucketStart: start, BucketEnd: start + minuteMS, SourceIP: "192.168.0.10",
 		Host: "example.com", DestinationIP: "1.1.1.1", Process: "curl", Outbound: "proxy",
 		Upload: upload, Download: upload * 2, Count: 2}
 }
@@ -158,9 +160,9 @@ func TestIngestBucketsIdempotentAndMonotonic(t *testing.T) {
 		if upload == 1 {
 			bucket.RuleGroup, bucket.Count = "unknown", 0
 		}
-		payload := ingestPayload{DeviceID: "mac", Buckets: []syncBucket{bucket}}
+		payload := replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{bucket}}
 		rec := syncTestRequest(t, handler, "POST", "/api/ingest/buckets", payload)
-		if got := readSyncResponse[ingestResult](t, rec); !got.OK || got.Accepted != 1 {
+		if got := readSyncResponse[replication.Ack](t, rec); !got.OK || got.Accepted != 1 {
 			t.Fatalf("ingest: %+v", got)
 		}
 	}
@@ -174,13 +176,13 @@ func TestIngestBucketsIdempotentAndMonotonic(t *testing.T) {
 		t.Fatalf("got %d %d %d %d %q %q", count, upload, download, connections, group, chains)
 	}
 	for _, id := range []string{"", "all", "mac!"} {
-		if rec := syncTestRequest(t, handler, "POST", "/api/ingest/buckets", ingestPayload{DeviceID: id}); rec.Code != 400 {
+		if rec := syncTestRequest(t, handler, "POST", "/api/ingest/buckets", replication.Batch{DeviceID: id}); rec.Code != 400 {
 			t.Fatalf("invalid device %q accepted: %d", id, rec.Code)
 		}
 	}
 	bucket.BucketEnd++
-	if rec := syncTestRequest(t, handler, "POST", "/api/ingest/buckets", ingestPayload{
-		DeviceID: "invalid-batch", Buckets: []syncBucket{syncTestBucket(now.UnixMilli(), 1), bucket},
+	if rec := syncTestRequest(t, handler, "POST", "/api/ingest/buckets", replication.Batch{
+		DeviceID: "invalid-batch", Buckets: []replication.Bucket{syncTestBucket(now.UnixMilli(), 1), bucket},
 	}); rec.Code != 400 {
 		t.Fatalf("invalid bucket accepted: %d", rec.Code)
 	}
@@ -238,8 +240,8 @@ func TestAgentOfflineBufferAndReconnectCatchup(t *testing.T) {
 	}
 	var count int
 	var maxVersion int64
-	if err := agent.db.QueryRow(`SELECT COUNT(*), MAX(sync_ver) FROM traffic_aggregated WHERE device_id = 'mac'`).Scan(&count, &maxVersion); err != nil || count != 501 {
-		t.Fatalf("completed local buckets: %d (%v)", count, err)
+	if err := agent.db.QueryRow(`SELECT COUNT(*), MAX(sync_ver) FROM traffic_aggregated WHERE device_id = 'mac'`).Scan(&count, &maxVersion); err != nil || count != 502 {
+		t.Fatalf("all local buckets: %d (%v)", count, err)
 	}
 
 	hub := newSyncTestService(t, "lenovo", true, now)
@@ -254,7 +256,7 @@ func TestAgentOfflineBufferAndReconnectCatchup(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			var payload ingestPayload
+			var payload replication.Batch
 			if err := json.Unmarshal(body, &payload); err != nil {
 				t.Error(err)
 				w.WriteHeader(http.StatusBadRequest)
@@ -275,14 +277,14 @@ func TestAgentOfflineBufferAndReconnectCatchup(t *testing.T) {
 	batchesMu.Lock()
 	gotBatches := fmt.Sprint(batches)
 	batchesMu.Unlock()
-	if gotBatches != "[500 1 0]" {
+	if gotBatches != "[500 2 0]" {
 		t.Fatalf("batch counts = %s", gotBatches)
 	}
 	if got, err := agent.loadUploadCursor(ctx); err != nil || got != maxVersion {
 		t.Fatalf("synced cursor %d, want %d (%v)", got, maxVersion, err)
 	}
 	var total int64
-	if err := hub.db.QueryRow(`SELECT SUM(upload + download) FROM traffic_aggregated WHERE device_id = 'mac'`).Scan(&total); err != nil || total != 1503 {
+	if err := hub.db.QueryRow(`SELECT SUM(upload + download) FROM traffic_aggregated WHERE device_id = 'mac'`).Scan(&total); err != nil || total != 1506 {
 		t.Fatalf("hub total %d (%v)", total, err)
 	}
 }
@@ -328,8 +330,8 @@ func TestLateHistoricalIngestRebuildsSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, upload := range []int64{10, 20} {
-		readSyncResponse[ingestResult](t, syncTestRequest(t, handler, "POST", "/api/ingest/buckets",
-			ingestPayload{DeviceID: "mac", Buckets: []syncBucket{syncTestBucket(start, upload)}}))
+		readSyncResponse[replication.Ack](t, syncTestRequest(t, handler, "POST", "/api/ingest/buckets",
+			replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{syncTestBucket(start, upload)}}))
 	}
 	for device, want := range map[string]int64{"mac": 20, "all": 22, "lenovo": 2} {
 		path := fmt.Sprintf("/api/traffic/aggregate?summary=1&dimension=sourceIP&device=%s&start=%d&end=%d", device, start, start+minuteMS)
@@ -350,8 +352,8 @@ func TestMultiDeviceQueryFilteringAndDevicesAPI(t *testing.T) {
 	}}, start); err != nil {
 		t.Fatal(err)
 	}
-	readSyncResponse[ingestResult](t, syncTestRequest(t, handler, "POST", "/api/ingest/buckets",
-		ingestPayload{DeviceID: "mac", DisplayName: "Mac", Buckets: []syncBucket{syncTestBucket(start, 10)}}))
+	readSyncResponse[replication.Ack](t, syncTestRequest(t, handler, "POST", "/api/ingest/buckets",
+		replication.Batch{DeviceID: "mac", DisplayName: "Mac", Buckets: []replication.Bucket{syncTestBucket(start, 10)}}))
 	devices := readSyncResponse[devicesResponse](t, syncTestRequest(t, handler, "GET", "/api/devices", nil))
 	if !devices.HubMode || devices.LocalDeviceID != "lenovo" || len(devices.Devices) != 2 ||
 		!devices.Devices[0].IsLocal || devices.Devices[0].LastSeenAt != start ||
@@ -394,8 +396,8 @@ func TestLateIngestPreservesRetainedSummary(t *testing.T) {
 	start := now.Add(-45 * 24 * time.Hour).UnixMilli()
 	handler := hub.routes()
 	for i := 0; i < 2; i++ {
-		readSyncResponse[ingestResult](t, syncTestRequest(t, handler, "POST", "/api/ingest/buckets",
-			ingestPayload{DeviceID: "mac", Buckets: []syncBucket{syncTestBucket(start+int64(i)*minuteMS, 10)}}))
+		readSyncResponse[replication.Ack](t, syncTestRequest(t, handler, "POST", "/api/ingest/buckets",
+			replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{syncTestBucket(start+int64(i)*minuteMS, 10)}}))
 		if i == 0 {
 			if err := hub.cleanupOldLogs(now.UnixMilli()); err != nil {
 				t.Fatal(err)
@@ -479,8 +481,8 @@ func TestHubBuildsDailySummaryWithoutMihomo(t *testing.T) {
 	now := time.Now().UTC().Truncate(24 * time.Hour).Add(-time.Minute)
 	hub := newSyncTestService(t, "lenovo", true, now)
 	bucket := syncTestBucket(now.UnixMilli(), 10)
-	readSyncResponse[ingestResult](t, syncTestRequest(t, hub.routes(), "POST", "/api/ingest/buckets",
-		ingestPayload{DeviceID: "mac", Buckets: []syncBucket{bucket}}))
+	readSyncResponse[replication.Ack](t, syncTestRequest(t, hub.routes(), "POST", "/api/ingest/buckets",
+		replication.Batch{DeviceID: "mac", Buckets: []replication.Bucket{bucket}}))
 	hub.now = func() time.Time { return now.Add(time.Minute) }
 	hub.collectOnce(context.Background())
 	var upload int64
@@ -509,8 +511,12 @@ func TestHubModeLANSecurity(t *testing.T) {
 		{"POST", "/api/ingest/buckets", `{"deviceId":"mac","buckets":[]}`, 200},
 		{"GET", "/api/traffic/aggregate?dimension=sourceIP&start=1&end=2", "", 200},
 		{"GET", "/api/settings/mihomo", "", 200},
-		{"PUT", "/api/settings/domain-grouping", `{"enabled":true}`, 200},
-		{"PUT", "/api/settings/retention", `{"days":30}`, 200},
+		{"PUT", "/api/settings/domain-grouping", `{"enabled":true}`, 403},
+		{"PUT", "/api/settings/retention", `{"days":30}`, 403},
+		{"GET", "/api/settings", "", 403},
+		{"PUT", "/api/settings", "", 403},
+		{"GET", "/api/auto-switch/groups", "", 403},
+		{"GET", "/api/auto-switch/events", "", 403},
 		{"PUT", "/api/settings/mihomo", "", 403},
 		{"PUT", "/api/settings/direct-traffic-filter", "", 403},
 		{"PUT", "/api/auto-switch/settings", "", 403},
@@ -522,6 +528,9 @@ func TestHubModeLANSecurity(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		if rec.Code != tc.want {
 			t.Errorf("%s %s: got %d, want %d (%s)", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+		if tc.path == "/api/devices" && readSyncResponse[devicesResponse](t, rec).LocalControls {
+			t.Fatal("LAN clients must not see local controls")
 		}
 		if tc.method == "GET" && tc.path == "/api/settings/mihomo" && rec.Code == 200 {
 			if got := readSyncResponse[mihomoSettings](t, rec); got.Secret != "" || got.URL == "" {
@@ -594,7 +603,7 @@ func TestDashboardCalendarTotalsAndDeviceIdentity(t *testing.T) {
 	hub := newSyncTestService(t, "lenovo", true, day.Add(72*time.Hour))
 	h := hub.routes()
 	for _, id := range []string{"mac", "windows"} {
-		buckets := []syncBucket{}
+		buckets := []replication.Bucket{}
 		for _, v := range []struct{ minute, upload int64 }{{-1, 100}, {0, 1}, {479, 2}, {480, 4}, {1439, 8}, {1440, 200}} {
 			b := syncTestBucket(start+v.minute*minuteMS, v.upload)
 			b.SourceIP = "127.0.0.1"
@@ -604,7 +613,7 @@ func TestDashboardCalendarTotalsAndDeviceIdentity(t *testing.T) {
 			}
 			buckets = append(buckets, b)
 		}
-		readSyncResponse[ingestResult](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", ingestPayload{DeviceID: id, Buckets: buckets}))
+		readSyncResponse[replication.Ack](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", replication.Batch{DeviceID: id, Buckets: buckets}))
 	}
 	if err := hub.addToAggregateBuffer([]trafficLog{{Host: "example.com", SourceIP: "127.0.0.1", DestinationIP: "1.1.1.1", Process: "curl", Outbound: "proxy", RuleGroup: "match", Upload: 5, Download: 10}}, start); err != nil {
 		t.Fatal(err)
@@ -672,13 +681,13 @@ func TestDashboardSummaryEdgesAndFilteredTrend(t *testing.T) {
 	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC).UnixMilli()
 	s := newSyncTestService(t, "lenovo", true, time.UnixMilli(start+6*summaryBucketSize))
 	h := s.routes()
-	buckets := []syncBucket{}
+	buckets := []replication.Bucket{}
 	for i := int64(-1); i <= 7; i++ {
 		b := syncTestBucket(start+i*summaryBucketSize/2, 1)
 		b.Host = "a.example.com"
 		buckets = append(buckets, b)
 	}
-	readSyncResponse[ingestResult](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", ingestPayload{DeviceID: "mac", Buckets: buckets}))
+	readSyncResponse[replication.Ack](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", replication.Batch{DeviceID: "mac", Buckets: buckets}))
 	if err := s.updateDomainGroupingEnabled(true); err != nil {
 		t.Fatal(err)
 	}
@@ -707,8 +716,8 @@ func TestDashboardDoesNotInventMinutesForExpiredTraffic(t *testing.T) {
 	day := time.Date(2026, 11, 7, 0, 0, 0, 0, time.UTC).UnixMilli()
 	s := newSyncTestService(t, "lenovo", true, time.UnixMilli(day+40*summaryBucketSize))
 	h := s.routes()
-	readSyncResponse[ingestResult](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", ingestPayload{
-		DeviceID: "mac", Buckets: []syncBucket{syncTestBucket(day, 13), syncTestBucket(day+minuteMS, 3)},
+	readSyncResponse[replication.Ack](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", replication.Batch{
+		DeviceID: "mac", Buckets: []replication.Bucket{syncTestBucket(day, 13), syncTestBucket(day+minuteMS, 3)},
 	}))
 	if _, err := s.db.Exec(`DELETE FROM traffic_aggregated WHERE device_id='mac' AND bucket_start=?`, day); err != nil {
 		t.Fatal(err)

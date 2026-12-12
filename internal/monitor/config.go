@@ -1,21 +1,27 @@
 package monitor
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"time"
+
+	"traffic-monitor/internal/replication"
 )
 
 const (
+	minuteMS               = int64(time.Minute / time.Millisecond)
+	defaultUploadInterval  = 2 * time.Minute
+	uploadCursorKey        = "upload_last_synced_ver"
 	productName            = "Clash Traffic Hub"
 	defaultListenAddr      = "127.0.0.1:18080"
-	defaultPollInterval    = 5 * time.Second
+	defaultPollInterval    = 15 * time.Second
 	aggregateFlushInterval = 10 * time.Minute
 	summaryBucketSize      = int64(24 * time.Hour / time.Millisecond)
 	summaryBuildInterval   = 10 * time.Minute
 	defaultRetentionDays   = 30
 	// Keep the WAL file bounded between hourly TRUNCATE checkpoints; with high
-	// write volume (5s polls, per-connection deltas) the WAL can otherwise grow
+	// write volume (per-connection deltas) the WAL can otherwise grow
 	// to hundreds of MB, which slows every read that must merge it.
 	walCheckpointInterval = 5 * time.Minute
 )
@@ -33,6 +39,7 @@ type config struct {
 	HubMode        bool
 	UploadURL      string
 	UploadInterval time.Duration
+	PollInterval   time.Duration
 }
 
 var (
@@ -45,12 +52,20 @@ func loadConfig() (config, error) {
 	if err != nil {
 		interval = defaultUploadInterval
 	}
+	poll := defaultPollInterval
+	if raw := strings.TrimSpace(os.Getenv("TRAFFIC_MONITOR_POLL_INTERVAL")); raw != "" {
+		poll, err = time.ParseDuration(raw)
+		if err != nil || poll < 5*time.Second || poll > time.Minute {
+			return config{}, errors.New("TRAFFIC_MONITOR_POLL_INTERVAL 必须在 5s 到 1m 之间")
+		}
+	}
 	hubMode := strings.TrimSpace(os.Getenv("TRAFFIC_MONITOR_HUB_MODE"))
 	cfg := config{
 		DeviceID:       localDeviceID(getenv("TRAFFIC_MONITOR_DEVICE_ID", defaultDeviceID)),
 		HubMode:        hubMode == "1" || strings.EqualFold(hubMode, "true"),
 		UploadURL:      strings.TrimRight(getenv("TRAFFIC_MONITOR_UPLOAD_URL", defaultUploadURL), "/"),
 		UploadInterval: clampUploadInterval(interval),
+		PollInterval:   poll,
 		ListenAddr:     getenv("TRAFFIC_MONITOR_LISTEN", defaultListenAddr),
 		MihomoURL:      strings.TrimRight(getenv("MIHOMO_URL", ""), "/"),
 		MihomoSecret:   getenv("MIHOMO_SECRET", ""),
@@ -71,4 +86,26 @@ func getenv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func localDeviceID(value string) string {
+	return defaultString(replication.NormalizeDeviceID(value), "local")
+}
+
+func normalizeDeviceQuery(value string) string {
+	return replication.NormalizeDeviceID(value)
+}
+
+func clampUploadInterval(interval time.Duration) time.Duration {
+	if interval < 10*time.Second {
+		return 10 * time.Second
+	}
+	return min(interval, replication.MaxWait)
+}
+
+func uploadIntervalOrDefault(interval time.Duration) time.Duration {
+	if interval == 0 {
+		return defaultUploadInterval
+	}
+	return clampUploadInterval(interval)
 }

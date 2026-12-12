@@ -37,9 +37,7 @@ type connectionDetail struct {
 	Count         int64    `json:"count"`
 }
 
-// normalizeHost returns the eTLD+1 of host, stripping subdomains.
-// Bare IPs and single-label names are returned unchanged.
-// This is the sole seam for a future Public Suffix List upgrade.
+// 对常见的多级后缀保留站点名。其余域名按最后两段分组。
 func normalizeHost(host string) string {
 	// Strip port if present (e.g. "example.com:443").
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -53,7 +51,13 @@ func normalizeHost(host string) string {
 	if len(parts) <= 2 {
 		return host
 	}
-	return parts[len(parts)-2] + "." + parts[len(parts)-1]
+	suffix := strings.Join(parts[len(parts)-2:], ".")
+	switch strings.ToLower(suffix) {
+	case "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "com.hk", "com.tw",
+		"co.uk", "org.uk", "ac.uk", "gov.uk", "co.jp", "ne.jp", "com.au", "net.au", "co.nz", "com.sg", "co.kr":
+		return parts[len(parts)-3] + "." + suffix
+	}
+	return suffix
 }
 
 func (s *service) queryAggregate(dimension string, start, end int64, raw bool, device ...string) ([]aggregatedData, error) {
@@ -144,6 +148,10 @@ func (s *service) queryProxyStats(dimension, parentLabel, host string, start, en
 func (s *service) queryByFilters(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) ([]aggregatedData, error) {
 	s.trafficMu.RLock()
 	defer s.trafficMu.RUnlock()
+	return s.queryByFiltersLocked(groupColumn, extraFilter, extraArgs, start, end, device...)
+}
+
+func (s *service) queryByFiltersLocked(groupColumn, extraFilter string, extraArgs []any, start, end int64, device ...string) ([]aggregatedData, error) {
 
 	merged := make(map[string]*aggregatedData)
 

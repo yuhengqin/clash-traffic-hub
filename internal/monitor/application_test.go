@@ -20,6 +20,7 @@ func TestLoadConfigDefaultsRetentionPolicy(t *testing.T) {
 		"MIHOMO_SECRET",
 		"TRAFFIC_MONITOR_DB",
 		"TRAFFIC_MONITOR_POLL_INTERVAL_MS",
+		"TRAFFIC_MONITOR_POLL_INTERVAL",
 		"TRAFFIC_MONITOR_RETENTION_DAYS",
 		"TRAFFIC_MONITOR_AGG_RETENTION_DAYS",
 		"TRAFFIC_MONITOR_ALLOWED_ORIGIN",
@@ -241,7 +242,7 @@ func TestApplicationShutdownSkipsFlushWhenCollectorStuck(t *testing.T) {
 	t.Cleanup(func() { collectorShutdownTimeout = previousTimeout })
 
 	bucketStart := (time.Now().UnixMilli() / 60000) * 60000
-	svc.aggregateBuffer["stuck"] = &aggregatedEntry{
+	svc.aggregateBuffer[bucketKey{}] = &aggregatedEntry{
 		BucketStart: bucketStart,
 		BucketEnd:   bucketStart + 60000,
 		SourceIP:    "192.168.1.2",

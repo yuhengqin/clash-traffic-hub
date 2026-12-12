@@ -23,7 +23,7 @@ docker compose ps
 - [配置示例](./.env.example) 默认启用 Hub 模式，在容器内监听 `:8080`。不要把容器内的监听地址改为 `127.0.0.1`，否则宿主机无法通过端口映射访问看板。
 - 通过主机名访问时，在 `.env` 中把 `TRAFFIC_MONITOR_LAN_HOST` 设成该名称，不含协议和端口。使用私网 IP 时可以留空。
 - 只接收 Agent 的数据时，保留空的 `MIHOMO_URL` 和 `MIHOMO_SECRET`。要让 Hub 同时采集流量，填写**容器内可访问**的控制器地址和密钥。例如同一 Docker 网络里的服务名为 `mihomo` 时，可使用 `http://mihomo:9090`。容器内的 `127.0.0.1` 指向容器自身。
-- 通过端口映射访问时，容器可能将请求识别为非本机访问，不能通过看板修改控制器设置。修改 `.env` 后运行 `docker compose up -d` 使其生效。移除变量不会清除数据库里保存的连接信息。
+- 通过端口映射访问时，容器可能将请求识别为非本机访问，此时看板隐藏本机控制项，仍能查看数据。修改 `.env` 后运行 `docker compose up -d` 使其生效。移除变量不会清除数据库里保存的连接信息。
 - 宿主机的 `./data` 挂载到容器的 `/data`。保留此目录和设备 ID，避免与其他实例共用同一个数据库。
 
 ## 使用 docker run
@@ -43,7 +43,7 @@ docker run -d --name traffic-monitor --restart unless-stopped \
 
 访问 `http://127.0.0.1:8080/health` 返回 `{"status":"ok"}` 表示看板服务可用。打开「数据来源」确认 Agent 已经上报。若首页返回 403，检查 `TRAFFIC_MONITOR_HUB_MODE=true`、访问地址与 `TRAFFIC_MONITOR_LAN_HOST` 是否匹配。
 
-使用 Compose 更新时，先备份本地配置与数据，再执行以下命令。
+更新前按[升级说明](./README.md#数据保留与升级)备份配置和完整数据目录。先更新 Hub，再更新各台 Agent。首次启动会迁移到 SQLite 版本 3。使用 Compose 更新时执行以下命令。
 
 ```bash
 git pull --ff-only

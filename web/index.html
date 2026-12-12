@@ -120,7 +120,6 @@
                   placeholder="http://127.0.0.1:9090"
                   inputmode="url"
                   autocomplete="off"
-                  required
                 />
               </label>
               <label class="settings-field">
@@ -147,16 +146,18 @@
                 </label>
               </label>
               <label class="settings-field">
-                <span>日志保留天数</span>
+                <span>流量明细保留天数</span>
                 <input
                   id="retentionDays"
                   type="number"
                   min="1"
                   max="365"
                   step="1"
+                  required
                   placeholder="默认 30 天"
                 />
               </label>
+              <div class="form-error" role="alert" id="settingsError"></div>
               <div class="settings-actions">
                 <button id="settingsSaveBtn" class="toolbar-action primary" type="submit">
                   保存并连接
@@ -204,6 +205,7 @@
 
           <div class="auto-switch-layout">
             <form id="autoSwitchForm" class="auto-switch-form">
+              <div class="form-error" role="alert" id="autoSwitchError"></div>
               <div class="auto-switch-grid">
                 <label class="settings-field switch-field auto-switch-card auto-switch-toggle-card">
                   <span>启用自动切换</span>
@@ -253,7 +255,7 @@
               </div>
 
               <div class="settings-actions">
-                <button id="autoSwitchSaveBtn" class="toolbar-action primary" type="submit">
+                <button id="autoSwitchSaveBtn" disabled class="toolbar-action primary" type="submit">
                   保存自动切换配置
                 </button>
                 <button id="autoSwitchCancelBtn" class="toolbar-action ghost" type="button">

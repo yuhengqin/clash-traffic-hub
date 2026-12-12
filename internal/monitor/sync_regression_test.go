@@ -1,0 +1,277 @@
+package monitor
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"traffic-monitor/internal/replication"
+)
+
+func mustOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCurrentMinuteAndRuleIdentity(t *testing.T) {
+	now := time.Now().Truncate(time.Minute).Add(15 * time.Second)
+	ctx := context.Background()
+	hub := newSyncTestService(t, "hub", true, now)
+	agent := newSyncTestService(t, "sample", false, now)
+	connectSyncTestAgent(t, agent, hub.routes())
+	for i := 1; i <= 2; i++ {
+		mustOK(t, agent.addToAggregateBuffer([]trafficLog{
+			{Host: "a.example", RuleGroup: "port:443", Upload: 10},
+			{Host: "a.example", RuleGroup: "port:8443", Upload: 20},
+		}, now.UnixMilli()))
+		for _, svc := range []*service{agent, hub} {
+			rows, err := svc.queryAggregate("rule", now.UnixMilli()-minuteMS, now.UnixMilli(), false)
+			mustOK(t, err)
+			if len(rows) != 2 || rows[0].Upload != int64(20*i) || rows[1].Upload != int64(10*i) {
+				t.Fatalf("%s cycle %d: %+v", svc.deviceID, i, rows)
+			}
+			if svc == agent {
+				mustOK(t, agent.syncOnce(ctx))
+			}
+		}
+	}
+}
+
+func TestClockChangePreservesBothMinutes(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	ctx := context.Background()
+	hub := newSyncTestService(t, "hub", true, now)
+	agent := newSyncTestService(t, "sample", false, now)
+	connectSyncTestAgent(t, agent, hub.routes())
+	for i, offset := range []int{31, 29} {
+		at := now.Add(time.Duration(i) * time.Minute)
+		agent.now = func() time.Time { return at }
+		hub.now = func() time.Time { return at.Add(time.Duration(offset) * time.Second) }
+		mustOK(t, agent.addToAggregateBuffer([]trafficLog{{Host: "a.example", Upload: int64(i+1) * 10}}, at.UnixMilli()-minuteMS))
+		mustOK(t, agent.syncOnce(ctx))
+	}
+	var count, upload, slots int
+	mustOK(t, hub.db.QueryRow("SELECT COUNT(*),SUM(upload),COUNT(DISTINCT bucket_start) FROM traffic_aggregated").Scan(&count, &upload, &slots))
+	if count != 2 || upload != 30 || slots != 1 {
+		t.Fatalf("rows %d bytes %d slots %d", count, upload, slots)
+	}
+}
+
+func TestRejectInvalidAcknowledgement(t *testing.T) {
+	now := time.Now()
+	ctx := context.Background()
+	for _, body := range []string{"{}", "<html>", `{"ok":false,"accepted":1}`, `{"ok":true,"accepted":0}`} {
+		agent := newSyncTestService(t, "sample", false, now)
+		hub := newSyncTestService(t, "hub", true, now)
+		handler := hub.routes()
+		connectSyncTestAgent(t, agent, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "GET" {
+				handler.ServeHTTP(w, r)
+				return
+			}
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			var bad map[string]any
+			if json.Unmarshal([]byte(body), &bad) == nil {
+				bad["hubId"] = payload["hubId"]
+				_ = json.NewEncoder(w).Encode(bad)
+			} else {
+				fmt.Fprint(w, body)
+			}
+		}))
+		mustOK(t, agent.addToAggregateBuffer([]trafficLog{{Host: "a.example", Upload: 1}}, now.UnixMilli()-minuteMS))
+		if agent.syncOnce(ctx) == nil {
+			t.Errorf("accepted %q", body)
+		}
+		cursor, err := agent.loadUploadCursor(ctx)
+		mustOK(t, err)
+		if cursor != 0 {
+			t.Errorf("advanced to %d", cursor)
+		}
+	}
+}
+
+func TestHubReplacementReplaysLocalMinutes(t *testing.T) {
+	now := time.Now()
+	a := newSyncTestService(t, "sample", false, now)
+	mustOK(t, a.addToAggregateBuffer([]trafficLog{{Host: "a.example", Upload: 1}}, now.UnixMilli()-minuteMS))
+	for i := 0; i < 2; i++ {
+		h := newSyncTestService(t, "hub", true, now)
+		connectSyncTestAgent(t, a, h.routes())
+		mustOK(t, a.syncOnce(context.Background()))
+		var n int
+		mustOK(t, h.db.QueryRow("SELECT COUNT(*) FROM traffic_aggregated").Scan(&n))
+		if n != 1 {
+			t.Fatalf("hub %d: %d rows", i, n)
+		}
+	}
+}
+
+func TestHeartbeatAndWatch(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	hub := newSyncTestService(t, "hub", true, now)
+	h := hub.routes()
+	list := func() deviceInfo {
+		return readSyncResponse[devicesResponse](t, syncTestRequest(t, h, "GET", "/api/devices", nil)).Devices[1]
+	}
+	_, err := hub.db.Exec("INSERT INTO devices(device_id) VALUES('mac')")
+	mustOK(t, err)
+	if list().Status != "waiting" {
+		t.Fatal("missing heartbeat must remain unknown")
+	}
+	first := now.UnixMilli()
+	beat := replication.Batch{DeviceID: "mac", HeartbeatMS: 120000, Buckets: []replication.Bucket{syncTestBucket(first, 10)}}
+	readSyncResponse[replication.Ack](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", beat))
+	now = now.Add(6 * time.Minute)
+	hub.now = func() time.Time { return now }
+	if list().Status != "offline" {
+		t.Fatal("heartbeat should have expired")
+	}
+	beat.Buckets = nil
+	beat.HeartbeatMS = 600000
+	readSyncResponse[replication.Ack](t, syncTestRequest(t, h, "POST", "/api/ingest/buckets", beat))
+	now = now.Add(10 * time.Minute)
+	if got := list(); got.Status != "online" || got.LastUploadAt != first || got.LastSeenAt != first+360000 {
+		t.Fatalf("heartbeat and upload times: %+v", got)
+	}
+	if hub.watch.Active(now) {
+		t.Fatal("device queries should not activate live mode")
+	}
+	readSyncResponse[devicesResponse](t, syncTestRequest(t, h, "GET", "/api/devices?live=1", nil))
+	if !hub.watch.Active(now) || hub.watch.Active(now.Add(replication.WatchLease)) {
+		t.Fatal("bad live lease")
+	}
+}
+
+func TestWakeIdleUploadAndCancel(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	hub := newSyncTestService(t, "hub", true, now)
+	a := newSyncTestService(t, "mac", false, now)
+	a.sampled = make(chan struct{}, 1)
+	handler := hub.routes()
+	waiting := make(chan struct{}, 1)
+	posted := make(chan struct{}, 4)
+	connectSyncTestAgent(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("waitMs") == "120000" {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+		}
+		handler.ServeHTTP(w, r)
+		if r.Method == "POST" {
+			select {
+			case posted <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); a.runUploader(ctx) }()
+	expect := func(ch <-chan struct{}, name string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timeout: %s", name)
+		}
+	}
+	defer func() { cancel(); expect(done, "stop uploader") }()
+	expect(posted, "startup heartbeat")
+	expect(waiting, "long poll")
+	mustOK(t, a.addToAggregateBuffer([]trafficLog{{Host: "test.example", Upload: 3}}, now.UnixMilli()))
+	a.sampled <- struct{}{}
+	if len(posted) != 0 {
+		t.Fatal("background upload before wake")
+	}
+	readSyncResponse[devicesResponse](t, syncTestRequest(t, handler, "GET", "/api/devices?live=1", nil))
+	expect(posted, "wake")
+	mustOK(t, a.addToAggregateBuffer([]trafficLog{{Host: "test.example", Upload: 4}}, now.UnixMilli()))
+	a.sampled <- struct{}{}
+	expect(posted, "live sample")
+	var count, total int
+	mustOK(t, hub.db.QueryRow("SELECT COUNT(*),SUM(upload) FROM traffic_aggregated").Scan(&count, &total))
+	if count != 1 || total != 7 {
+		t.Fatalf("rows=%d bytes=%d", count, total)
+	}
+}
+
+func TestFirstBindingWithPartialHubAndExactBatches(t *testing.T) {
+	now := time.Now().UTC().Truncate(24 * time.Hour)
+	h := newSyncTestService(t, "hub", true, now)
+	a := newSyncTestService(t, "mac", false, now)
+	ctx := context.Background()
+	mustOK(t, h.ingestBuckets(ctx, replication.Batch{DeviceID: "mac"}, now.UnixMilli()))
+	for day := 1; day <= 2; day++ {
+		logs := make([]trafficLog, replication.BatchSize)
+		for i := range logs {
+			logs[i] = trafficLog{Host: fmt.Sprintf("demo%d.example", i), Upload: 1}
+		}
+		mustOK(t, a.addToAggregateBuffer(logs, now.Add(-time.Duration(day)*24*time.Hour).UnixMilli()))
+		mustOK(t, a.flushAggregateBuffer())
+	}
+	_, err := a.db.Exec("INSERT INTO app_settings(key,value) VALUES ('upload_last_synced_ver:mac','1000')")
+	mustOK(t, err)
+	connectSyncTestAgent(t, a, h.routes())
+	mustOK(t, a.syncOnce(ctx))
+	var days, total int
+	mustOK(t, h.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(upload),0) FROM traffic_summary WHERE dimension='total'").Scan(&days, &total))
+	if days != 2 || total != 2*replication.BatchSize {
+		t.Fatalf("days=%d total=%d", days, total)
+	}
+}
+
+func TestUpgradeV2ReplaysAlignedAndMergedMinutes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v2.db")
+	db, err := sql.Open("sqlite3", path)
+	mustOK(t, err)
+	_, err = db.Exec(`PRAGMA user_version=2;
+    CREATE TABLE agent_bucket_times(device_id TEXT,agent_bucket_start INTEGER,bucket_start INTEGER,PRIMARY KEY(device_id,agent_bucket_start));
+    INSERT INTO agent_bucket_times VALUES('mac',60000,120000),('mac',120000,120000),('mac',180000,240000);
+    CREATE TABLE traffic_aggregated (
+        id INTEGER PRIMARY KEY, bucket_start INTEGER,bucket_end INTEGER,device_id TEXT,source_ip TEXT,
+        host TEXT,destination_ip TEXT,process TEXT,outbound TEXT,chains TEXT,rule_group TEXT,
+        upload INTEGER,download INTEGER,count INTEGER,sync_ver INTEGER,updated_at INTEGER
+    );
+    INSERT INTO traffic_aggregated VALUES
+        (1,120000,180000,'mac','ip','a','','app','proxy','[]','match',10,0,1,0,1),
+        (2,120000,180000,'mac','ip','b','','app','proxy','[]','match',20,0,1,0,2),
+        (3,240000,300000,'mac','ip','b','','app','proxy','[]','match',30,0,1,0,3);`)
+	mustOK(t, err)
+	mustOK(t, db.Close())
+	db, err = openDatabaseForDevice(path, "hub")
+	mustOK(t, err)
+	defer db.Close()
+	h := newTestServiceOnDB(db)
+	h.deviceID, h.hubMode = "hub", true
+	var buckets []replication.Bucket
+	for i, host := range []string{"a", "b", "b"} {
+		tick := int64(i+1) * minuteMS
+		buckets = append(buckets, replication.Bucket{BucketStart: tick, BucketEnd: tick + minuteMS, AgentBucketStart: tick, Host: host, SourceIP: "ip", Outbound: "proxy", Process: "app", RuleGroup: "match", Upload: int64(i+1) * 10, Count: 1})
+	}
+	mustOK(t, h.ingestBuckets(context.Background(), replication.Batch{DeviceID: "mac", Buckets: buckets}, time.Now().UnixMilli()))
+	var count, total int
+	mustOK(t, db.QueryRow("SELECT COUNT(*),SUM(upload) FROM traffic_aggregated").Scan(&count, &total))
+	if count != 3 || total != 60 {
+		t.Fatalf("%d rows, %d bytes", count, total)
+	}
+}
+
+func TestPollingLimits(t *testing.T) {
+	t.Setenv("TRAFFIC_MONITOR_UPLOAD_INTERVAL", "")
+	for raw, want := range map[string]time.Duration{"": 15 * time.Second, "1m": time.Minute, "5s": 5 * time.Second, "2s": 0, "2m": 0, "invalid": 0} {
+		t.Setenv("TRAFFIC_MONITOR_POLL_INTERVAL", raw)
+		cfg, err := loadConfig()
+		if (err != nil) != (want == 0) || (want != 0 && (cfg.PollInterval != want || cfg.UploadInterval != 2*time.Minute)) {
+			t.Fatalf("poll %q: %s %s %v", raw, cfg.PollInterval, cfg.UploadInterval, err)
+		}
+	}
+}

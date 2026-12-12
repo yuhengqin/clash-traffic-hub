@@ -58,6 +58,7 @@ select {
 
 .app-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
 }
 
@@ -294,6 +295,17 @@ select {
     rgba(255, 255, 255, 0.9);
   border-color: rgba(23, 196, 155, 0.18);
   font-weight: 700;
+}
+
+.form-error {
+  grid-column: 1 / -1;
+  font-size: 14px;
+  color: #a72d3b;
+  overflow-wrap: anywhere;
+}
+
+.form-error:empty {
+  display: none;
 }
 
 .status-banner.error {
@@ -828,6 +840,7 @@ select {
 
 .dashboard-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--dashboard-gap);
 }
 
@@ -985,6 +998,12 @@ body.summary-mode #range {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   height: clamp(330px, calc(100vh - 430px), 660px);
+}
+
+.trend-panel,
+.trend-chart-shell {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .trend-panel {
@@ -1901,6 +1920,32 @@ th {
   .trend-panel,
   .detail-panel {
     padding: 14px;
+  }
+
+  .brand,
+  .runtime-summary,
+  .device-status {
+    width: 100%;
+    min-width: 0;
+    justify-content: flex-start;
+  }
+
+  .device-item {
+    overflow-wrap: anywhere;
+  }
+
+  .dimension-tabs {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 4px;
+    padding: 4px;
+  }
+
+  .dimension-tab {
+    min-width: 0;
+    min-height: 40px;
+    padding: 8px 2px;
+    font-size: 14px;
   }
 
   .dimension-tabs,

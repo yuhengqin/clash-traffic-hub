@@ -12,7 +12,6 @@ import (
 )
 
 func Open(path, deviceID string) (*sql.DB, error) {
-
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -20,6 +19,17 @@ func Open(path, deviceID string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite3", path)
 	if err != nil {
 		return nil, err
+	}
+
+	// 在创建表、切换 WAL 或清理索引前拒绝未知版本。
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if version > 3 {
+		db.Close()
+		return nil, fmt.Errorf("数据库版本 %d 高于程序支持的版本 3", version)
 	}
 
 	schema := `
@@ -180,17 +190,17 @@ func backfillAggregatedLogsForDevice(db *sql.DB, deviceID string, beforeMS int64
 			       SUM(download) AS download, COUNT(*) AS count
 			FROM traffic_logs
 			WHERE timestamp >= (SELECT bucket_end FROM previous) AND timestamp < :before
-			GROUP BY (timestamp / 60000) * 60000, source_ip, host, destination_ip, process, outbound, chains
+			GROUP BY (timestamp / 60000) * 60000, source_ip, host, destination_ip, process, outbound, chains, rule_group
 		)
 		INSERT INTO traffic_aggregated
 		(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
 		 chains, rule_group, upload, download, count, sync_ver, updated_at)
 		SELECT :device, bucket_start, bucket_start + 60000, source_ip, host, destination_ip, process,
 		       outbound, chains, rule_group, upload, download, count, (SELECT sync_ver FROM previous) +
-		       ROW_NUMBER() OVER (ORDER BY bucket_start, source_ip, host, destination_ip, process, outbound, chains),
+		       ROW_NUMBER() OVER (ORDER BY bucket_start, source_ip, host, destination_ip, process, outbound, chains, rule_group),
 		       bucket_start + 60000
 		FROM entries WHERE true
-		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains)
+		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, agent_minute)
 		DO UPDATE SET upload = excluded.upload, download = excluded.download, count = excluded.count,
 		              sync_ver = excluded.sync_ver, updated_at = excluded.updated_at
 	`, sql.Named("device", deviceID), sql.Named("before", beforeMS), sql.Named("cursor_key", CursorKey(deviceID)))

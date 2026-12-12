@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,7 +9,7 @@ import (
 )
 
 func TestEmbeddedDashboardRefreshAndControls(t *testing.T) {
-	content, err := webAssets.ReadFile("web/index.html")
+	content, err := fs.ReadFile(webAssets, "web/index.html")
 	if err != nil {
 		t.Fatalf("read embedded index.html: %v", err)
 	}
@@ -24,7 +25,7 @@ func TestEmbeddedDashboardRefreshAndControls(t *testing.T) {
 		t.Fatalf("expected embedded index.html to preserve dashboard shell regions")
 	}
 
-	scriptContent, err := webAssets.ReadFile("web/app.js")
+	scriptContent, err := fs.ReadFile(webAssets, "web/app.js")
 	if err != nil {
 		t.Fatalf("read embedded app.js: %v", err)
 	}
@@ -54,6 +55,7 @@ func TestEmbeddedDashboardRefreshAndControls(t *testing.T) {
 	for _, marker := range []string{
 		"window.setInterval(refreshVisible, REFRESH_MS)", "document.hidden || state.pending",
 		"document.addEventListener(\"visibilitychange\"", "applyDeviceCatalog(catalog)",
+		"live: live ? 1 : undefined", "离线或休眠", "state.autoSwitch.groupsReady", "elements.settingsUrl.required = !state.hubMode",
 		"dimension: elements.dimension.value, label: focus", "utcOffset:", "state.pages[key]",
 	} {
 		if !strings.Contains(script, marker) {
@@ -88,7 +90,7 @@ func TestEmbeddedDashboardRefreshAndControls(t *testing.T) {
 			t.Fatalf("expected embedded index.html to contain %q", want)
 		}
 	}
-	if !strings.Contains(script, `sendJSON("/api/settings/mihomo", "PUT", mihomoPayload)`) {
+	if !strings.Contains(script, `sendJSON("/api/settings", "PUT", payload)`) {
 		t.Fatalf("expected embedded index.html to save mihomo settings through the settings API")
 	}
 	for _, want := range []string{
@@ -115,13 +117,13 @@ func TestEmbeddedDashboardRefreshAndControls(t *testing.T) {
 }
 
 func TestEmbeddedIndexIncludesDirectTrafficFilterToggle(t *testing.T) {
-	content, err := webAssets.ReadFile("web/index.html")
+	content, err := fs.ReadFile(webAssets, "web/index.html")
 	if err != nil {
 		t.Fatalf("read embedded index.html: %v", err)
 	}
 	html := string(content)
 
-	scriptContent, err := webAssets.ReadFile("web/app.js")
+	scriptContent, err := fs.ReadFile(webAssets, "web/app.js")
 	if err != nil {
 		t.Fatalf("read embedded app.js: %v", err)
 	}
@@ -139,8 +141,8 @@ func TestEmbeddedIndexIncludesDirectTrafficFilterToggle(t *testing.T) {
 	for _, want := range []string{
 		`filterDirectTraffic: document.getElementById("filterDirectTraffic")`,
 		`elements.filterDirectTraffic.checked = Boolean(state.filterDirectTraffic)`,
-		`fetchJSON("/api/settings/direct-traffic-filter")`,
-		`sendJSON("/api/settings/direct-traffic-filter", "PUT", directFilterPayload)`,
+		`fetchJSON("/api/settings")`,
+		`filterDirectTraffic: elements.filterDirectTraffic.checked`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("expected embedded app.js to contain %q", want)
@@ -149,7 +151,7 @@ func TestEmbeddedIndexIncludesDirectTrafficFilterToggle(t *testing.T) {
 }
 
 func TestEmbeddedIndexIncludesGithubAndLicenseFooter(t *testing.T) {
-	content, err := webAssets.ReadFile("web/index.html")
+	content, err := fs.ReadFile(webAssets, "web/index.html")
 	if err != nil {
 		t.Fatalf("read embedded index.html: %v", err)
 	}
@@ -191,19 +193,19 @@ func TestEmbeddedIndexIncludesGithubAndLicenseFooter(t *testing.T) {
 }
 
 func TestEmbeddedSummaryModeMarkers(t *testing.T) {
-	indexContent, err := webAssets.ReadFile("web/index.html")
+	indexContent, err := fs.ReadFile(webAssets, "web/index.html")
 	if err != nil {
 		t.Fatalf("read embedded index.html: %v", err)
 	}
 	html := string(indexContent)
 
-	scriptContent, err := webAssets.ReadFile("web/app.js")
+	scriptContent, err := fs.ReadFile(webAssets, "web/app.js")
 	if err != nil {
 		t.Fatalf("read embedded app.js: %v", err)
 	}
 	script := string(scriptContent)
 
-	styleContent, err := webAssets.ReadFile("web/styles.css")
+	styleContent, err := fs.ReadFile(webAssets, "web/styles.css")
 	if err != nil {
 		t.Fatalf("read embedded styles.css: %v", err)
 	}
@@ -251,7 +253,7 @@ func extractJSFunction(script, name string) string {
 }
 
 func TestEmbeddedTrendChartIncludesAxisAndTooltip(t *testing.T) {
-	indexContent, err := webAssets.ReadFile("web/index.html")
+	indexContent, err := fs.ReadFile(webAssets, "web/index.html")
 	if err != nil {
 		t.Fatalf("read embedded index.html: %v", err)
 	}
@@ -280,7 +282,7 @@ func TestEmbeddedTrendChartIncludesAxisAndTooltip(t *testing.T) {
 		t.Fatalf("expected embedded index.html to remove the trend axis caption")
 	}
 
-	scriptContent, err := webAssets.ReadFile("web/app.js")
+	scriptContent, err := fs.ReadFile(webAssets, "web/app.js")
 	if err != nil {
 		t.Fatalf("read embedded app.js: %v", err)
 	}
@@ -304,7 +306,7 @@ func TestEmbeddedTrendChartIncludesAxisAndTooltip(t *testing.T) {
 		}
 	}
 
-	styleContent, err := webAssets.ReadFile("web/styles.css")
+	styleContent, err := fs.ReadFile(webAssets, "web/styles.css")
 	if err != nil {
 		t.Fatalf("read embedded styles.css: %v", err)
 	}
@@ -327,7 +329,7 @@ func TestEmbeddedTrendChartIncludesAxisAndTooltip(t *testing.T) {
 }
 
 func TestEmbeddedAppScriptIncludesContextualDashboardLabels(t *testing.T) {
-	content, err := webAssets.ReadFile("web/app.js")
+	content, err := fs.ReadFile(webAssets, "web/app.js")
 	if err != nil {
 		t.Fatalf("read embedded app.js: %v", err)
 	}
@@ -366,7 +368,7 @@ func TestEmbeddedAppScriptIncludesContextualDashboardLabels(t *testing.T) {
 }
 
 func TestEmbeddedStylesConstrainDashboardHeight(t *testing.T) {
-	content, err := webAssets.ReadFile("web/styles.css")
+	content, err := fs.ReadFile(webAssets, "web/styles.css")
 	if err != nil {
 		t.Fatalf("read embedded styles.css: %v", err)
 	}

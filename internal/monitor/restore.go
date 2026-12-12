@@ -11,9 +11,7 @@ func autoRestoreEligible(nowMS, lastTriggeredAt, quietMinutes int64) bool {
 		return false
 	}
 
-	currentBucketStart := (nowMS / 60000) * 60000
-	triggerBucketStart := (lastTriggeredAt / 60000) * 60000
-	return currentBucketStart >= triggerBucketStart+quietMinutes*60000
+	return nowMS >= lastTriggeredAt && (nowMS-lastTriggeredAt)/minuteMS >= quietMinutes
 }
 
 func (s *service) evaluateAutoRestore(ctx context.Context, nowMS int64) error {

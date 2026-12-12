@@ -27,6 +27,7 @@ func (s *service) routes() http.Handler {
 		mux.HandleFunc("/api/time", s.handleTime)
 		mux.HandleFunc("/api/ingest/buckets", s.handleIngestBuckets)
 	}
+	mux.HandleFunc("/api/settings", s.handleDashboardSettings)
 	mux.HandleFunc("/api/settings/mihomo", s.handleMihomoSettings)
 	mux.HandleFunc("/api/settings/domain-grouping", s.handleDomainGroupingSettings)
 	mux.HandleFunc("/api/settings/direct-traffic-filter", s.handleDirectTrafficFilterSettings)
@@ -47,26 +48,7 @@ func (s *service) routes() http.Handler {
 
 func (s *service) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host, _, err := net.SplitHostPort(r.Host)
-		if s.hubMode && err != nil {
-			bareHost := strings.Trim(r.Host, "[]")
-			if !strings.ContainsAny(bareHost, ":[]") || net.ParseIP(bareHost) != nil {
-				host, err = bareHost, nil
-			}
-		}
-		remoteHost, _, _ := net.SplitHostPort(r.RemoteAddr)
-		remoteIP := net.ParseIP(remoteHost)
-		loopback := remoteIP.IsLoopback() && isLoopbackHost(host)
-		lanHost := os.Getenv("TRAFFIC_MONITOR_LAN_HOST")
-		lanRead := false
-		if s.hubMode {
-			// Require a LAN address literal or the configured name so DNS
-			// rebinding cannot turn an untrusted hostname into an allowed Host.
-			trustedHost := isLoopbackHost(host) || (host != "" && host == lanHost) ||
-				(lanHost == "" && net.ParseIP(host).IsPrivate())
-			lanRead = (remoteIP.IsLoopback() || remoteIP.IsPrivate()) && trustedHost && hubLANRequestAllowed(r)
-		}
-		if err != nil || (!loopback && !lanRead) {
+		if _, allowed := s.requestAccess(r); !allowed {
 			http.Error(w, "local access only", http.StatusForbidden)
 			return
 		}
@@ -89,6 +71,30 @@ func (s *service) withCORS(next http.Handler) http.Handler {
 	})
 }
 
+// 反向代理或容器端口映射可能让浏览器地址与服务端看到的来源不一致。
+func (s *service) requestAccess(r *http.Request) (local, allowed bool) {
+	host, _, err := net.SplitHostPort(r.Host)
+	if s.hubMode && err != nil {
+		bareHost := strings.Trim(r.Host, "[]")
+		if !strings.ContainsAny(bareHost, ":[]") || net.ParseIP(bareHost) != nil {
+			host, err = bareHost, nil
+		}
+	}
+	remoteHost, _, _ := net.SplitHostPort(r.RemoteAddr)
+	remoteIP := net.ParseIP(remoteHost)
+	loopback := remoteIP.IsLoopback() && isLoopbackHost(host)
+	lanHost := os.Getenv("TRAFFIC_MONITOR_LAN_HOST")
+	lanAllowed := false
+	if s.hubMode {
+		// Require a LAN address literal or the configured name so DNS
+		// rebinding cannot turn an untrusted hostname into an allowed Host.
+		trustedHost := isLoopbackHost(host) || (host != "" && host == lanHost) ||
+			(lanHost == "" && net.ParseIP(host).IsPrivate())
+		lanAllowed = (remoteIP.IsLoopback() || remoteIP.IsPrivate()) && trustedHost && hubLANRequestAllowed(r)
+	}
+	return loopback, err == nil && (loopback || lanAllowed)
+}
+
 func isLoopbackHost(host string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
@@ -101,12 +107,9 @@ func hubLANRequestAllowed(r *http.Request) bool {
 		case "/", "/index.html", "/app.js", "/styles.css", "/favicon.svg", "/LICENSE", "/health", "/api/time", "/api/devices":
 			return true
 		}
-		return strings.HasPrefix(path, "/api/traffic/") || strings.HasPrefix(path, "/api/settings/") ||
-			strings.HasPrefix(path, "/api/auto-switch/")
+		return strings.HasPrefix(path, "/api/traffic/") || strings.HasPrefix(path, "/api/settings/")
 	case http.MethodPost:
 		return path == "/api/ingest/buckets"
-	case http.MethodPut:
-		return path == "/api/settings/domain-grouping" || path == "/api/settings/retention"
 	default:
 		return false
 	}
@@ -118,7 +121,7 @@ func (s *service) handleLicense(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	content, err := webAssets.ReadFile("LICENSE")
+	content, err := fs.ReadFile(webAssets, "LICENSE")
 	if err != nil {
 		http.Error(w, "license unavailable", http.StatusInternalServerError)
 		return

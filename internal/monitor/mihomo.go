@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -135,7 +136,7 @@ func (s *service) switchProxyGroup(ctx context.Context, settings mihomoSettings,
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, settings.URL+"/proxies/"+group.Name, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, settings.URL+"/proxies/"+url.PathEscape(group.Name), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

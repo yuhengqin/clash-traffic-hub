@@ -1,8 +1,6 @@
 package monitor
 
 import (
-	"traffic-monitor/internal/storage"
-
 	"bytes"
 	"context"
 	"database/sql"
@@ -11,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"strconv"
 	"time"
+
+	"traffic-monitor/internal/replication"
+	"traffic-monitor/internal/storage"
 )
 
 var directUploadClient = &http.Client{
@@ -26,39 +26,156 @@ var directUploadClient = &http.Client{
 func (s *service) runUploader(ctx context.Context) {
 	interval := uploadIntervalOrDefault(s.uploadInterval)
 	var backoff time.Duration
+	var wait time.Duration
+	var nextCheck time.Time
 	for ctx.Err() == nil {
-		delay := interval
-		if err := s.syncOnce(ctx); err != nil && ctx.Err() == nil {
+		var err error
+		if s.watching && backoff == 0 && time.Now().Before(nextCheck) {
+			err = s.flushAndUpload(ctx)
+		} else {
+			err = s.syncAfter(ctx, wait)
+			nextCheck = time.Now().Add(5 * time.Minute)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
 			if backoff == 0 {
 				backoff = 30 * time.Second
 			} else {
-				backoff *= 2
-				if backoff > 5*time.Minute {
-					backoff = 5 * time.Minute
-				}
+				backoff = min(backoff*2, 5*time.Minute)
 			}
-			delay = backoff
-			log.Printf("upload traffic: %v; retry in %s", err, delay)
-		} else {
-			backoff = 0
+			log.Printf("上报失败，%s 后重试：%v", backoff, err)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			wait = 0
+			continue
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		backoff = 0
+		wait = interval
+		if s.watching {
+			// 有人在看时跟随有效采样，不为空闲连接重复上报。
+			timer := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-s.sampled:
+				timer.Stop()
+			case <-timer.C:
+			}
+			wait = 0
 		}
 	}
 }
 
-func deviceUploadCursorKey(deviceID string) string {
-	return storage.CursorKey(deviceID)
+func (s *service) uploaderClient() *http.Client {
+	if s.uploadClient != nil {
+		return s.uploadClient
+	}
+	return directUploadClient
+}
+
+func (s *service) flushAndUpload(ctx context.Context) error {
+	if err := s.flushForUpload(ctx); err != nil {
+		return err
+	}
+	return s.uploadPending(ctx, s.uploaderClient())
+}
+
+func (s *service) syncOnce(ctx context.Context) error { return s.syncAfter(ctx, 0) }
+
+func (s *service) syncAfter(ctx context.Context, wait time.Duration) error {
+	client := s.uploaderClient()
+	// 空闲时由 Hub 持有等待请求，新打开的看板会立即唤醒所有等待的 Agent。
+	if wait > 0 {
+		if err := s.checkHub(ctx, client, wait); err != nil {
+			return errors.Join(err, s.flushForUpload(ctx))
+		}
+	}
+	if err := s.flushForUpload(ctx); err != nil {
+		return err
+	}
+	if wait == 0 {
+		if err := s.checkHub(ctx, client, 0); err != nil {
+			return err
+		}
+	}
+	return s.uploadPending(ctx, client)
+}
+
+func (s *service) flushForUpload(ctx context.Context) error {
+	select {
+	case <-s.sampled:
+	default:
+	}
+	return s.flushAggregateEntriesContext(ctx, func(*aggregatedEntry) bool { return true })
+}
+
+func (s *service) checkHub(ctx context.Context, client *http.Client, wait time.Duration) error {
+	device := localDeviceID(s.deviceID)
+	target := fmt.Sprintf("%s/api/time?waitMs=%d", s.uploadURL, wait.Milliseconds())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return err
+	}
+	c := *client
+	c.Timeout = wait + 10*time.Second
+	t0 := s.currentTime().UnixMilli()
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var result replication.HubTime
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK || len(data) > 4096 || json.Unmarshal(data, &result) != nil ||
+		result.ServerTimeMS <= 0 || result.HubID == "" || result.WaitMS < 0 || result.WaitMS > wait.Milliseconds()+2000 {
+		return errors.New("无法验证 Hub，请检查地址并先升级 Hub")
+	}
+	s.clockOffsetMS = result.Offset(t0, s.currentTime().UnixMilli(), s.clockOffsetMS)
+	return s.bindHub(ctx, device, result)
+}
+
+// 首次绑定或更换 Hub 时，同名设备的心跳不能证明历史已完整接收。重放所有仍保留的分钟。
+func (s *service) bindHub(ctx context.Context, device string, hub replication.HubTime) error {
+	key := "upload_hub_id:" + device
+	var old string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM app_settings WHERE key=?", key).Scan(&old)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if old != hub.HubID {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, "UPDATE app_settings SET value='0' WHERE key IN (?,?)", storage.CursorKey(device), uploadCursorKey); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, hub.HubID); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	s.remoteInstance = hub.HubID
+	return nil
 }
 
 func readUploadCursor(ctx context.Context, db *sql.DB, deviceID string) (int64, error) {
 	var value string
-	err := db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, deviceUploadCursorKey(deviceID)).Scan(&value)
+	err := db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, storage.CursorKey(deviceID)).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -76,45 +193,27 @@ func (s *service) loadUploadCursor(ctx context.Context) (int64, error) {
 	return readUploadCursor(ctx, s.db, localDeviceID(s.deviceID))
 }
 
-func (s *service) syncOnce(ctx context.Context) error {
-	nowMS := s.currentTime().UnixMilli()
-	currentMinuteStart := nowMS / minuteMS * minuteMS
-	if err := s.flushAggregateEntriesContext(ctx, func(entry *aggregatedEntry) bool {
-		return entry.BucketEnd <= currentMinuteStart
-	}); err != nil {
-		return fmt.Errorf("flush completed minutes: %w", err)
-	}
+func (s *service) uploadPending(ctx context.Context, client *http.Client) error {
 	cursor, err := s.loadUploadCursor(ctx)
 	if err != nil {
 		return err
 	}
 
-	client := s.uploadClient
-	if client == nil {
-		client = directUploadClient
-	}
-	s.measureClockOffset(ctx, client)
-	var shift int64
-	if s.clockOffsetMS < -15000 || s.clockOffsetMS > 15000 {
-		shift = int64(math.Round(float64(s.clockOffsetMS)/float64(minuteMS))) * minuteMS
-	}
+	shift := replication.MinuteShift(s.clockOffsetMS)
 	if shift != 0 && shift != s.lastLoggedShiftMS {
 		log.Printf("align uploaded traffic for %s by %s (clock offset %d ms)",
 			localDeviceID(s.deviceID), time.Duration(shift)*time.Millisecond, s.clockOffsetMS)
 	}
 	s.lastLoggedShiftMS = shift
 
-	hasSentBatch := false
 	for {
-		buckets, batchMax, err := s.readUploadBatch(ctx, cursor, shift)
+		buckets, batchMax, more, err := s.readUploadBatch(ctx, cursor, shift)
 		if err != nil {
 			return err
 		}
-		if len(buckets) == 0 && hasSentBatch {
-			return nil
-		}
 		deviceID := localDeviceID(s.deviceID)
-		payload := ingestPayload{
+		payload := replication.Batch{
+			HubID: s.remoteInstance, HeartbeatMS: uploadIntervalOrDefault(s.uploadInterval).Milliseconds(), More: more,
 			DeviceID: deviceID, DisplayName: deviceID, ClientSentAtMS: s.currentTime().UnixMilli(),
 			ClockOffsetMS: s.clockOffsetMS, Buckets: buckets,
 		}
@@ -128,65 +227,47 @@ func (s *service) syncOnce(ctx context.Context) error {
 		// Keep the last acknowledged version visible under the standard key.
 		// Resume and retention use the device's own checkpoint.
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO app_settings (key, value) VALUES (?, ?), (?, ?)
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, uploadCursorKey, value, deviceUploadCursorKey(deviceID), value); err != nil {
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, uploadCursorKey, value, storage.CursorKey(deviceID), value); err != nil {
 			return fmt.Errorf("save upload cursor: %w", err)
 		}
-		cursor, hasSentBatch = batchMax, true
+		if !more {
+			return nil
+		}
+		cursor = batchMax
 	}
 }
 
-func (s *service) measureClockOffset(ctx context.Context, client *http.Client) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.uploadURL+"/api/time", nil)
-	if err != nil {
-		return
-	}
-	t0 := s.currentTime().UnixMilli()
-	resp, err := client.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	var result struct {
-		ServerTimeMS int64 `json:"serverTimeMs"`
-	}
-	if resp.StatusCode != http.StatusOK ||
-		json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&result) != nil || result.ServerTimeMS <= 0 {
-		return
-	}
-	rtt := s.currentTime().UnixMilli() - t0
-	if rtt >= 0 && rtt < 2000 {
-		s.clockOffsetMS = result.ServerTimeMS - (t0 + rtt/2)
-	}
-}
-
-func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) ([]syncBucket, int64, error) {
+func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) ([]replication.Bucket, int64, bool, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
 		       chains, rule_group, upload, download, count, sync_ver
 		FROM traffic_aggregated WHERE device_id = ? AND sync_ver > ? ORDER BY sync_ver ASC LIMIT ?
-	`, localDeviceID(s.deviceID), cursor, uploadBatchSize)
+	`, localDeviceID(s.deviceID), cursor, replication.BatchSize+1)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	defer rows.Close()
 
-	buckets := make([]syncBucket, 0, uploadBatchSize)
+	buckets := make([]replication.Bucket, 0, replication.BatchSize)
 	batchMax := cursor
 	for rows.Next() {
-		var b syncBucket
+		if len(buckets) == replication.BatchSize {
+			return buckets, batchMax, true, nil
+		}
+		var b replication.Bucket
 		if err := rows.Scan(&b.BucketStart, &b.BucketEnd, &b.SourceIP, &b.Host, &b.DestinationIP, &b.Process,
 			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax); err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		b.AgentBucketStart = b.BucketStart
 		b.BucketStart += shift
 		b.BucketEnd += shift
 		buckets = append(buckets, b)
 	}
-	return buckets, batchMax, rows.Err()
+	return buckets, batchMax, false, rows.Err()
 }
 
-func (s *service) sendUpload(ctx context.Context, client *http.Client, payload ingestPayload) error {
+func (s *service) sendUpload(ctx context.Context, client *http.Client, payload replication.Batch) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -204,6 +285,15 @@ func (s *service) sendUpload(ctx context.Context, client *http.Client, payload i
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("hub returned HTTP %d", resp.StatusCode)
 	}
-	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return err
+	// 心跳的合法确认是 0，缺少 accepted 字段不能解释为 0。
+	ack := replication.Ack{Accepted: -1}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil {
+		return err
+	}
+	if len(data) > 4096 || json.Unmarshal(data, &ack) != nil || !ack.Confirms(payload) {
+		return errors.New("Hub 未确认完整批次，保留本地记录等待重试")
+	}
+	s.watching = ack.Watching
+	return nil
 }

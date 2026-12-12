@@ -37,12 +37,10 @@ func (s *service) evaluateAutoSwitch(ctx context.Context, logs []trafficLog, now
 		return nil
 	}
 
-	log.Printf("auto switch debug: trigger reached host=%q group=%q total=%d threshold=%d bucket=%d-%d",
-		triggerHost, triggerGroup, triggerTotal, settings.ThresholdBytesPerMinute, bucketStart, bucketEnd)
+	log.Printf("自动切换达到阈值，累计 %d 字节", triggerTotal)
 
 	if reason, suppressed := s.autoSwitchSuppressionReason(bucketStart, nowMS, settings.CooldownSeconds); suppressed {
-		log.Printf("auto switch debug: suppressed trigger host=%q group=%q reason=%s cooldown_seconds=%d",
-			triggerHost, triggerGroup, reason, settings.CooldownSeconds)
+		log.Printf("自动切换已跳过，原因 %s", reason)
 		return nil
 	}
 
@@ -109,6 +107,10 @@ func (s *service) updateHostMinuteWindows(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.windowStart != bucketStart {
+		clear(s.hostMinuteWindows)
+		s.windowStart = bucketStart
+	}
 	if s.hostMinuteWindows == nil {
 		s.hostMinuteWindows = make(map[string]*hostTrafficWindow)
 	}
@@ -234,9 +236,14 @@ func (s *service) executeAutoSwitchChain(
 		return results, err
 	}
 
+	if hasSession && group.Now != session.CurrentProxy {
+		if err := deleteAutoRestoreSession(s.db, target.GroupName); err != nil {
+			return results, err
+		}
+		hasSession = false
+	}
 	if group.Now == target.TargetProxy {
-		log.Printf("auto switch debug: group=%q already selected target=%q host=%q total=%d",
-			target.GroupName, target.TargetProxy, triggerHost, triggerTotal)
+		log.Printf("自动切换目标已选中")
 		results = append(results, autoSwitchExecutionResult{
 			GroupName:   target.GroupName,
 			TargetProxy: target.TargetProxy,
@@ -268,8 +275,7 @@ func (s *service) executeAutoSwitchChain(
 	}
 
 	if err := s.switchProxyGroup(ctx, mihomo, group, target.TargetProxy); err != nil {
-		log.Printf("auto switch debug: switch failed group=%q from=%q to=%q host=%q total=%d err=%v",
-			target.GroupName, group.Now, target.TargetProxy, triggerHost, triggerTotal, err)
+		log.Printf("自动切换失败")
 		results = append(results, autoSwitchExecutionResult{
 			GroupName:   target.GroupName,
 			TargetProxy: target.TargetProxy,
@@ -279,8 +285,7 @@ func (s *service) executeAutoSwitchChain(
 		return results, nil
 	}
 
-	log.Printf("auto switch debug: switched group=%q from=%q to=%q host=%q total=%d",
-		target.GroupName, group.Now, target.TargetProxy, triggerHost, triggerTotal)
+	log.Printf("自动切换成功")
 	results = append(results, autoSwitchExecutionResult{
 		GroupName:   target.GroupName,
 		TargetProxy: target.TargetProxy,

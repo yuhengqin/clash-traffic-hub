@@ -170,7 +170,20 @@ func summaryDimensionParts(dimension string) (string, string, error) {
 }
 
 func (s *service) querySummaryProxyStats(dimension, parentLabel, host string, start, end int64, device ...string) ([]aggregatedData, error) {
-	if dimension != "sourceIP" && dimension != "outbound" {
+	// 按来源和主机汇总的日记录没有节点维度，只能使用完整的分钟明细。
+	if dimension == "sourceIP" {
+		s.trafficMu.RLock()
+		defer s.trafficMu.RUnlock()
+		incomplete, err := s.hasArchivedMinutes(start, end, device)
+		if err != nil {
+			return nil, err
+		}
+		if incomplete {
+			return nil, errors.New("所选日期的分钟明细已过期，无法按来源查看节点。请缩短时间范围。")
+		}
+		return s.queryByFiltersLocked("outbound", "source_ip = ? AND host = ?", []any{parentLabel, host}, start, end, device...)
+	}
+	if dimension != "outbound" {
 		return nil, fmt.Errorf("unsupported dimension %q", dimension)
 	}
 	d, _, _ := summaryDimensionParts(dimension)

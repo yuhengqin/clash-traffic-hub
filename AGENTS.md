@@ -7,7 +7,7 @@ These instructions apply to the entire repository. If a deeper directory later g
 ## Project Overview
 
 - `traffic-monitor` is a Go service that polls Mihomo `/connections`, aggregates traffic into SQLite, and serves an embedded web UI.
-- The single Go binary supports a multi-device **Hub + Push Agent** architecture: each device runs an independent collector with its own local SQLite buffer, and Agents periodically push completed 1-minute buckets (`POST /api/ingest/buckets`) to a central Hub (`TRAFFIC_MONITOR_HUB_MODE=true`) that serves a unified LAN dashboard (`全部设备` and per-device views).
+- 同一 Go 程序支持 Hub 和 Push Agent。每台设备独立采集并持久化，Agent 通过 `POST /api/ingest/buckets` 上报包含当前分钟的累计值。默认采样间隔为 15 秒，后台上报和空闲心跳间隔为 2 分钟。Hub 看板可见并查询当前时段时通过 `/api/devices?live=1` 唤醒等待中的 Agent。局域网支持查询与接收上报，控制项和所有设置写入只对本机开放。
 - The Go backend embeds `web/`; changes to `web/` require rebuilding the Go binary.
 - There is no frontend build step in this repository. The UI is plain static assets under `web/` embedded by Go.
 
@@ -15,7 +15,8 @@ These instructions apply to the entire repository. If a deeper directory later g
 
 - `main.go` 只负责嵌入资源、注入编译默认值及启动应用。
 - `internal/monitor/` 按职责组织生命周期、平台入口、Mihomo 采集、自动切换、API、查询、Hub 接收与 Agent 上传。测试位于同包。
-- `internal/storage/` 负责 SQLite 打开、事务迁移和日汇总维护。
+- `internal/replication/` 负责协议类型、批次校验、时钟对齐、在线判定和看板唤醒。
+- `internal/storage/` 负责 SQLite 打开、版本 3 事务迁移和日汇总维护。升级先 Hub 后 Agent。
 - `web/index.html`, `web/styles.css`, `web/app.js`: embedded UI structure, styling, dynamic device selector, and API calls.
 - `README.md`: user-facing behavior and operational expectations. Update when behavior materially changes.
 
@@ -24,7 +25,7 @@ These instructions apply to the entire repository. If a deeper directory later g
 - Keep changes surgical. Do not refactor unrelated areas while fixing one issue.
 - Preserve independent per-device Go collectors, embedded static frontend, and local SQLite persistence; never start a second collector against an existing database. Agents push to the central Hub while keeping Mihomo configuration and auto-switch controls local to each device.
 - `main.go` supports injecting `defaultDeviceID` and `defaultUploadURL` via `-ldflags -X` at build time; runtime environment variables (`TRAFFIC_MONITOR_DEVICE_ID`, `TRAFFIC_MONITOR_UPLOAD_URL`) still override compiled defaults.
-- Prefer extending existing patterns in `internal/monitor/`, `internal/storage/`, and the current frontend files over introducing new layers or frameworks.
+- Prefer extending existing patterns in `internal/monitor/`, `internal/replication/`, `internal/storage/`, and the current frontend files over introducing new layers or frameworks.
 - Do not add Node-based tooling, frontend bundlers, or new production dependencies unless explicitly requested.
 - Avoid changing persisted behavior, API payloads, or database defaults unless the task requires it. When you do, update tests.
 
@@ -71,6 +72,8 @@ CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc \
 ```
 
 ## Local Deployment Snapshot (2026-12-12)
+
+以下是本次重构前的部署记录。这里的频率、接口权限和数据库版本只描述当时的运行实例，源码变更不会自动升级它们。
 
 - **Central Hub — Lenovo (`lenovo_r720`, `192.168.0.105`, Ubuntu 22.04, 24/7)**: Runs `traffic-monitor-lan.service` as a systemd user service in `~/.local/share/traffic-monitor-lan`, listening on `0.0.0.0:18080` with `TRAFFIC_MONITOR_HUB_MODE=true`, `TRAFFIC_MONITOR_DEVICE_ID=lenovo`, `TRAFFIC_MONITOR_LAN_HOST=192.168.0.105`, `MIHOMO_URL=http://127.0.0.1:9090`, and `credentials.env`. Serves the unified LAN dashboard at `http://192.168.0.105:18080/` and stores SQLite (`user_version = 2`) in `~/.local/share/traffic-monitor-lan/data/traffic_monitor.db` (verified on 2026-12-12 with `lenovo`: 76,339, `mac`: 3,120, `windows`: 349,056 minute buckets plus daily summaries; pre-hub backup at `~/.local/share/traffic-monitor-lan/backup-20261211/`). Over LAN, Hub mode allows static UI, `/health`, `/api/time`, `/api/devices`, `/api/traffic/*` (GET), `POST /api/ingest/buckets`, and `PUT` on `/api/settings/domain-grouping` & `/api/settings/retention`; non-loopback `GET /api/settings/mihomo` redacts `secret`, and sensitive control endpoints (`PUT /api/settings/mihomo`, `PUT /api/settings/direct-traffic-filter`, `PUT /api/auto-switch/settings`, `DELETE /api/traffic/logs`) remain loopback-only (`403` over LAN).
 - **Mac Agent (`/Users/laoq/Project/clash-traffic-monitor`, Apple Silicon macOS)**: Runs `./traffic-monitor` listening on `127.0.0.1:18080` against local FlClash (`external-controller` at `127.0.0.1:9090` with empty secret; mixed proxy on `7890`), launched with `TRAFFIC_MONITOR_DEVICE_ID=mac`, `TRAFFIC_MONITOR_UPLOAD_URL=http://192.168.0.105:18080`, `TRAFFIC_MONITOR_UPLOAD_INTERVAL=30s`, and `filter_direct_traffic=true`. Uses isolated local SQLite `./data/traffic_monitor.db` (pre-separation Windows DB backup at `./data/windows-backup-20261211/`). Currently started manually in the background (`launchd` autostart has not yet been configured).

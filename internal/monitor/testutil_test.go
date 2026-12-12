@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,7 +42,7 @@ func newTestServiceOnDB(db *sql.DB) *service {
 		filterDirectTraffic:    loadFilterDirectTraffic(db),
 		aggregateRetentionDays: loadRetentionDays(db),
 		lastConnections:        make(map[string]connection),
-		aggregateBuffer:        make(map[string]*aggregatedEntry),
+		aggregateBuffer:        make(map[bucketKey]*aggregatedEntry),
 		hostMinuteWindows:      make(map[string]*hostTrafficWindow),
 	}
 }
@@ -138,4 +137,4 @@ func openDatabase(path string) (*sql.DB, error) {
 	return openDatabaseForDevice(path, "local")
 }
 
-func init() { webAssets = os.DirFS("../..").(fs.ReadFileFS) }
+func init() { webAssets = os.DirFS("../..") }

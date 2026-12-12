@@ -3,12 +3,15 @@ package monitor
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"strings"
 	"time"
 
 	"traffic-monitor/internal/storage"
 )
+
+type bucketKey struct {
+	start                                                      int64
+	source, host, destination, process, outbound, chains, rule string
+}
 
 type aggregatedEntry struct {
 	DeviceID      string
@@ -34,17 +37,17 @@ func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
 	bucketEnd := bucketStart + 60000
 
 	for _, log := range logs {
-		key := fmt.Sprintf("%d-%s-%s-%s-%s-%s-%s", bucketStart, log.SourceIP, log.Host, log.DestinationIP, log.Process, log.Outbound, strings.Join(log.Chains, ","))
+		chainsJSON, err := json.Marshal(sanitizeChains(log.Chains))
+		if err != nil {
+			return err
+		}
+		key := bucketKey{bucketStart, log.SourceIP, log.Host, log.DestinationIP, log.Process, log.Outbound, string(chainsJSON), defaultString(log.RuleGroup, unknownRuleGroup)}
 
 		if entry, exists := s.aggregateBuffer[key]; exists {
 			entry.Upload += log.Upload
 			entry.Download += log.Download
 			entry.Count++
 		} else {
-			chainsJSON, err := json.Marshal(sanitizeChains(log.Chains))
-			if err != nil {
-				return err
-			}
 			s.aggregateBuffer[key] = &aggregatedEntry{
 				DeviceID:      localDeviceID(s.deviceID),
 				BucketStart:   bucketStart,
@@ -54,8 +57,8 @@ func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
 				DestinationIP: log.DestinationIP,
 				Process:       log.Process,
 				Outbound:      log.Outbound,
-				Chains:        string(chainsJSON),
-				RuleGroup:     log.RuleGroup,
+				Chains:        key.chains,
+				RuleGroup:     key.rule,
 				Upload:        log.Upload,
 				Download:      log.Download,
 				Count:         1,
@@ -103,7 +106,7 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 		(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound,
 		 chains, rule_group, upload, download, count, sync_ver, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains)
+		ON CONFLICT(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, agent_minute)
 		DO UPDATE SET
 			upload = traffic_aggregated.upload + excluded.upload,
 			download = traffic_aggregated.download + excluded.download,
@@ -150,8 +153,8 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 }
 
 // Call with trafficMu held so a read cannot count a bucket both in SQLite and in memory.
-func (s *service) snapshotAggregateEntries(shouldFlush func(*aggregatedEntry) bool) map[string]aggregatedEntry {
-	buffer := make(map[string]aggregatedEntry)
+func (s *service) snapshotAggregateEntries(shouldFlush func(*aggregatedEntry) bool) map[bucketKey]aggregatedEntry {
+	buffer := make(map[bucketKey]aggregatedEntry)
 	for key, entry := range s.aggregateBuffer {
 		if shouldFlush(entry) {
 			buffer[key] = *entry

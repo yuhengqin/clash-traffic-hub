@@ -37,9 +37,53 @@ func migrateDeviceSchema(db *sql.DB, deviceID string) error {
 		return err
 	}
 
-	if !aggregatesHaveDevice {
+	if _, err := tx.Exec(`
+		CREATE TABLE IF NOT EXISTS agent_bucket_times (
+			device_id TEXT NOT NULL,
+			agent_bucket_start INTEGER NOT NULL,
+			bucket_start INTEGER NOT NULL,
+			PRIMARY KEY (device_id, agent_bucket_start)
+		);
+		CREATE INDEX IF NOT EXISTS idx_agent_bucket_times_start ON agent_bucket_times(bucket_start);
+		INSERT OR IGNORE INTO app_settings(key, value) VALUES ('hub_instance_id', lower(hex(randomblob(16))));
+	`); err != nil {
+		return err
+	}
+	if version < 3 {
+		// v2 的多对一映射已失去逐行来源。只有这类旧分钟沿用合并语义，避免回放时复制历史行。
+		var hasMerged bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_bucket_times') WHERE name='legacy_merged')").Scan(&hasMerged); err != nil {
+			return err
+		}
+		if !hasMerged {
+			if _, err := tx.Exec(`
+					ALTER TABLE agent_bucket_times ADD COLUMN legacy_merged INTEGER NOT NULL DEFAULT 0;
+					UPDATE agent_bucket_times SET legacy_merged = 1
+					WHERE (device_id, bucket_start) IN (
+						SELECT device_id, bucket_start FROM agent_bucket_times
+						GROUP BY device_id, bucket_start HAVING COUNT(*) > 1
+					)`); err != nil {
+				return err
+			}
+		}
+		// 未偏移的分钟与本机记录使用相同的标识 0。
+		source := `
+			SELECT id, bucket_start, bucket_end, ?, source_ip, host, destination_ip, process,
+				outbound, chains, rule_group, upload, download, count, 0, id, bucket_end
+			FROM traffic_aggregated`
+		args := []any{deviceID}
+		if aggregatesHaveDevice {
+			source = `
+				SELECT a.id, a.bucket_start, a.bucket_end, a.device_id, a.source_ip, a.host,
+					a.destination_ip, a.process, a.outbound, a.chains, a.rule_group, a.upload, a.download, a.count,
+					COALESCE(NULLIF(t.agent_bucket_start, a.bucket_start), 0), a.sync_ver, a.updated_at
+				FROM traffic_aggregated a
+				LEFT JOIN agent_bucket_times t ON t.device_id = a.device_id
+					AND t.bucket_start = a.bucket_start AND t.legacy_merged = 0`
+			args = nil
+		}
 		if _, err := tx.Exec(`
-			CREATE TABLE traffic_aggregated_v2 (
+			CREATE TABLE traffic_aggregated_v3 (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				bucket_start INTEGER NOT NULL,
 				bucket_end INTEGER NOT NULL,
@@ -54,19 +98,17 @@ func migrateDeviceSchema(db *sql.DB, deviceID string) error {
 				upload INTEGER NOT NULL,
 				download INTEGER NOT NULL,
 				count INTEGER NOT NULL,
+				agent_minute INTEGER NOT NULL DEFAULT 0,
 				sync_ver INTEGER NOT NULL DEFAULT 0,
 				updated_at INTEGER NOT NULL DEFAULT 0,
-				UNIQUE(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains)
+				UNIQUE(device_id, bucket_start, bucket_end, source_ip, host, destination_ip, process, outbound, chains, rule_group, agent_minute)
 			);
-			INSERT INTO traffic_aggregated_v2
-			(id, bucket_start, bucket_end, device_id, source_ip, host, destination_ip, process,
-			 outbound, chains, rule_group, upload, download, count, sync_ver, updated_at)
-			SELECT id, bucket_start, bucket_end, ?, source_ip, host, destination_ip, process,
-			       outbound, chains, rule_group, upload, download, count, id, bucket_end
-			FROM traffic_aggregated;
+			INSERT INTO traffic_aggregated_v3
+			(id,bucket_start,bucket_end,device_id,source_ip,host,destination_ip,process,outbound,chains,
+			rule_group,upload,download,count,agent_minute,sync_ver,updated_at) `+source+`;
 			DROP TABLE traffic_aggregated;
-			ALTER TABLE traffic_aggregated_v2 RENAME TO traffic_aggregated;
-		`, deviceID); err != nil {
+			ALTER TABLE traffic_aggregated_v3 RENAME TO traffic_aggregated;
+		`, args...); err != nil {
 			return fmt.Errorf("migrate minute buckets: %w", err)
 		}
 	}
@@ -119,19 +161,28 @@ func migrateDeviceSchema(db *sql.DB, deviceID string) error {
 			last_clock_offset_ms INTEGER NOT NULL DEFAULT 0,
 			last_bucket_end INTEGER NOT NULL DEFAULT 0
 		);
-		CREATE TABLE IF NOT EXISTS agent_bucket_times (
-			device_id TEXT NOT NULL,
-			agent_bucket_start INTEGER NOT NULL,
-			bucket_start INTEGER NOT NULL,
-			PRIMARY KEY (device_id, agent_bucket_start)
-		);
-		CREATE INDEX IF NOT EXISTS idx_agent_bucket_times_start ON agent_bucket_times(bucket_start);
+
 		INSERT INTO devices (device_id, display_name) VALUES (?, ?) ON CONFLICT(device_id) DO NOTHING;
 	`, deviceID, deviceID); err != nil {
 		return err
 	}
-	if version < 2 {
-		if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
+	if version < 3 {
+		if _, err := tx.Exec(`
+			INSERT OR IGNORE INTO devices(device_id, display_name)
+			SELECT device_id, device_id FROM traffic_aggregated
+			UNION SELECT device_id, device_id FROM traffic_summary`); err != nil {
+			return err
+		}
+		var hasInterval bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('devices') WHERE name='heartbeat_ms')").Scan(&hasInterval); err != nil {
+			return err
+		}
+		if !hasInterval {
+			if _, err := tx.Exec("ALTER TABLE devices ADD COLUMN heartbeat_ms INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 3"); err != nil {
 			return err
 		}
 	}

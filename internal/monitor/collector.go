@@ -24,7 +24,11 @@ type trafficLog struct {
 func (s *service) runCollector(ctx context.Context) {
 	s.collectOnce(ctx)
 
-	ticker := time.NewTicker(defaultPollInterval)
+	interval := s.cfg.PollInterval
+	if interval == 0 {
+		interval = defaultPollInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -38,23 +42,37 @@ func (s *service) runCollector(ctx context.Context) {
 }
 
 func (s *service) collectOnce(ctx context.Context) {
-	settings := s.currentMihomoSettings()
-	if settings.URL == "" {
-		if s.hubMode {
-			s.maintainTraffic(s.currentTime())
+	defer func() {
+		if ctx.Err() != nil {
+			return
 		}
+		now := s.currentTime()
+		if err := s.flushCompletedAggregateBuckets(now.UnixMilli()); err != nil {
+			log.Printf("写入本地分钟记录失败：%v", err)
+		}
+		s.maintainTraffic(now)
+	}()
+	s.mu.Lock()
+	settings, generation := s.mihomoSettings, s.controllerGeneration
+	s.mu.Unlock()
+	if settings.URL == "" {
 		return
 	}
-
 	resp, err := s.fetchConnections(ctx, settings)
 	if err != nil {
-		log.Printf("poll Mihomo connections: %v", err)
-		if s.hubMode && ctx.Err() == nil {
-			s.maintainTraffic(s.currentTime())
+		if ctx.Err() == nil {
+			log.Printf("读取 Mihomo 连接失败：%v", err)
 		}
 		return
 	}
+	// 锁内确认配置仍有效，旧控制器的返回不能参与新控制器的基线、统计或自动切换。
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
 	s.mu.Lock()
+	if generation != s.controllerGeneration {
+		s.mu.Unlock()
+		return
+	}
 	if !s.collectorBaselineReady {
 		s.lastConnections = make(map[string]connection, len(resp.Connections))
 		for _, conn := range resp.Connections {
@@ -154,6 +172,10 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		if err := s.addToAggregateBuffer(logs, nowMS); err != nil {
 			return err
 		}
+		select {
+		case s.sampled <- struct{}{}:
+		default:
+		}
 		if err := s.evaluateAutoSwitch(ctx, logs, nowMS); err != nil {
 			log.Printf("auto switch evaluation: %v", err)
 		}
@@ -162,11 +184,6 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		log.Printf("auto restore evaluation: %v", err)
 	}
 
-	if err := s.flushCompletedAggregateBuckets(nowMS); err != nil {
-		log.Printf("flush aggregate buffer: %v", err)
-	}
-
-	s.maintainTraffic(now)
 	return nil
 }
 

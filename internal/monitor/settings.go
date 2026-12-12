@@ -48,27 +48,30 @@ func loadMihomoSettings(db *sql.DB) (mihomoSettings, error) {
 }
 
 func saveMihomoSettings(db *sql.DB, settings mihomoSettings) error {
-	settings = normalizeMihomoSettings(settings)
+	return storeSettings(db, &settings, make(map[string]string))
+}
 
+func storeSettings(db *sql.DB, controller *mihomoSettings, values map[string]string) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
-
-	for key, value := range map[string]string{
-		"mihomo_url":    settings.URL,
-		"mihomo_secret": settings.Secret,
-	} {
-		if _, err := tx.Exec(`
-			INSERT INTO app_settings (key, value)
-			VALUES (?, ?)
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value
-		`, key, value); err != nil {
-			tx.Rollback()
+	defer tx.Rollback()
+	if controller != nil {
+		settings := normalizeMihomoSettings(*controller)
+		// 待恢复的节点只属于创建任务的控制器。
+		if _, err := tx.Exec(`DELETE FROM auto_restore_sessions
+			WHERE COALESCE((SELECT value FROM app_settings WHERE key='mihomo_url'),'') <> ?`, settings.URL); err != nil {
+			return err
+		}
+		values["mihomo_url"], values["mihomo_secret"] = settings.URL, settings.Secret
+	}
+	for key, value := range values {
+		if _, err := tx.Exec(`INSERT INTO app_settings (key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
 			return err
 		}
 	}
-
 	return tx.Commit()
 }
 
@@ -82,16 +85,7 @@ func loadDomainGroupingEnabled(db *sql.DB) bool {
 }
 
 func saveDomainGroupingEnabled(db *sql.DB, enabled bool) error {
-	value := "false"
-	if enabled {
-		value = "true"
-	}
-	_, err := db.Exec(`
-		INSERT INTO app_settings (key, value)
-		VALUES ('domain_grouping_enabled', ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, value)
-	return err
+	return storeSettings(db, nil, map[string]string{"domain_grouping_enabled": strconv.FormatBool(enabled)})
 }
 
 func loadFilterDirectTraffic(db *sql.DB) bool {
@@ -104,16 +98,7 @@ func loadFilterDirectTraffic(db *sql.DB) bool {
 }
 
 func saveFilterDirectTraffic(db *sql.DB, enabled bool) error {
-	value := "false"
-	if enabled {
-		value = "true"
-	}
-	_, err := db.Exec(`
-		INSERT INTO app_settings (key, value)
-		VALUES ('filter_direct_traffic', ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, value)
-	return err
+	return storeSettings(db, nil, map[string]string{"filter_direct_traffic": strconv.FormatBool(enabled)})
 }
 
 func loadRetentionDays(db *sql.DB) int {
@@ -130,12 +115,7 @@ func loadRetentionDays(db *sql.DB) int {
 }
 
 func saveRetentionDays(db *sql.DB, days int) error {
-	_, err := db.Exec(`
-		INSERT INTO app_settings (key, value)
-		VALUES ('aggregate_retention_days', ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, strconv.Itoa(days))
-	return err
+	return storeSettings(db, nil, map[string]string{"aggregate_retention_days": strconv.Itoa(days)})
 }
 
 func resolveMihomoSettings(db *sql.DB, envURL, envSecret string) (mihomoSettings, error) {
@@ -174,7 +154,14 @@ func (s *service) setMihomoSettings(settings mihomoSettings) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.setMihomoSettingsLocked(settings)
+}
+
+func (s *service) setMihomoSettingsLocked(settings mihomoSettings) {
 	if settings != s.mihomoSettings {
+		s.controllerGeneration++
+		clear(s.hostMinuteWindows)
+		s.lastAutoSwitchAt, s.lastAutoSwitchMin = 0, 0
 		s.lastConnections = make(map[string]connection)
 		s.collectorBaselineReady = false
 		s.lastUploadTotal = 0
@@ -185,6 +172,8 @@ func (s *service) setMihomoSettings(settings mihomoSettings) {
 }
 
 func (s *service) updateMihomoSettings(settings mihomoSettings) error {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
 	settings = normalizeMihomoSettings(settings)
 	if err := saveMihomoSettings(s.db, settings); err != nil {
 		return err
@@ -200,6 +189,8 @@ func (s *service) currentDomainGroupingEnabled() bool {
 }
 
 func (s *service) updateDomainGroupingEnabled(enabled bool) error {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
 	if err := saveDomainGroupingEnabled(s.db, enabled); err != nil {
 		return err
 	}
@@ -216,6 +207,8 @@ func (s *service) currentFilterDirectTraffic() bool {
 }
 
 func (s *service) updateFilterDirectTraffic(enabled bool) error {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
 	if err := saveFilterDirectTraffic(s.db, enabled); err != nil {
 		return err
 	}
@@ -232,6 +225,8 @@ func (s *service) currentRetentionDays() int {
 }
 
 func (s *service) updateRetentionDays(days int) error {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
 	if err := saveRetentionDays(s.db, days); err != nil {
 		return err
 	}

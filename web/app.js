@@ -46,8 +46,7 @@ const RANGE_STORAGE_KEY = "traffic-monitor:selected-range"
 const MODE_STORAGE_KEY = "traffic-monitor:display-mode"
 const SOURCE_STORAGE_KEY = "traffic-monitor:data-source"
 const PAGE_SIZE = 50
-const REFRESH_MS = 30000
-const STALE_MS = 5 * 60000
+const REFRESH_MS = 10000
 const autoSwitchStatusLabels = {
   switched: "已切换目标节点",
   skipped: "无需切换",
@@ -81,6 +80,8 @@ const elements = {
   settingsTitle: document.getElementById("settingsTitle"),
   settingsDescription: document.getElementById("settingsDescription"),
   settingsForm: document.getElementById("settingsForm"),
+  settingsError: document.getElementById("settingsError"),
+  autoSwitchError: document.getElementById("autoSwitchError"),
   settingsUrl: document.getElementById("settingsUrl"),
   settingsSecret: document.getElementById("settingsSecret"),
   settingsSaveBtn: document.getElementById("settingsSaveBtn"),
@@ -130,6 +131,7 @@ const state = {
   source: "local",
   localDeviceId: "local",
   hubMode: false,
+  localControls: false,
   devices: [],
   lastTrendPoints: [],
   trendPlotPoints: [],
@@ -160,6 +162,8 @@ const state = {
   settingsRequired: false,
   autoSwitchOpen: false,
   autoSwitch: {
+    seq: 0,
+    groupsReady: false,
     enabled: false,
     thresholdBytesPerMinute: 0,
     cooldownSeconds: 0,
@@ -275,7 +279,8 @@ function updateTrendAxisLabels(points) {
   const startPoint = points[0]
   const endPoint = points[points.length - 1]
   const spanMs = Math.max(endPoint.timestamp - startPoint.timestamp, 0)
-  const tickMarkup = getTrendTickIndexes(points.length)
+  const tickCount = Math.max(2, Math.min(5, Math.floor(elements.trendAxis.clientWidth / 76)))
+  const tickMarkup = getTrendTickIndexes(points.length, tickCount)
     .map((index) => `<span>${escapeHTML(formatTrendAxisTick(points[index].timestamp, spanMs))}</span>`)
     .join("")
 
@@ -424,7 +429,7 @@ function isMultiDeviceMode() {
 }
 
 function canUseLocalControls() {
-  return isLoopbackHost() && state.source === state.localDeviceId
+  return state.localControls && state.source === state.localDeviceId
 }
 
 function requiresMihomoSetup() {
@@ -448,16 +453,29 @@ function secondaryName(label) {
 }
 
 function syncSourceControls() {
-  const disabled = !canUseLocalControls()
   for (const button of [elements.settingsBtn, elements.autoSwitchBtn]) {
+    const disabled = !canUseLocalControls() || (button === elements.autoSwitchBtn && !state.mihomoSettings.url)
     button.disabled = disabled
     button.classList.toggle("hidden", disabled)
   }
 }
 
+function loadCatalog() {
+  const { start, end } = getTimeRange()
+  const now = Date.now()
+  const live = !document.hidden && start <= now && now <= end && (!state.hubMode || state.source !== state.localDeviceId)
+  return fetchJSON("/api/devices", { live: live ? 1 : undefined })
+}
+
 function applyDeviceCatalog(catalog, initial = false) {
   if (!catalog?.localDeviceId || !Array.isArray(catalog.devices)) throw new Error("无法读取设备列表，请刷新重试")
   state.devices = catalog.devices
+  state.localControls = isLoopbackHost() && Boolean(catalog.localControls)
+  state.domainGroupingEnabled = Boolean(catalog.domainGroupingEnabled)
+  if (catalog.retentionDays !== state.retentionDays) {
+    state.retentionDays = catalog.retentionDays
+    syncRangeOptions()
+  }
   state.hubMode = Boolean(catalog.hubMode)
   state.localDeviceId = catalog.localDeviceId
   const options = isMultiDeviceMode()
@@ -491,18 +509,17 @@ function shortTime(timestamp) {
 }
 
 function syncContextSummary() {
-  const now = state.devices.find((d) => d.isLocal)?.lastSeenAt || Date.now()
   elements.deviceStatus.innerHTML = state.devices.filter((d) =>
     state.source === "all" || state.source === d.deviceId).map((d) => {
-    const stale = !d.isLocal && (!d.lastSeenAt || now - d.lastSeenAt > STALE_MS)
+    const stale = d.status !== "online"
     const text = d.isLocal ? (state.hubMode ? "中心在线" : "服务在线")
-      : !d.lastSeenAt ? "等待上报" : stale ? "上报延迟" : "在线"
-    const time = d.isLocal ? d.lastBucketEnd : d.lastSeenAt
-    const stamp = time ? shortTime(time) : ""
-    const title = d.isLocal ? "最近流量记录" : "最近联系"
+      : d.status === "waiting" ? "等待上报" : stale ? "离线或休眠" : "在线"
+    const time = d.isLocal ? d.lastBucketEnd - 60000 : d.lastSeenAt
+    const stamp = time > 0 ? shortTime(time) : ""
+    const title = d.isLocal ? "最近流量分钟" : "最近联系"
     const upload = !d.isLocal && d.lastUploadAt ? ` · 最近上传流量 ${formatDateTime(d.lastUploadAt)}` : ""
     return `<span class="device-item${stale ? " stale" : ""}" title="${title} ${stamp || "暂无"}${upload}">
-      <b>${escapeHTML(deviceName(d.deviceId))}</b> ${text} ${stamp ? `<time>${stamp}</time>` : ""}
+      <b>${escapeHTML(deviceName(d.deviceId))}</b> ${text} ${stamp ? `<time>${d.isLocal ? "流量" : "联系"} ${stamp}</time>` : ""}
     </span>`
   }).join("")
   if (canUseLocalControls()) elements.autoSwitchBtn.title = buildAutoSwitchSummary()
@@ -519,7 +536,7 @@ function buildAutoSwitchSummary() {
   if (!state.mihomoSettings.url) return "连接 Mihomo 后可配置自动切换预案"
   if (!state.autoSwitch.enabled) return "尚未启用自动切换预案"
 
-  const enabledGroups = state.autoSwitch.groups.filter((group) => group.enabled).length
+  const enabledGroups = state.autoSwitch.groupTargets.filter((group) => group.enabled).length
   const threshold = formatBytes(state.autoSwitch.thresholdBytesPerMinute || 0)
   const cooldownMinutes = Math.max(0, Math.round(Number(state.autoSwitch.cooldownSeconds || 0) / 60))
   const parts = [
@@ -594,6 +611,8 @@ async function sendJSON(path, method, payload) {
 }
 
 function syncSettingsForm() {
+  elements.settingsUrl.required = !state.hubMode
+  elements.settingsError.textContent = ""
   elements.settingsUrl.value = state.mihomoSettings.url || ""
   elements.settingsSecret.value = state.mihomoSettings.secret || ""
   elements.domainGroupingEnabled.checked = Boolean(state.domainGroupingEnabled)
@@ -602,6 +621,7 @@ function syncSettingsForm() {
 }
 
 function syncSettingsUI() {
+  syncSourceControls()
   const panelVisible = state.settingsOpen || state.settingsRequired
   elements.settingsModal.classList.toggle("hidden", !panelVisible)
   elements.settingsModal.setAttribute("aria-hidden", String(!panelVisible))
@@ -618,7 +638,7 @@ function syncSettingsUI() {
   } else {
     elements.settingsTitle.textContent = "更新设置"
     elements.settingsDescription.textContent =
-      "修改后会立刻用于后续采集。下次服务重启时，如果环境变量里仍然有值，会继续以环境变量为准。"
+      state.hubMode ? "仅接收其他设备的流量时，控制器地址和密钥都可留空。" : "保存后会立即用于后续采集。"
     elements.settingsSaveBtn.textContent = "保存修改"
   }
 
@@ -642,13 +662,13 @@ function mergeAutoSwitchGroups(groups, groupTargets) {
   )
 
   return (groups || []).map((group) => {
+    const all = group.all || []
     const saved = savedTargets.get(group.name) || {}
     return {
       ...group,
+      all,
       enabled: Boolean(saved.enabled),
-      targetProxy: saved.targetProxy && group.all.includes(saved.targetProxy)
-        ? saved.targetProxy
-        : group.now || group.all[0] || "",
+      targetProxy: saved.targetProxy || group.now || all[0] || "",
     }
   })
 }
@@ -702,10 +722,11 @@ function renderAutoSwitchGroups() {
 
   elements.autoSwitchGroupsBody.innerHTML = state.autoSwitch.groups
     .map((group) => {
-      const options = (group.all || [])
+      const missing = group.targetProxy && !group.all.includes(group.targetProxy)
+      const options = (missing ? [group.targetProxy, ...group.all] : group.all)
         .map((proxy) => {
           const selected = proxy === group.targetProxy ? " selected" : ""
-          return `<option value="${escapeHTML(proxy)}"${selected}>${escapeHTML(proxy)}</option>`
+          return `<option value="${escapeHTML(proxy)}"${selected}>${escapeHTML(proxy)}${missing && selected ? "（暂不可用）" : ""}</option>`
         })
         .join("")
 
@@ -772,8 +793,7 @@ function renderAutoSwitchEvents() {
     .join("")
 }
 
-async function loadAutoSwitchSettings() {
-  const settings = await fetchJSON("/api/auto-switch/settings")
+function applySwitchSettings(settings) {
   state.autoSwitch.enabled = Boolean(settings.enabled)
   state.autoSwitch.thresholdBytesPerMinute = Number(settings.thresholdBytesPerMinute || 0)
   state.autoSwitch.cooldownSeconds = Number(settings.cooldownSeconds || 0)
@@ -783,56 +803,55 @@ async function loadAutoSwitchSettings() {
   syncContextSummary()
 }
 
-async function loadAutoSwitchGroups() {
-  if (!state.mihomoSettings.url) {
-    state.autoSwitch.groups = []
-    renderAutoSwitchGroups()
-    syncContextSummary()
-    return
-  }
-
-  const groups = await fetchJSON("/api/auto-switch/groups")
-  state.autoSwitch.groups = mergeAutoSwitchGroups(groups, state.autoSwitch.groupTargets)
-  renderAutoSwitchGroups()
-  syncContextSummary()
-}
-
-async function loadAutoSwitchEvents() {
-  const events = await fetchJSON("/api/auto-switch/events")
-  state.autoSwitch.events = Array.isArray(events) ? events : []
-  renderAutoSwitchEvents()
-}
-
 async function refreshAutoSwitchData() {
-  await loadAutoSwitchSettings()
-  await Promise.all([loadAutoSwitchGroups(), loadAutoSwitchEvents()])
-  syncAutoSwitchForm()
+  const seq = ++state.autoSwitch.seq
+  state.autoSwitch.groupsReady = false
+  elements.autoSwitchSaveBtn.disabled = true
+  elements.autoSwitchRefreshBtn.disabled = true
+  elements.autoSwitchError.textContent = ""
+  elements.autoSwitchGroupsBody.innerHTML = '<tr><td colspan="5" class="empty">正在读取策略组…</td></tr>'
+  try {
+    const [settings, groups, events] = await Promise.all([
+      fetchJSON("/api/auto-switch/settings"),
+      fetchJSON("/api/auto-switch/groups"),
+      fetchJSON("/api/auto-switch/events"),
+    ])
+    if (seq !== state.autoSwitch.seq) return
+    applySwitchSettings(settings)
+    state.autoSwitch.events = Array.isArray(events) ? events : []
+    state.autoSwitch.groups = mergeAutoSwitchGroups(groups, state.autoSwitch.groupTargets)
+    syncAutoSwitchForm()
+    state.autoSwitch.groupsReady = state.autoSwitch.groups.length > 0
+    elements.autoSwitchSaveBtn.disabled = !state.autoSwitch.groupsReady
+  } catch {
+    if (seq !== state.autoSwitch.seq) return
+    elements.autoSwitchGroupsBody.innerHTML = '<tr><td colspan="5" class="empty">策略组暂不可用</td></tr>'
+    elements.autoSwitchError.textContent = "未能完整读取配置，已暂停保存。请检查控制器连接后刷新策略组。"
+  } finally {
+    if (seq === state.autoSwitch.seq) elements.autoSwitchRefreshBtn.disabled = false
+  }
 }
 
 function collectAutoSwitchGroupTargets() {
   const rows = Array.from(elements.autoSwitchGroupsBody.querySelectorAll("tr[data-group-name]"))
-  return rows.map((row) => {
+  const targets = rows.map((row) => {
     const groupName = row.dataset.groupName || ""
     const enabled = row.querySelector(".auto-switch-group-enabled")?.checked || false
     const targetProxy = row.querySelector(".auto-switch-target-select")?.value || ""
     return { groupName, enabled, targetProxy }
   })
+  const seen = new Set(targets.map((target) => target.groupName))
+  return targets.concat(state.autoSwitch.groupTargets.filter((target) => !seen.has(target.groupName)))
 }
 
 async function loadSettings() {
-  const [settings, grouping, directFilter, retention] = await Promise.all([
-    fetchJSON("/api/settings/mihomo"),
-    fetchJSON("/api/settings/domain-grouping"),
-    fetchJSON("/api/settings/direct-traffic-filter"),
-    fetchJSON("/api/settings/retention"),
-  ])
-  state.mihomoSettings = {
-    url: settings.url || "",
-    secret: settings.secret || "",
+  if (state.localControls) {
+    const settings = await fetchJSON("/api/settings")
+    state.mihomoSettings = settings.mihomo
+    state.domainGroupingEnabled = settings.domainGroupingEnabled
+    state.filterDirectTraffic = settings.filterDirectTraffic
+    state.retentionDays = settings.retentionDays
   }
-  state.domainGroupingEnabled = Boolean(grouping.enabled)
-  state.filterDirectTraffic = Boolean(directFilter.enabled)
-  state.retentionDays = retention.days || 30
   syncModeUI()
   state.settingsRequired = requiresMihomoSetup()
   state.settingsOpen = state.settingsRequired
@@ -864,10 +883,12 @@ function openAutoSwitchPanel() {
   syncAutoSwitchForm()
   syncSettingsUI()
   syncAutoSwitchUI()
+  refreshAutoSwitchData()
   elements.autoSwitchThreshold.focus()
 }
 
 function closeAutoSwitchPanel() {
+  state.autoSwitch.seq++
   state.autoSwitchOpen = false
   syncAutoSwitchForm()
   syncAutoSwitchUI()
@@ -882,50 +903,41 @@ function handleModalClose(event) {
 async function saveSettings(event) {
   event.preventDefault()
 
-  const mihomoPayload = {
-    url: elements.settingsUrl.value.trim(),
-    secret: elements.settingsSecret.value.trim(),
+  const payload = {
+    mihomo: { url: elements.settingsUrl.value.trim(), secret: elements.settingsSecret.value.trim() },
+    domainGroupingEnabled: elements.domainGroupingEnabled.checked,
+    filterDirectTraffic: elements.filterDirectTraffic.checked,
+    retentionDays: Number(elements.retentionDays.value),
   }
-  const groupingPayload = { enabled: elements.domainGroupingEnabled.checked }
-  const directFilterPayload = { enabled: elements.filterDirectTraffic.checked }
-  const retentionDays = Math.max(1, Math.min(365, Number(elements.retentionDays.value) || 30))
-  const retentionPayload = { days: retentionDays }
-
   elements.settingsSaveBtn.disabled = true
-  setStatus("正在保存设置...")
-
+  elements.settingsError.textContent = ""
   try {
-    const [saved] = await Promise.all([
-      sendJSON("/api/settings/mihomo", "PUT", mihomoPayload),
-      sendJSON("/api/settings/domain-grouping", "PUT", groupingPayload),
-      sendJSON("/api/settings/direct-traffic-filter", "PUT", directFilterPayload),
-      sendJSON("/api/settings/retention", "PUT", retentionPayload),
-    ])
-    state.mihomoSettings = {
-      url: saved.url || "",
-      secret: saved.secret || "",
-    }
-    state.domainGroupingEnabled = groupingPayload.enabled
-    state.filterDirectTraffic = directFilterPayload.enabled
-    state.retentionDays = retentionDays
+    const saved = await sendJSON("/api/settings", "PUT", payload)
+    state.mihomoSettings = { ...payload.mihomo, url: saved.url }
+    state.domainGroupingEnabled = payload.domainGroupingEnabled
+    state.filterDirectTraffic = payload.filterDirectTraffic
+    state.retentionDays = payload.retentionDays
+    state.autoSwitch.seq++
+    state.autoSwitch.groupsReady = false
+    state.autoSwitch.groups = []
+    state.autoSwitch.events = []
     syncRangeOptions()
     state.settingsRequired = requiresMihomoSetup()
     state.settingsOpen = false
     syncSettingsForm()
     syncSettingsUI()
-    setStatus("设置已保存")
-    await refreshAutoSwitchData()
-    await loadData()
   } catch (error) {
-    console.error(error)
-    setStatus(error.message || "保存设置失败", true)
+    elements.settingsError.textContent = error.message || "保存设置失败，请重试。"
+    return
   } finally {
     elements.settingsSaveBtn.disabled = false
   }
+  await loadData()
 }
 
 async function saveAutoSwitchSettings(event) {
   event.preventDefault()
+  if (!state.autoSwitch.groupsReady || elements.autoSwitchSaveBtn.disabled) return
 
   const payload = {
     enabled: elements.autoSwitchEnabled.checked,
@@ -937,16 +949,12 @@ async function saveAutoSwitchSettings(event) {
   }
 
   elements.autoSwitchSaveBtn.disabled = true
-  setStatus("正在保存自动切换配置...")
+  elements.autoSwitchRefreshBtn.disabled = true
+  elements.autoSwitchError.textContent = ""
 
   try {
     const saved = await sendJSON("/api/auto-switch/settings", "PUT", payload)
-    state.autoSwitch.enabled = Boolean(saved.enabled)
-    state.autoSwitch.thresholdBytesPerMinute = Number(saved.thresholdBytesPerMinute || 0)
-    state.autoSwitch.cooldownSeconds = Number(saved.cooldownSeconds || 0)
-    state.autoSwitch.restoreEnabled = Boolean(saved.restoreEnabled)
-    state.autoSwitch.restoreQuietMinutes = Number(saved.restoreQuietMinutes || 0)
-    state.autoSwitch.groupTargets = Array.isArray(saved.groupTargets) ? saved.groupTargets : []
+    applySwitchSettings(saved)
     state.autoSwitch.groups = mergeAutoSwitchGroups(state.autoSwitch.groups, state.autoSwitch.groupTargets)
     state.autoSwitchOpen = false
     syncAutoSwitchForm()
@@ -955,9 +963,10 @@ async function saveAutoSwitchSettings(event) {
     setStatus("自动切换配置已保存")
   } catch (error) {
     console.error(error)
-    setStatus(error.message || "保存自动切换配置失败", true)
+    elements.autoSwitchError.textContent = error.message || "保存自动切换配置失败"
   } finally {
-    elements.autoSwitchSaveBtn.disabled = false
+    elements.autoSwitchRefreshBtn.disabled = false
+    elements.autoSwitchSaveBtn.disabled = !state.autoSwitch.groupsReady
   }
 }
 
@@ -1203,7 +1212,7 @@ function renderTrend(points) {
   const canvas = elements.trendCanvas
   const dpr = window.devicePixelRatio || 1
   const rect = canvas.getBoundingClientRect()
-  const width = Math.max(320, Math.floor(rect.width || 860))
+  const width = Math.max(160, Math.floor(rect.width || 860))
   const height = Math.max(80, Math.floor(rect.height || 260))
   canvas.width = width * dpr
   canvas.height = height * dpr
@@ -1481,8 +1490,10 @@ async function loadData({ silent = false, initial = false } = {}) {
   const seq = ++state.loadSeq
   state.secondarySeq++
   state.detailSeq++
+  const previous = getTimeRange()
   updateCustomInputs()
   const { start, end } = getTimeRange()
+  if (previous.start !== start || previous.end !== end) silent = false
   if (!silent) {
     state.primaryRows = []
     renderCards([])
@@ -1508,7 +1519,7 @@ async function loadData({ silent = false, initial = false } = {}) {
     const summary = state.mode === "summary" ? "1" : ""
     const [rows, catalog] = await Promise.all([
       fetchJSON("/api/traffic/aggregate", { dimension: elements.dimension.value, start, end, summary }),
-      initial ? null : fetchJSON("/api/devices"),
+      initial ? null : loadCatalog(),
     ])
     if (seq !== state.loadSeq) return
     if (catalog) applyDeviceCatalog(catalog)
@@ -1517,7 +1528,7 @@ async function loadData({ silent = false, initial = false } = {}) {
     if (seq !== state.loadSeq) return
     state.lastRefresh = Date.now()
     elements.lastRefresh.textContent = `更新于 ${new Date(state.lastRefresh).toTimeString().slice(0, 8)}`
-    elements.lastRefresh.title = "页面可见时每 30 秒刷新"
+    elements.lastRefresh.title = "页面可见时每 10 秒刷新"
     setStatus("")
   } catch (error) {
     if (seq !== state.loadSeq) return
@@ -1562,9 +1573,6 @@ elements.dataSource.addEventListener("change", () => {
   syncSettingsUI()
   syncAutoSwitchUI()
   elements.refreshBtn.disabled = false
-  if (canUseLocalControls() && !state.settingsRequired) {
-    refreshAutoSwitchData().catch(console.error)
-  }
   loadData()
 })
 
@@ -1627,19 +1635,7 @@ elements.autoRestoreEnabled.addEventListener("change", () => {
 elements.autoSwitchCancelBtn.addEventListener("click", closeAutoSwitchPanel)
 elements.autoSwitchCloseBtn.addEventListener("click", closeAutoSwitchPanel)
 elements.autoSwitchModal.addEventListener("click", handleModalClose)
-elements.autoSwitchRefreshBtn.addEventListener("click", async () => {
-  elements.autoSwitchRefreshBtn.disabled = true
-  setStatus("正在刷新可控策略组...")
-  try {
-    await loadAutoSwitchGroups()
-    setStatus("可控策略组已刷新")
-  } catch (error) {
-    console.error(error)
-    setStatus(error.message || "刷新可控策略组失败", true)
-  } finally {
-    elements.autoSwitchRefreshBtn.disabled = false
-  }
-})
+elements.autoSwitchRefreshBtn.addEventListener("click", refreshAutoSwitchData)
 elements.refreshBtn.addEventListener("click", loadData)
 elements.clearScope.addEventListener("click", () => {
   state.focus = null
@@ -1720,18 +1716,25 @@ async function initializeApp() {
   syncAutoSwitchUI()
 
   try {
-    applyDeviceCatalog(await fetchJSON("/api/devices"), true)
-    await loadSettings()
     const stored = loadStoredRange()
+    if (stored === "86400000") elements.range.value = stored
+    updateCustomInputs()
+    applyDeviceCatalog(await loadCatalog(), true)
+    await loadSettings()
     if (stored && stored !== "-1" && Array.from(elements.range.options).some((option) => option.value === stored && !option.hidden)) {
       elements.range.value = stored
     }
     updateCustomInputs()
-    if (canUseLocalControls() && !state.settingsRequired) refreshAutoSwitchData().catch(console.error)
+    if (state.localControls && state.mihomoSettings.url) {
+      const seq = state.autoSwitch.seq
+      fetchJSON("/api/auto-switch/settings").then((settings) => {
+        if (seq === state.autoSwitch.seq) applySwitchSettings(settings)
+      }).catch(console.warn)
+    }
     await loadData({ initial: true })
     window.setInterval(refreshVisible, REFRESH_MS)
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && Date.now() - state.lastRefresh >= REFRESH_MS) refreshVisible()
+      if (!document.hidden) refreshVisible()
     })
   } catch (error) {
     elements.lastRefresh.textContent = "加载失败"

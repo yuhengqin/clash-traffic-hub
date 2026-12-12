@@ -238,7 +238,7 @@ func TestQueryAggregateIncludesBufferedData(t *testing.T) {
 		},
 	})
 
-	svc.aggregateBuffer["pending"] = &aggregatedEntry{
+	svc.aggregateBuffer[bucketKey{}] = &aggregatedEntry{
 		BucketStart:   120_000,
 		BucketEnd:     180_000,
 		SourceIP:      "192.168.1.2",
@@ -378,7 +378,7 @@ func TestQueryTrendIncludesBufferedData(t *testing.T) {
 		{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "a.com", Process: "chrome", Outbound: "NodeA", Chains: `["DIRECT"]`, Upload: 10, Download: 20, Count: 1},
 	})
 
-	svc.aggregateBuffer["pending"] = &aggregatedEntry{
+	svc.aggregateBuffer[bucketKey{}] = &aggregatedEntry{
 		BucketStart:   60_000,
 		BucketEnd:     120_000,
 		SourceIP:      "192.168.1.2",
@@ -417,7 +417,7 @@ func TestHandleLogsClearsAggregatesAndBuffer(t *testing.T) {
 	insertTestAggregates(t, svc.db, []aggregatedEntry{
 		{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "a.com", Process: "chrome", Outbound: "NodeA", Chains: `["DIRECT"]`, Upload: 100, Download: 200, Count: 1},
 	})
-	svc.aggregateBuffer["pending"] = &aggregatedEntry{BucketStart: 60_000, BucketEnd: 120_000, SourceIP: "192.168.1.2"}
+	svc.aggregateBuffer[bucketKey{}] = &aggregatedEntry{BucketStart: 60_000, BucketEnd: 120_000, SourceIP: "192.168.1.2"}
 	if _, err := svc.db.Exec(`
 		INSERT INTO traffic_summary
 		(bucket_start, bucket_end, dimension, label, secondary_label, upload, download, count)
@@ -546,7 +546,7 @@ func TestHandleConnectionDetailsReturnsGroupedDetails(t *testing.T) {
 func TestHandleConnectionDetailsIncludesBufferedData(t *testing.T) {
 	svc := newTestService(t)
 
-	svc.aggregateBuffer["pending"] = &aggregatedEntry{
+	svc.aggregateBuffer[bucketKey{}] = &aggregatedEntry{
 		BucketStart:   120_000,
 		BucketEnd:     180_000,
 		SourceIP:      "192.168.1.2",
@@ -595,6 +595,9 @@ func TestNormalizeHost(t *testing.T) {
 		{"localhost", "localhost"},
 		{"example.com:443", "example.com"},
 		{"sub.sub.example.com", "example.com"},
+		{"files.alpha.com.cn", "alpha.com.cn"},
+		{"api.beta.com.cn", "beta.com.cn"},
+		{"store.example.co.uk", "example.co.uk"},
 	}
 	for _, c := range cases {
 		got := normalizeHost(c.input)
@@ -878,7 +881,7 @@ func TestQueryAggregateRuleDimension(t *testing.T) {
 		{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "t.me", Outbound: "NodeA", Chains: `["NodeA"]`, RuleGroup: "geosite:telegram", Upload: 50, Download: 80, Count: 2},
 		{BucketStart: 0, BucketEnd: 60_000, SourceIP: "192.168.1.2", Host: "223.5.5.5", Outbound: "DIRECT", Chains: `["DIRECT"]`, RuleGroup: "geoip:CN", Upload: 10, Download: 20, Count: 1},
 	})
-	svc.aggregateBuffer["pending"] = &aggregatedEntry{
+	svc.aggregateBuffer[bucketKey{}] = &aggregatedEntry{
 		BucketStart: 60_000, BucketEnd: 120_000, SourceIP: "192.168.1.2", Host: "example.com", Outbound: "NodeA", Chains: `["NodeA"]`, RuleGroup: "geosite:telegram", Upload: 7, Download: 9, Count: 1,
 	}
 
