@@ -145,10 +145,8 @@ func (s *service) shareTraffic(next func(*http.Request) trafficResult) http.Hand
 		key := r.URL.Path + "?" + r.URL.RawQuery
 		end := parseInt64(r.URL.Query().Get("end"), 0)
 		// 实时区间和账期只合并在途请求，不跨刷新保存。
-		if r.URL.Path == "/api/traffic/plan" {
+		if r.URL.Path == "/api/traffic/plan" || end >= now.Truncate(time.Minute).UnixMilli() {
 			key += "\x00" + strconv.FormatInt(now.UnixMilli()/minuteMS, 10)
-			end = 0
-		} else if end >= now.Truncate(time.Minute).UnixMilli() {
 			end = 0
 		}
 		g := &s.reads

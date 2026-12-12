@@ -245,31 +245,42 @@ func TestInFlightReadCannotRepopulateInvalidatedHistory(t *testing.T) {
 	}
 }
 
-func TestSharedUsageRespectsNewPeriod(t *testing.T) {
-	now := time.Date(2026, 3, 31, 23, 59, 59, 0, time.UTC)
-	s := &service{now: func() time.Time { return now }}
-	var calls atomic.Int32
-	started, release := make(chan struct{}), make(chan struct{})
-	h := s.shareTraffic(func(r *http.Request) trafficResult {
-		n := calls.Add(1)
-		if n == 1 {
-			close(started)
-			<-release
-		}
-		return trafficResult{200, n}
-	})
-	get := func() string {
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, localTestRequest("GET", "/api/traffic/plan?period=current", nil))
-		return w.Body.String()
-	}
-	first := make(chan string, 1)
-	go func() { first <- get() }()
-	<-started
-	now = now.Add(time.Second)
-	second := get()
-	close(release)
-	if <-first != "1\n" || second != "2\n" {
-		t.Fatal("usage crossed reset boundary")
+func TestInFlightReadsRespectMinuteBoundary(t *testing.T) {
+	for _, path := range []string{"/api/traffic/plan?period=current", "/api/traffic/trend?start=1&end=1900000000000"} {
+		t.Run(path, func(t *testing.T) {
+			now := time.Date(2026, 3, 31, 23, 59, 59, 0, time.UTC)
+			s := &service{now: func() time.Time { return now }}
+			var calls atomic.Int32
+			started, release := make(chan struct{}), make(chan struct{})
+			h := s.shareTraffic(func(r *http.Request) trafficResult {
+				n := calls.Add(1)
+				if n == 1 {
+					close(started)
+					<-release
+				}
+				return trafficResult{200, n}
+			})
+			get := func() string {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, localTestRequest("GET", path, nil))
+				return w.Body.String()
+			}
+			first := make(chan string, 1)
+			go func() { first <- get() }()
+			<-started
+			now = now.Add(time.Second)
+			result := make(chan string, 1)
+			go func() { result <- get() }()
+			select {
+			case second := <-result:
+				close(release)
+				if <-first != "1\n" || second != "2\n" {
+					t.Fatal("request crossed minute boundary")
+				}
+			case <-time.After(time.Second):
+				close(release)
+				t.Fatal("new request joined a stale read")
+			}
+		})
 	}
 }

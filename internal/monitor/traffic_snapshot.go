@@ -22,6 +22,10 @@ type trafficSnapshot struct {
 func (s *service) readTraffic(ctx context.Context, start, end int64, device []string) (*trafficSnapshot, error) {
 	s.trafficMu.RLock()
 	defer s.trafficMu.RUnlock()
+	return s.readTrafficLocked(ctx, start, end, device)
+}
+
+func (s *service) readTrafficLocked(ctx context.Context, start, end int64, device []string) (*trafficSnapshot, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -164,31 +163,35 @@ func (s *service) handlePlan(r *http.Request) trafficResult {
 	if period != "" && period != "current" && period != "previous" {
 		return trafficResult{400, errors.New("请选择本周期或上周期")}
 	}
-	q, err := s.readTraffic(r.Context(), 0, math.MaxInt64, nil)
-	if err != nil {
-		return trafficResult{500, errors.New("无法读取套餐用量")}
-	}
-	defer q.tx.Rollback()
-	if q.plan == nil {
+	// 同一把锁保护账期选择和快照，避免另一个周期的缓冲记录影响覆盖率。
+	s.trafficMu.RLock()
+	if s.plan == nil {
+		s.trafficMu.RUnlock()
 		return trafficResult{200, nil}
 	}
 	now := s.currentTime()
-	c := q.plan.cycles(now)
+	c := s.plan.cycles(now)
 	start, end := c.Current, c.Next
 	if period == "previous" {
 		start, end = c.Previous, c.Current
 	}
-	usage, err := q.usage(r.Context(), start, end, now.UnixMilli())
+	until := min(end, now.UnixMilli()+1)
+	q, err := s.readTrafficLocked(r.Context(), start, until-1, nil)
+	s.trafficMu.RUnlock()
+	if err != nil {
+		return trafficResult{500, errors.New("无法读取套餐用量")}
+	}
+	defer q.tx.Rollback()
+	usage, err := q.usage(r.Context(), start, end, until)
 	if err != nil {
 		return trafficResult{500, errors.New("无法读取套餐用量")}
 	}
 	return trafficResult{200, usage}
 }
 
-func (q *trafficSnapshot) usage(ctx context.Context, start, end, now int64) (planUsage, error) {
+func (q *trafficSnapshot) usage(ctx context.Context, start, end, until int64) (planUsage, error) {
 	p := q.plan
 	u := planUsage{Start: start, End: end, Quota: p.QuotaBytes, Zone: p.TimeZone}
-	until := min(end, now+1)
 	plan, err := q.selectRange(ctx, start, until-1, 0, 0)
 	if err != nil {
 		return u, err

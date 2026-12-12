@@ -159,3 +159,28 @@ func TestCoverageUnchangedAcrossFlushAfterControllerRemoved(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageIgnoresBufferedSamplesOutsidePeriod(t *testing.T) {
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	s := newSyncTestService(t, "hub", true, now)
+	var err error
+	s.plan, err = parsePlan([]byte(`{"quotaBytes":1000,"resetDay":1,"timeZone":"UTC","include":["proxy"]}`))
+	mustOK(t, err)
+	c := s.plan.cycles(now)
+	_, err = s.db.Exec(`INSERT INTO devices(device_id) VALUES ('remote');
+ WITH RECURSIVE h(at) AS (SELECT ? UNION ALL SELECT at+3600000 FROM h WHERE at+3600000<?)
+ INSERT INTO observations SELECT at,'remote',(1<<60)-1 FROM h`, c.Previous, c.Current)
+	mustOK(t, err)
+	mustOK(t, s.addToAggregateBuffer([]trafficLog{{Host: "now.test", Upload: 8, Outbound: "proxy"}}, now.UnixMilli()))
+	s.observed = map[int64]bool{now.Add(-time.Minute).UnixMilli(): true}
+	h := s.routes()
+	for _, phase := range []string{"before", "after"} {
+		if phase == "after" {
+			mustOK(t, s.flushAggregateBuffer())
+		}
+		u := readSyncResponse[planUsage](t, syncTestRequest(t, h, "GET", "/api/traffic/plan?period=previous", nil))
+		if u.Coverage != "observed" || u.Used != 0 {
+			t.Errorf("%s flush: %+v", phase, u)
+		}
+	}
+}
