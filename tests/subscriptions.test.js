@@ -10,7 +10,7 @@ test("倍率保留千分位与节点名内的等号", () => {
 test("缺失来源、边界和采样不能生成预测", () => {
   const v = { start: 10, end: 1010, until: 510, quotaBytes: 1000, usedBytes: 400, forecast: 800, days: [], coverage: "observed" }
   assert.equal(projection(v).current, 500)
-  for (const condition of [{ historyGap: true }, { missingSourceBytes: 1 }, { coverage: "partial" }, { inexact: true }]) {
+  for (const condition of [{ pending: true }, { historyGap: true }, { missingSourceBytes: 1 }, { coverage: "partial" }, { inexact: true }]) {
     assert.equal(projection({ ...v, ...condition }), undefined)
     assert.equal(usageKnown({ ...v, ...condition, usedBytes: 0 }), false)
   }
