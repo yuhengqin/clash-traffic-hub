@@ -27,6 +27,7 @@ func NormalizeDeviceID(value string) string {
 }
 
 type Bucket struct {
+	Meter            *Meter `json:"meter,omitempty"`
 	ObservedOnly     bool   `json:"observedOnly,omitempty"`
 	BucketStart      int64  `json:"bucketStart"`
 	AgentBucketStart int64  `json:"agentBucketStart"`
@@ -84,6 +85,7 @@ func (a Ack) Confirms(batch Batch) bool {
 }
 
 type HubTime struct {
+	Metering        bool   `json:"metering"`
 	ProtocolVersion int    `json:"protocolVersion"`
 	ServerTimeMS    int64  `json:"serverTimeMs"`
 	WaitMS          int64  `json:"waitMs"`
@@ -110,6 +112,9 @@ func (b Batch) Validate(local string) error {
 		return errors.New("invalid heartbeat")
 	}
 	for _, row := range b.Buckets {
+		if row.Meter != nil && (!row.ObservedOnly || !row.Meter.Valid()) {
+			return errors.New("invalid meter bucket")
+		}
 		if row.BucketStart <= 0 || row.BucketStart > math.MaxInt64-24*60*minuteMS ||
 			row.BucketEnd != row.BucketStart+minuteMS || row.Upload < 0 || row.Download < 0 || row.Count < 0 ||
 			row.AgentBucketStart <= 0 || row.AgentBucketStart%minuteMS != 0 || row.BucketStart%minuteMS != 0 ||

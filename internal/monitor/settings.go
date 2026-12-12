@@ -158,6 +158,7 @@ func (s *service) setMihomoSettingsLocked(settings mihomoSettings) {
 		s.lastConnections = make(map[string]connectionCounters)
 		s.collectorBaselineReady = false
 		s.samplingStatus = ""
+		s.lastSampleMS = 0
 		s.lastUploadTotal = 0
 		s.lastDownloadTotal = 0
 	}

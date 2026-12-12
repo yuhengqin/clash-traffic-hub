@@ -138,7 +138,7 @@ func (s *service) checkHub(ctx context.Context, client *http.Client, wait time.D
 		return err
 	}
 	if resp.StatusCode != http.StatusOK || len(data) > 4096 || json.Unmarshal(data, &result) != nil ||
-		result.ProtocolVersion != replication.ProtocolVersion || result.ServerTimeMS <= 0 || result.HubID == "" || result.WaitMS < 0 || result.WaitMS > wait.Milliseconds()+2000 {
+		!result.Metering || result.ProtocolVersion != replication.ProtocolVersion || result.ServerTimeMS <= 0 || result.HubID == "" || result.WaitMS < 0 || result.WaitMS > wait.Milliseconds()+2000 {
 		return errors.New("无法验证 Hub，请检查地址并先升级 Hub")
 	}
 	s.clockOffsetMS = result.Offset(t0, s.currentTime().UnixMilli(), s.clockOffsetMS)
@@ -252,7 +252,9 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 		       chains, rule_group, upload, download, count, sync_ver,0
  FROM traffic_aggregated WHERE device_id = ?1 AND sync_ver > ?2 AND sync_ver>0
  UNION ALL SELECT bucket_start,bucket_start+60000,'','','','','','[]','unknown',0,0,0,sync_ver,1
- FROM idle_uploads WHERE device_id=?1 AND sync_ver>?2 ORDER BY sync_ver ASC LIMIT ?3
+ FROM idle_uploads WHERE device_id=?1 AND sync_ver>?2
+ UNION ALL SELECT bucket_start,bucket_start+60000,'','','','','','[]','unknown',0,0,0,sync_ver,2
+ FROM meter_minutes WHERE device_id=?1 AND sync_ver>?2 AND sync_ver>0 ORDER BY sync_ver ASC LIMIT ?3
 	`, device, cursor, replication.BatchSize+1)
 	if err != nil {
 		return replication.Batch{}, 0, err
@@ -266,9 +268,17 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 			break
 		}
 		var b replication.Bucket
+		var kind int
 		if err := rows.Scan(&b.BucketStart, &b.BucketEnd, &b.SourceIP, &b.Host, &b.DestinationIP, &b.Process,
-			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax, &b.ObservedOnly); err != nil {
+			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax, &kind); err != nil {
 			return replication.Batch{}, 0, err
+		}
+		b.ObservedOnly = kind != 0
+		if kind == 2 {
+			b.Meter, err = readMeter(ctx, tx, device, batchMax)
+			if err != nil {
+				return replication.Batch{}, 0, err
+			}
 		}
 		b.AgentBucketStart = b.BucketStart
 		b.BucketStart += shift

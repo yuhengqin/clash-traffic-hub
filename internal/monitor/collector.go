@@ -7,6 +7,8 @@ import (
 	"log"
 	"strings"
 	"time"
+
+	"traffic-monitor/internal/replication"
 )
 
 type trafficLog struct {
@@ -90,6 +92,7 @@ func (s *service) collectOnce(ctx context.Context) {
 		s.lastUploadTotal = resp.UploadTotal
 		s.lastDownloadTotal = resp.DownloadTotal
 		s.collectorBaselineReady = true
+		s.lastSampleMS = s.currentTime().UnixMilli()
 		s.samplingStatus = "baseline"
 		s.mu.Unlock()
 		return
@@ -126,7 +129,21 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 
 	s.mu.Lock()
 	reset := payload.UploadTotal < s.lastUploadTotal || payload.DownloadTotal < s.lastDownloadTotal
+	meter := replication.Meter{Samples: 1}
+	interval := s.cfg.PollInterval
+	if interval <= 0 {
+		interval = defaultPollInterval
+	}
+	if s.lastSampleMS > 0 && (nowMS < s.lastSampleMS || nowMS-s.lastSampleMS > 2*interval.Milliseconds()) {
+		meter.Gaps = 1
+	}
+	s.lastSampleMS = nowMS
+	if !reset {
+		meter.ControllerUp = payload.UploadTotal - s.lastUploadTotal
+		meter.ControllerDown = payload.DownloadTotal - s.lastDownloadTotal
+	}
 	if reset {
+		meter.Resets = 1
 		log.Printf("detected Mihomo counter reset, clearing in-memory baselines")
 	}
 	if reset || len(s.lastConnections) == 0 {
@@ -158,7 +175,31 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		if uploadDelta == 0 && downloadDelta == 0 {
 			continue
 		}
-		if s.filterDirectTraffic && isDirectConnection(conn.Chains) {
+		filtered := s.filterDirectTraffic && isDirectConnection(conn.Chains)
+		// 总量回退的这一帧仅沿用原排行语义，不能将重置前后的流量硬凑成差额。
+		if !reset {
+			meter.LinkedUp += uploadDelta
+			meter.LinkedDown += downloadDelta
+			explicit, known := false, false
+			for _, hop := range conn.Chains {
+				hop = strings.TrimSpace(hop)
+				explicit = explicit || strings.EqualFold(hop, directOutboundName)
+				known = known || hop != ""
+			}
+			if explicit {
+				meter.DirectUp += uploadDelta
+				meter.DirectDown += downloadDelta
+			}
+			if !known {
+				meter.UnknownUp += uploadDelta
+				meter.UnknownDown += downloadDelta
+			}
+			if filtered {
+				meter.FilteredUp += uploadDelta
+				meter.FilteredDown += downloadDelta
+			}
+		}
+		if filtered {
 			continue
 		}
 		if logs == nil {
@@ -192,16 +233,31 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 	}
 	s.mu.Unlock()
 
+	s.trafficMu.Lock()
+	if s.meters == nil {
+		s.meters = make(map[int64]replication.Meter)
+	}
+	at := nowMS / minuteMS * minuteMS
+	total := s.meters[at]
+	total.Add(meter)
+	s.meters[at] = total
 	if len(logs) == 0 {
-		s.trafficMu.Lock()
 		if s.observed == nil {
 			s.observed = make(map[int64]bool)
 		}
 		s.observed[nowMS/minuteMS*minuteMS] = true
 		s.reads.invalidate(nowMS / hourMS * hourMS)
+		if meter.ControllerUp > 0 || meter.ControllerDown > 0 {
+			select {
+			case s.sampled <- struct{}{}:
+			default:
+			}
+		}
 		s.trafficMu.Unlock()
 	} else {
-		if err := s.addToAggregateBuffer(logs, nowMS); err != nil {
+		err := s.addToAggregateBufferLocked(logs, nowMS)
+		s.trafficMu.Unlock()
+		if err != nil {
 			return err
 		}
 		select {

@@ -6,12 +6,14 @@ import { canUseLocalControls, openSettings, state } from "../core/store.ts"
 import { refresh } from "../core/dashboard.ts"
 import { deviceName, health } from "../core/labels.ts"
 import { formatDateTime, formatRelativeTime } from "../core/utils.ts"
+import Meter from "../features/Meter.vue"
 import logo from "../favicon.svg"
 
 defineProps<{ dark: boolean }>()
 defineEmits<{ toggleTheme: [] }>()
 const { runtime, settings, data, autoSwitch } = state
 const statusOpen = ref(false)
+const meterOpen = ref(false)
 const statusButton = ref<HTMLButtonElement>()
 const refreshed = ref(false)
 let timer: number
@@ -75,7 +77,10 @@ const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" :
             <p>最近流量　{{ device.lastBucketEnd > 60000 ? formatDateTime(device.lastBucketEnd - 60000) : "暂无" }}</p>
           </div>
           <p v-if="runtime.hubMode">在线表示服务可访问或设备最近联系过中心。是否有新流量，请查看最近流量上报时间。</p>
-          <p>看板{{ updated }}</p>
+          <div class="row spread">
+            <span class="muted">看板{{ updated }}</span>
+            <button class="link" id="meterBtn" aria-haspopup="dialog" @click="closeStatus(); meterOpen = true">查看流量对账</button>
+          </div>
         </section>
       </NPopover>
       <span id="lastRefresh" class="muted" :title="runtime.lastUpdated ? formatDateTime(runtime.lastUpdated) : ''">{{ updated }}</span>
@@ -89,4 +94,5 @@ const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" :
       </button>
     </div>
   </header>
+  <Meter v-if="meterOpen" @close="meterOpen = false" />
 </template>

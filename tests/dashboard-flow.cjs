@@ -43,6 +43,10 @@ async function seed(origin) {
         chains: JSON.stringify(["自动选择", "香港 01"]), ruleGroup: "MATCH", outbound: "香港 01", count: 1,
       }
     })
+    if (id === "mac") buckets.push({
+      bucketStart: start, agentBucketStart: start, bucketEnd: start + minute, observedOnly: true, ruleGroup: "unknown",
+      meter: { samples: 3, controllerUp: 1024, controllerDown: 512, linkedUp: 2048, linkedDown: 4096 },
+    })
     const response = await fetch(origin + "/api/ingest/buckets", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -125,6 +129,14 @@ async function checkAnalysis(browser, origin, width, height) {
   await page.locator(".device-status").waitFor()
   await page.keyboard.press("Escape")
   await page.locator(".device-status").waitFor({ state: "hidden" })
+  await page.click("#deviceStatusSummary")
+  await page.click("#meterBtn")
+  await page.getByText("−4.50 KB", { exact: true }).waitFor()
+  await page.getByText("这段时间没有对账记录。").first().waitFor()
+  assert.equal(await page.locator("dialog").evaluate(el => el.scrollWidth > el.clientWidth), false)
+  if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: ".codex/meter-" + width + ".png" })
+  await page.keyboard.press("Escape")
+  await page.locator("dialog").waitFor({ state: "hidden" })
   await page.locator('[data-label="mac"]').click()
   await ready(page, "secondary")
   assert.equal(await page.locator("#totalValue").innerText(), "21.84 GB")
