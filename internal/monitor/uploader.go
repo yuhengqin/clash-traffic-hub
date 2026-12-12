@@ -124,6 +124,9 @@ func (s *service) checkHub(ctx context.Context, client *http.Client, wait time.D
 	if err != nil {
 		return err
 	}
+	if err := s.signUpload(req); err != nil {
+		return err
+	}
 	c := *client
 	c.Timeout = wait + 10*time.Second
 	t0 := s.currentTime().UnixMilli()
@@ -300,6 +303,9 @@ func (s *service) sendUpload(ctx context.Context, client *http.Client, payload r
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.uploadURL+"/api/ingest/buckets", bytes.NewReader(body))
 	if err != nil {
+		return err
+	}
+	if err := s.signUpload(req); err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")

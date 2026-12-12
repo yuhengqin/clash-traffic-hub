@@ -26,6 +26,13 @@ func (s *service) handleIngestBuckets(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("invalid json body"))
 		return
 	}
+	if s.cfg.Access != nil {
+		name, _, _ := r.BasicAuth()
+		if name != "agent."+payload.DeviceID {
+			writeError(w, http.StatusForbidden, errors.New("设备凭据与上报 ID 不匹配"))
+			return
+		}
+	}
 	if err := payload.Validate(localDeviceID(s.deviceID)); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

@@ -209,13 +209,21 @@ func (s *service) withCORS(next http.Handler) http.Handler {
 		if r.Method == http.MethodHead {
 			w = headResponseWriter{w}
 		}
-		if _, allowed := s.requestAccess(r); !allowed {
+		local, allowed := s.requestAccess(r)
+		if !allowed {
 			http.Error(w, "local access only", http.StatusForbidden)
 			return
 		}
+		if !s.authorize(w, r, local) {
+			return
+		}
+		scheme := "http://"
+		if r.TLS != nil {
+			scheme = "https://"
+		}
 		origin := r.Header.Get("Origin")
 		isTopNavigation := r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/index.html") && r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document"
-		if (origin != "" && origin != "http://"+r.Host) || (r.Header.Get("Sec-Fetch-Site") == "cross-site" && !isTopNavigation) {
+		if (origin != "" && origin != scheme+r.Host) || (r.Header.Get("Sec-Fetch-Site") == "cross-site" && !isTopNavigation) {
 			http.Error(w, "cross-origin access denied", http.StatusForbidden)
 			return
 		}
