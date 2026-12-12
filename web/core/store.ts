@@ -1,10 +1,15 @@
-import { formatPercent } from "./utils.js"
+import { computed, reactive, shallowReactive } from "vue"
+import { formatPercent } from "./utils.ts"
+import type {
+  Analysis, Bounds, Catalog, Dimension, Device, Filters, Lists, ListState, Mode, Navigation,
+  OriginalRange, PlotPoint, Preset, Range, Region, Settings, Snapshot,
+} from "./models.ts"
 
 const MINUTE = 60000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
-const dimensions = { device: "设备", process: "应用", host: "主机", outbound: "代理", rule: "规则" }
-const days = { "3d": 3, "7d": 7, "15d": 15, "30d": 30 }
+export const dimensions = { device: "设备", process: "应用", host: "主机", outbound: "代理", rule: "规则" }
+const days: Record<string, number> = { "3d": 3, "7d": 7, "15d": 15, "30d": 30 }
 const keys = {
   dimension: "traffic-monitor:selected-dimension",
   range: "traffic-monitor:selected-range",
@@ -12,7 +17,7 @@ const keys = {
   device: "traffic-monitor:data-source",
 }
 
-function preference(key, value) {
+function preference(key: keyof typeof keys, value?: string) {
   if (typeof window === "undefined") return null
   try {
     if (value === undefined) return window.localStorage.getItem(keys[key])
@@ -24,18 +29,19 @@ function preference(key, value) {
 }
 
 /** 解析旧版毫秒预设。目录到达后以实际保留天数重新核对动态汇总选项。 */
-export function normalizeRange(value, summaryDays = 120) {
-  if (["1h", "today", "yesterday", "summaryMax"].includes(value)) return value
+export function normalizeRange(value: string | null | undefined, summaryDays = 120): Preset {
+  if (!value) return "today"
+  if (["1h", "today", "yesterday", "summaryMax"].includes(value)) return value as Preset
   if (value === "0") return "today"
   if (value === String(DAY)) return "yesterday"
   for (const [name, count] of Object.entries(days)) {
-    if (value === name || value === String(count * DAY)) return name
+    if (value === name || value === String(count * DAY)) return name as Preset
   }
   return value === String(summaryDays * DAY) ? "summaryMax" : "today"
 }
 
 /** 计算本地日历预设的左闭右开区间。近一小时包括当前分钟。 */
-export function presetRange(range, now = Date.now(), summaryDays = 120) {
+export function presetRange(range: Preset, now = Date.now(), summaryDays = 120) {
   if (range === "1h") {
     const endExclusive = (Math.floor(now / MINUTE) + 1) * MINUTE
     return { start: endExclusive - HOUR, endExclusive }
@@ -44,12 +50,12 @@ export function presetRange(range, now = Date.now(), summaryDays = 120) {
     : ["today", "yesterday"].includes(range) ? 1 : days[range]
   if (!Number.isInteger(count) || count < 1) throw new RangeError("时间预设无效")
   const date = new Date(now)
-  const midnight = offset => new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset).getTime()
+  const midnight = (offset: number) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset).getTime()
   const end = range === "yesterday" ? 0 : 1
   return { start: midnight(end - count), endExclusive: midnight(end) }
 }
 
-function validateRange(start, endExclusive) {
+function validateRange(start: number, endExclusive: number) {
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(endExclusive) || start <= 0 || endExclusive <= start) {
     throw new RangeError("请选择有效的起止时间，结束时间不能早于开始时间")
   }
@@ -57,17 +63,17 @@ function validateRange(start, endExclusive) {
 }
 
 /** 仅表单编辑时包含结束分钟。传入两个本地 datetime-local 字符串。 */
-export function inputRange(start, end) {
+export function inputRange(start: string, end: string) {
   return validateRange(new Date(start).getTime(), new Date(end).getTime() + MINUTE)
 }
 
 /** 将内部区间转换为后端使用的闭区间毫秒参数。 */
-export function toApiRange({ start, endExclusive }) {
+export function toApiRange({ start, endExclusive }: Bounds) {
   return { start, end: endExclusive - 1 }
 }
 
 /** 根据选区的精确跨度选择分钟、五分钟、小时或日桶。 */
-export function bucketSize(start, endExclusive) {
+export function bucketSize(start: number, endExclusive: number) {
   const span = endExclusive - start
   if (span <= HOUR) return MINUTE
   if (span <= DAY) return 5 * MINUTE
@@ -75,66 +81,52 @@ export function bucketSize(start, endExclusive) {
 }
 
 /** 向外扩展到完整 UTC 日，已对齐的右边界保持不变。 */
-export function expandToFullUTCDays(start, endExclusive) {
+export function expandToFullUTCDays(start: number, endExclusive: number) {
   return { start: Math.floor(start / DAY) * DAY, endExclusive: Math.ceil(endExclusive / DAY) * DAY }
 }
 
-function listDefaults() {
+function listDefaults(): ListState {
   return { search: "", sort: "total", order: "desc", page: 0 }
 }
 
 const savedRange = preference("range")
 const initialRange = normalizeRange(savedRange)
-const savedDimension = preference("dimension")
+const savedDimension = preference("dimension") ?? ""
 const initialMode = preference("mode") === "summary" ? "summary" : "detail"
 
-/**
- * 全局看板状态。focus、preview、secondary 均保存后端原始 label。
- * data.secondary 为二级分布，settings 仅保存在内存，runtime 保存请求与交互状态。
- */
-export const state = {
-  filters: { device: "all", range: initialRange, ...presetRange(initialRange), mode: initialMode },
+function freshLists(): Lists {
+  return { primary: listDefaults(), secondary: listDefaults(), detail: { page: 0 } }
+}
+
+// 流量列表整批替换，避免为每条明细创建响应式代理。
+export const state = reactive({
+  filters: { device: "all", range: initialRange, ...presetRange(initialRange), mode: initialMode } as Filters,
   analysis: {
     dimension: Object.hasOwn(dimensions, savedDimension) ? savedDimension : "device",
-    focus: null, preview: null, secondary: null, secondarySelected: false,
-  },
-  lists: { primary: listDefaults(), secondary: listDefaults(), detail: { page: 0 } },
-  data: { devices: [], trend: [], ranking: [], secondary: [], details: [] },
+    focus: null, secondary: null,
+  } as Analysis,
+  lists: freshLists(),
+  data: shallowReactive<Snapshot & { devices: Device[] }>({
+    devices: [], trend: [], ranking: [], secondary: [], details: [],
+  }),
   runtime: {
-    localDeviceId: null, localControls: false, hubMode: false,
-    loading: false, lastUpdated: null, error: null, errors: {}, notice: null, originalRangeSnapshot: null,
-    interactiveRegions: new Set(), deferredSnapshot: null,
-    series: { total: true, upload: true, download: true },
+    ready: false, loading: false, hubMode: false, localControls: false, localDeviceId: "",
+    lastUpdated: 0, catalogError: "", errors: {} as Partial<Record<Region, Error>>,
+    notice: "", originalRangeSnapshot: null as OriginalRange, revision: 0,
+    interactiveRegions: new Set<Region>(), deferred: shallowReactive<Partial<Snapshot>>({}),
   },
   settings: {
-    open: false, required: false, mihomo: null, domainGroupingEnabled: null,
-    filterDirectTraffic: null, retentionDays: 30,
+    open: false, required: false, mihomo: null as Settings["mihomo"] | null,
+    domainGroupingEnabled: false, filterDirectTraffic: null as boolean | null, retentionDays: 30,
   },
-  autoSwitch: {
-    open: false, enabled: null, groupsReady: false, draftTargets: null, editedFields: new Set(),
-    groups: [], events: [], groupTargets: [], thresholdBytesPerMinute: 0,
-    cooldownSeconds: 0, restoreEnabled: false, restoreQuietMinutes: 0,
-  },
-  mobile: { step: 0, selectedTimestamp: null },
-}
+  autoSwitch: { open: false, enabled: null as boolean | null },
+})
 
-const subscribers = new Set()
-
-/** 订阅 (state, reason)。query 请求新数据，selection 主动切换，data 后台刷新。返回退订函数。 */
-export function subscribe(listener) {
-  subscribers.add(listener)
-  return () => subscribers.delete(listener)
-}
-
-function notify(reason) {
-  for (const listener of subscribers) listener(state, reason)
-}
-
-function queryChanged(notice = null) {
-  state.runtime.notice = notice
-  state.runtime.deferredSnapshot = null
-  state.mobile.selectedTimestamp = null
-  notify("query")
+function queryChanged(notice = "") {
+  const { runtime } = state
+  runtime.notice = notice
+  runtime.deferred = shallowReactive({})
+  runtime.revision++
 }
 
 /** 当前可选的最长汇总天数，随本机明细保留期变化。 */
@@ -143,8 +135,9 @@ export function summaryMaxDays(current = state) {
 }
 
 /** 选择预设，或传入 setRange("custom", { start, endExclusive }) 设置精确区间。 */
-export function setRange(range, bounds, now = Date.now()) {
-  const interval = range === "custom" ? validateRange(bounds?.start, bounds?.endExclusive)
+export function setRange(range: Range, bounds?: Bounds, now = Date.now()) {
+  if (range === "custom" && !bounds) throw new RangeError("请选择起止时间")
+  const interval = range === "custom" ? validateRange(bounds!.start, bounds!.endExclusive)
     : presetRange(range, now, summaryMaxDays())
   Object.assign(state.filters, { range, ...interval })
   state.runtime.originalRangeSnapshot = null
@@ -160,7 +153,7 @@ export function refreshRange(now = Date.now()) {
 }
 
 /** 连续放大保留第一次操作之前的预设和精确边界。 */
-export function zoomToWindow(start, endExclusive) {
+export function zoomToWindow(start: number, endExclusive: number) {
   const interval = validateRange(start, endExclusive)
   const previous = state.filters
   state.runtime.originalRangeSnapshot ??= {
@@ -214,7 +207,7 @@ export function shouldRequestLive(current = state, now = Date.now(), visible = !
     && start <= now && now < endExclusive
 }
 
-function allowedDimension(dimension) {
+function allowedDimension(dimension: Dimension): Dimension {
   const { mode, device } = state.filters
   if (dimension === "device" && (!isMultiDeviceMode() || device !== "all")) {
     return mode === "summary" ? "host" : "process"
@@ -223,12 +216,12 @@ function allowedDimension(dimension) {
 }
 
 /** 初次按 URL、偏好、运行角色选择设备。刷新目录时不静默切换失联的设备。 */
-export function applyDeviceCatalog(catalog, now = Date.now()) {
+export function applyDeviceCatalog(catalog: Catalog, now = Date.now()) {
   if (!catalog?.localDeviceId || !Array.isArray(catalog.devices) ||
       !Number.isInteger(catalog.retentionDays) || catalog.retentionDays < 1 || catalog.retentionDays > 365) {
     throw new Error("无法读取设备列表，请刷新重试")
   }
-  const initial = state.runtime.localDeviceId === null
+  const initial = !state.runtime.localDeviceId
   const { devices, localDeviceId, localControls, hubMode, domainGroupingEnabled, retentionDays } = catalog
   Object.assign(state.runtime, {
     localDeviceId, localControls: isLoopbackHost() && localControls === true, hubMode: hubMode === true,
@@ -240,7 +233,7 @@ export function applyDeviceCatalog(catalog, now = Date.now()) {
   else available.add(localDeviceId)
   if (initial) {
     const requested = new URLSearchParams(window.location.search).get("device")
-    state.filters.device = [requested, preference("device")].find(id => available.has(id))
+    state.filters.device = [requested, preference("device")].find(id => id && available.has(id))
       ?? (hubMode ? "all" : localDeviceId)
     state.filters.range = normalizeRange(savedRange, summaryMaxDays())
     refreshRange(now)
@@ -249,7 +242,7 @@ export function applyDeviceCatalog(catalog, now = Date.now()) {
   state.analysis.dimension = allowedDimension(state.analysis.dimension)
 }
 
-function updateSource(device) {
+function updateSource(device: string) {
   const available = device === "all" ? isMultiDeviceMode()
     : device === state.runtime.localDeviceId || state.data.devices.some(item => item.deviceId === device)
   if (!available) throw new Error("所选设备暂不可用，请重新选择设备")
@@ -262,39 +255,32 @@ function updateSource(device) {
   }
 }
 
-/** 取消二级点选，恢复首项预览。轮询时只修改待提交的分析快照。 */
-export function clearSecondarySelection(previewFirstLabel = null, analysis = state.analysis) {
-  analysis.secondary = previewFirstLabel
-  analysis.secondarySelected = false
+export function setSecondary(label: string | null) {
+  if (state.filters.mode === "summary" || !state.analysis.focus) return
+  state.analysis.secondary = label
+  state.lists.detail.page = 0
+  queryChanged()
 }
 
-/** 只有用户点选过的二级项才需要在新时段缺失时保留。 */
-export function isSecondaryMissing(analysis, rows) {
-  return Boolean(analysis.secondarySelected && analysis.secondary &&
-    !rows.some(row => row.label === analysis.secondary))
-}
-
-function focusLabel({ dimension, focus }) {
+function focusLabel({ dimension, focus }: Analysis) {
   return dimension === "process" && (!focus || focus === "Unknown") ? "未知" : focus
 }
 
-function resetAnalysis(dimension, notice = null) {
-  Object.assign(state.analysis, { dimension, focus: null, preview: null })
-  clearSecondarySelection()
-  state.lists = { primary: listDefaults(), secondary: listDefaults(), detail: { page: 0 } }
-  state.mobile.step = 0
+function resetAnalysis(dimension: Dimension, notice = "") {
+  Object.assign(state.analysis, { dimension, focus: null, secondary: null })
+  state.lists = freshLists()
   queryChanged(notice)
 }
 
 /** 锁定单台设备或切回全部。设备切换清除依赖原范围的所有选择。 */
-export function setDevice(device) {
+export function setDevice(device: string) {
   if (device === state.filters.device) return
   updateSource(device)
   resetAnalysis(allowedDimension(state.analysis.dimension))
 }
 
 /** 应用分析仅提供细节。切到汇总时改用主机并清除应用条件。 */
-export function setMode(mode) {
+export function setMode(mode: Mode) {
   if (!["summary", "detail"].includes(mode) || state.filters.mode === mode) return
   state.filters.mode = mode
   preference("mode", mode)
@@ -307,18 +293,17 @@ export function setMode(mode) {
     return resetAnalysis(dimension, notice)
   }
   if (dimension !== analysis.dimension) return resetAnalysis(dimension)
-  clearSecondarySelection()
+  state.analysis.secondary = null
   state.lists.detail.page = 0
-  state.mobile.step = Math.min(1, state.mobile.step)
   queryChanged()
 }
 
 /** 仅设备聚焦可以跨维度继承。一次变更只发出一次 query 通知。 */
-export function setDimension(dimension) {
+export function setDimension(dimension: Dimension) {
   const { analysis, filters } = state
   if (!Object.hasOwn(dimensions, dimension) || dimension === analysis.dimension) return
   if (dimension === "device" && allowedDimension(dimension) !== "device") return
-  let notice = null
+  let notice = ""
   if (analysis.focus !== null) {
     if (analysis.dimension === "device") {
       updateSource(analysis.focus)
@@ -336,18 +321,16 @@ export function setDimension(dimension) {
 }
 
 /** 主动聚焦或传 null 清除。保留一级排行的搜索、排序和分页。 */
-export function setFocus(label) {
+export function setFocus(label: string | null) {
   if (label === state.analysis.focus) return
-  Object.assign(state.analysis, { focus: label, preview: null })
-  clearSecondarySelection()
-  if (label === null) state.mobile.step = 0
+  Object.assign(state.analysis, { focus: label, secondary: null })
   state.lists.secondary = listDefaults()
   state.lists.detail.page = 0
   queryChanged()
 }
 
 /** 应用明细已过期时，原子切换汇总口径，避免发送应用汇总查询。 */
-export function useArchiveSummary(dimension) {
+export function useArchiveSummary(dimension: "device" | "host") {
   if (dimension === "device" && isMultiDeviceMode()) updateSource("all")
   state.filters.mode = "summary"
   preference("mode", "summary")
@@ -366,13 +349,12 @@ export function clearFilters() {
 }
 
 /** 仅从本页的导航快照恢复分析上下文，不保存设置或请求数据。 */
-export function restoreNavigation(snapshot) {
-  const { filters, analysis, lists, mobileStep, originalRangeSnapshot } = snapshot
+export function restoreNavigation(snapshot: Navigation) {
+  const { filters, analysis, lists, originalRangeSnapshot } = snapshot
   updateSource(filters.device)
   Object.assign(state.filters, filters)
-  Object.assign(state.analysis, { secondarySelected: false }, analysis)
+  Object.assign(state.analysis, analysis)
   state.lists = lists
-  state.mobile.step = mobileStep
   state.runtime.originalRangeSnapshot = originalRangeSnapshot
   preference("dimension", analysis.dimension)
   preference("mode", filters.mode)
@@ -383,8 +365,8 @@ export function restoreNavigation(snapshot) {
 /** 从同一份筛选状态生成各请求的参数。无可用父项时对应下级返回 null。 */
 export function queryParams(current = state) {
   const { filters, analysis, settings } = current
-  const { dimension, focus, preview, secondary } = analysis
-  const primary = focus ?? preview
+  const { dimension, focus, secondary } = analysis
+  const primary = focus
   const range = { ...toApiRange(filters), summary: filters.mode === "summary" ? 1 : undefined }
   const byDevice = dimension === "host" && !settings.domainGroupingEnabled
   return {
@@ -402,7 +384,7 @@ export function queryParams(current = state) {
   }
 }
 
-function itemCount({ data, analysis, settings }) {
+function itemCount({ data, analysis, settings }: typeof state) {
   const { dimension, focus } = analysis
   const rows = focus ? data.secondary : data.ranking
   const count = rows.filter(row => row.total > 0).length
@@ -418,7 +400,7 @@ function itemCount({ data, analysis, settings }) {
 }
 
 /**
- * 从未筛选的完整排行与趋势生成 KPI 和 SVG 数据。plotPoints 保留时间轴位置，
+ * 从未筛选的完整排行与趋势生成 指标和趋势数据。plotPoints 保留时间轴位置，
  * future 或 archivedOnly 点不绘制。focusShare 为可直接显示的文案或 null。
  */
 export function computeDerivedMetrics(current = state, now = Date.now()) {
@@ -434,8 +416,9 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
     }
   }
   let upload = 0, download = 0, archivedBytes = 0, plottedBytes = 0, samples = 0
-  let peakPoint = null, hasArchived = archivedDays.size > 0, hasInProgress = false
-  const plotPoints = data.trend.map((point, index) => {
+  let peakPoint: PlotPoint | null = null, hasArchived = archivedDays.size > 0, hasInProgress = false
+  const plotPoints: PlotPoint[] = []
+  for (const [index, point] of data.trend.entries()) {
     upload += point.upload
     download += point.download
     hasArchived ||= Boolean(point.archived)
@@ -455,8 +438,8 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
       samples++
       if (!peakPoint || total > peakPoint.total) peakPoint = plot
     }
-    return plot
-  })
+    plotPoints.push(plot)
+  }
   const total = upload + download
   const rankingTotal = data.ranking.reduce((sum, row) => sum + row.total, 0)
   let focusShare = null
@@ -475,39 +458,27 @@ export function computeDerivedMetrics(current = state, now = Date.now()) {
   }
 }
 
-const regions = {
-  trend: "trend", ranking: "primaryList", secondary: "secondaryList", details: "detailCards",
-}
+export const metrics = computed(() => computeDerivedMetrics({
+  ...state, data: { ...state.data, ...state.runtime.deferred },
+}))
 
-/**
- * 接收通过请求序号校验的局部 data 更新。交互中的区域仅保留最新结果，
- * 其他区域立即通知渲染，目录续期和请求调度不依赖此锁。
- */
-export function applySnapshot(snapshot, immediate = false) {
+export const layer = computed(() => state.analysis.secondary !== null ? "details"
+  : state.analysis.focus !== null ? "secondary" : "ranking")
+
+/** 交互中的区域暂存本轮结果，其他区域（包括指标）可立即更新。 */
+export function applySnapshot(snapshot: Partial<Snapshot>, immediate = false) {
   const { runtime, data } = state
-  for (const [key, value] of Object.entries(snapshot)) {
-    if (!immediate && runtime.interactiveRegions.has(regions[key])) {
-      runtime.deferredSnapshot ??= {}
-      runtime.deferredSnapshot[key] = value
-    } else {
-      data[key] = value
-    }
+  for (const key of Object.keys(snapshot) as Region[]) {
+    const target = !immediate && runtime.interactiveRegions.has(key) ? runtime.deferred : data
+    Object.assign(target, { [key]: snapshot[key] })
+    if (target === data) delete runtime.deferred[key]
   }
-  // 空结果和全部区域被锁时，错误提示、KPI 与最后刷新时间仍需同步。
-  notify(immediate ? "selection" : "data")
 }
 
-/** 设置交互锁。区域释放时立即交付其最新缓冲，最后一把锁释放后清空缓冲。 */
-export function setInteractiveRegion(name, active) {
+export function setInteractiveRegion(name: Region, active: boolean) {
   const { runtime } = state
-  if (active) {
-    runtime.interactiveRegions.add(name)
-    return
-  }
-  const released = runtime.interactiveRegions.delete(name)
-  if (released && runtime.deferredSnapshot) {
-    const pending = runtime.deferredSnapshot
-    runtime.deferredSnapshot = null
-    applySnapshot(pending)
+  if (active) runtime.interactiveRegions.add(name)
+  else if (runtime.interactiveRegions.delete(name) && runtime.deferred[name]) {
+    applySnapshot({ [name]: runtime.deferred[name] })
   }
 }

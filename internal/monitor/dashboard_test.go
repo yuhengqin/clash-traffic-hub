@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
@@ -117,7 +118,7 @@ func dashboardReferences(t *testing.T, html []byte) map[string]string {
 
 func TestDashboardEntryPoint(t *testing.T) {
 	h := (&service{}).routes()
-	index, err := fs.ReadFile(webAssets, "web/index.html")
+	index, err := fs.ReadFile(webAssets, dashboardDir+"/index.html")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +128,7 @@ func TestDashboardEntryPoint(t *testing.T) {
 		t.Fatalf("首页别名 ETag %s，期望 %s", got, tag)
 	}
 	for _, want := range []string{
-		`<title>Clash Traffic Hub</title>`, "Clash Traffic Hub v2.7.1",
+		`<title>Clash Traffic Hub</title>`, "Clash Traffic Hub v2.8.0",
 		`href="https://github.com/yuhengqin/clash-traffic-hub"`, `href="/LICENSE"`,
 	} {
 		if !strings.Contains(page.Body.String(), want) {
@@ -141,7 +142,7 @@ func TestDashboardEntryPoint(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, err := fs.ReadFile(webAssets, "web"+u.Path)
+			body, err := fs.ReadFile(webAssets, dashboardDir+u.Path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,8 +162,8 @@ func TestDashboardEntryPoint(t *testing.T) {
 func TestDashboardAssetRoutes(t *testing.T) {
 	t.Setenv("TRAFFIC_MONITOR_LAN_HOST", "192.168.0.105")
 	h := (&service{hubMode: true}).routes()
-	var total int
-	missing := []string{"/styles/", "/core/", "/nonexistent.js", "/core/../index.html", "/api/traffic/%2e%2e/settings", "//index.html"}
+	var total, transfer int
+	missing := []string{"/app.js", "/App.vue", "/core/store.ts", "/assets/", "/styles/", "/core/", "/nonexistent.js", "/core/../index.html", "/api/traffic/%2e%2e/settings", "//index.html"}
 	checkFile := func(target string, body []byte) {
 		t.Run(target, func(t *testing.T) {
 			for _, lan := range []bool{false, true} {
@@ -178,11 +179,11 @@ func TestDashboardAssetRoutes(t *testing.T) {
 			}
 		})
 	}
-	err := fs.WalkDir(webAssets, "web", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil || name == "web" {
+	err := fs.WalkDir(webAssets, dashboardDir, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || name == dashboardDir {
 			return err
 		}
-		u := url.URL{Path: strings.TrimPrefix(name, "web")}
+		u := url.URL{Path: strings.TrimPrefix(name, dashboardDir)}
 		target := u.EscapedPath()
 		if entry.IsDir() {
 			missing = append(missing, target, target+"/")
@@ -193,6 +194,16 @@ func TestDashboardAssetRoutes(t *testing.T) {
 			return err
 		}
 		total += len(body)
+		if target != "/third-party.txt" {
+			req := localTestRequest("GET", target, nil)
+			req.Header.Set("Accept-Encoding", "gzip, deflate")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("加载 %s: HTTP %d", target, rec.Code)
+			}
+			transfer += rec.Body.Len()
+		}
 		checkFile(target, body)
 		if target == "/index.html" {
 			checkFile("/", body)
@@ -202,8 +213,12 @@ func TestDashboardAssetRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total > 300*1024 {
-		t.Errorf("web/ 共 %d 字节，超过 300 KiB", total)
+	t.Logf("嵌入资源 %d 字节，首屏传输 %d 字节", total, transfer)
+	if transfer > 300*1024 {
+		t.Errorf("首屏传输 %d 字节，超过 300 KiB", transfer)
+	}
+	if total > 1024*1024 {
+		t.Errorf("看板构建产物共 %d 字节，超过 1 MiB", total)
 	}
 	for _, target := range missing {
 		for _, method := range []string{"GET", "HEAD"} {
@@ -231,9 +246,9 @@ func TestDashboardCacheAcrossUpgrade(t *testing.T) {
 	style := []byte("body { color: black }")
 	version := func(js string) fstest.MapFS {
 		return fstest.MapFS{
-			"web/index.html":   {Data: index},
-			"web" + module:     {Data: []byte(js)},
-			"web" + stylesheet: {Data: style},
+			dashboardDir + "/index.html": {Data: index},
+			dashboardDir + module:        {Data: []byte(js)},
+			dashboardDir + stylesheet:    {Data: style},
 		}
 	}
 	const oldJS = "export const version = 1"
@@ -241,7 +256,7 @@ func TestDashboardCacheAcrossUpgrade(t *testing.T) {
 	files := version(oldJS)
 	before := (&service{hubMode: true, staticFS: files}).routes()
 	// 路由建成后替换源文件，以确认 ETag 和正文均为启动时的快照。
-	files["web"+module] = &fstest.MapFile{Data: []byte(newJS)}
+	files[dashboardDir+module] = &fstest.MapFile{Data: []byte(newJS)}
 	page := dashboardRequest(before, "GET", "/", true, "")
 	pageTag := checkStaticResponse(t, page, 200, index)
 	jsTag := checkStaticResponse(t, dashboardRequest(before, "GET", module, true, ""), 200, []byte(oldJS))
@@ -298,12 +313,12 @@ func TestDashboardAssetContentTypes(t *testing.T) {
 		"untyped":           "text/plain; charset=utf-8",
 	}
 	for name := range wantTypes {
-		files["web/"+name] = &fstest.MapFile{Data: []byte("sample")}
+		files[dashboardDir+"/"+name] = &fstest.MapFile{Data: []byte("sample")}
 	}
 	h := (&service{staticFS: files}).routes()
 	for name, want := range wantTypes {
 		rec := dashboardRequest(h, "GET", "/"+name, false, "")
-		checkStaticResponse(t, rec, 200, files["web/"+name].Data)
+		checkStaticResponse(t, rec, 200, files[dashboardDir+"/"+name].Data)
 		if got := rec.Header().Get("Content-Type"); got != want {
 			t.Errorf("%s Content-Type = %q，期望 %q", name, got, want)
 		}
@@ -313,9 +328,9 @@ func TestDashboardAssetContentTypes(t *testing.T) {
 func TestHubLANManifestWithoutRoutes(t *testing.T) {
 	t.Setenv("TRAFFIC_MONITOR_LAN_HOST", "192.168.0.105")
 	s := &service{hubMode: true, staticFS: fstest.MapFS{
-		"web/components/table.js":    {Data: []byte("export default 1")},
-		"web/api/settings":           {},
-		"web/api/auto-switch/groups": {},
+		dashboardDir + "/components/table.js":    {Data: []byte("export default 1")},
+		dashboardDir + "/api/settings":           {},
+		dashboardDir + "/api/auto-switch/groups": {},
 	}}
 	h := s.withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -331,5 +346,57 @@ func TestHubLANManifestWithoutRoutes(t *testing.T) {
 	manifest, err := loadStaticManifest(nil)
 	if err != nil || len(manifest) != 0 {
 		t.Fatalf("未提供文件系统时清单应为空: %d 个资源，err=%v", len(manifest), err)
+	}
+}
+
+func TestDashboardGzip(t *testing.T) {
+	body := bytes.Repeat([]byte("const traffic = 1;\n"), 200)
+	h := (&service{staticFS: fstest.MapFS{
+		dashboardDir + "/asset.js": {Data: body},
+	}}).routes()
+	get := func(method, encoding, etag string) *httptest.ResponseRecorder {
+		req := localTestRequest(method, "/asset.js", nil)
+		req.Header.Set("Accept-Encoding", encoding)
+		req.Header.Set("If-None-Match", etag)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Header().Get("Vary") != "Accept-Encoding" {
+			t.Errorf("压缩内容缺少协商头: %v", rec.Header())
+		}
+		return rec
+	}
+	plainTag := checkStaticResponse(t, get("GET", "", ""), 200, body)
+	for _, encoding := range []string{"br", "gzip;q=0", "*;q=1,gzip; q=0.00", "xgzip", "gzip;q=bad"} {
+		rec := get("GET", encoding, "")
+		if rec.Header().Get("Content-Encoding") != "" || checkStaticResponse(t, rec, 200, body) != plainTag {
+			t.Fatalf("客户端 %q 应收到未压缩原文", encoding)
+		}
+	}
+	for _, encoding := range []string{"gzip", "br, GZip; q=0.5", "*"} {
+		rec := get("GET", encoding, plainTag)
+		tag := rec.Header().Get("ETag")
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" ||
+			tag == "" || tag == plainTag || rec.Body.Len() >= len(body) {
+			t.Fatalf("未正确区分压缩响应: %v", rec.Header())
+		}
+		reader, err := gzip.NewReader(rec.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := io.ReadAll(reader)
+		if err != nil || !bytes.Equal(decoded, body) {
+			t.Fatalf("解压后正文不匹配: %v", err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		head := get("HEAD", encoding, "")
+		if checkStaticResponse(t, head, 200, nil) != tag || head.Header().Get("Content-Encoding") != "gzip" {
+			t.Errorf("HEAD 未返回相同的压缩响应头: %v", head.Header())
+		}
+		if checkStaticResponse(t, get("GET", encoding, tag), 304, nil) != tag {
+			t.Error("未命中同一压缩版本的缓存")
+		}
+		checkStaticResponse(t, get("GET", "identity", tag), 200, body)
 	}
 }

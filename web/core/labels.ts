@@ -1,0 +1,39 @@
+import { computed } from "vue"
+import { state, dimensions, summaryMaxDays } from "./store.ts"
+import { formatDateTime } from "./utils.ts"
+import type { Device, Preset } from "./models.ts"
+
+const { filters, analysis, settings } = state
+const knownNames: Record<string, string> = { local: "本机", mac: "Mac", windows: "Windows" }
+
+export function deviceName(id: string) {
+  if (id === "all") return "全部设备"
+  const name = state.data.devices.find(d => d.deviceId === id)?.displayName
+  if (name && name !== id) return name
+  return Object.hasOwn(knownNames, id) ? knownNames[id] : id
+}
+
+export function health(device: Device) {
+  if (device.isLocal) return state.runtime.hubMode ? "中心在线" : "服务在线"
+  return device.status === "online" ? "在线" : device.status === "waiting" ? "等待上报" : "离线或休眠"
+}
+
+export function primaryName(label: string) {
+  if (analysis.dimension === "device") return deviceName(label)
+  return label === "Unknown" || !label ? "未知" : label
+}
+
+export const byDevice = computed(() => analysis.dimension === "host" && !settings.domainGroupingEnabled)
+export const primaryTitle = computed(() => dimensions[analysis.dimension] + "排行")
+export const secondaryTitle = computed(() => analysis.dimension === "host"
+  ? byDevice.value ? "访问设备" : "子域名" : "访问主机")
+export const secondaryName = (label: string) => byDevice.value ? deviceName(label) : label
+
+export function presetLabel(value: Preset) {
+  if (value === "summaryMax") return summaryMaxDays() + " 天"
+  const labels: Record<string, string> = { "1h": "近 1 小时", today: "今天", yesterday: "昨天" }
+  return labels[value] ?? value.replace("d", " 天")
+}
+export const rangeLabel = computed(() => filters.range === "custom"
+  ? formatDateTime(filters.start) + " 至 " + formatDateTime(filters.endExclusive - 1)
+  : presetLabel(filters.range))

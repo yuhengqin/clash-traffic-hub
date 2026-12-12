@@ -4,16 +4,21 @@
 
 ## 开发与验证
 
-从仓库根目录运行。Go 版本见 [go.mod](./go.mod)，SQLite 需要启用 CGO 并安装 C 编译器。看板是嵌入 Go 程序的静态资源，无前端构建步骤。
+从仓库根目录运行。Go 版本见 [go.mod](./go.mod)，SQLite 需要启用 CGO 并安装 C 编译器。看板使用 Vue 3、TypeScript、Naive UI 和 ECharts。使用 Node.js 22.18+（CI 使用 24）和 npm 安装锁定依赖。先由 Vite 生成 `web/dist/`，再测试、构建 Go 程序。仅将构建产物嵌入程序，不提交生成目录。
 
 ```bash
+npm ci --ignore-scripts
+npm run typecheck
+npm test
+npm run build
 go test ./...
 go vet ./...
 CGO_ENABLED=1 go build -o traffic-monitor .
 ```
 
 - 代码改动后运行全量 Go 测试。改动 HTTP、持久化、同步或自动切换时，在对应包补正常、失败和边界用例。涉及共享状态、后台任务或退出流程时，加跑 `go test -race ./...`。
-- 改动 JavaScript 后运行 `node --check web/app.js`。修改 `web/` 后重新构建 Go 程序，用新二进制检查受影响的交互、桌面和手机布局。涉及权限或设备选择时，分别验证本机、局域网、全部设备和单设备视图。
+- 改动 JavaScript 后运行 `node --check web/app.js`。修改 `web/` 后执行 `npm run build` 并重新构建 Go 程序，用新二进制检查受影响的交互、桌面和手机布局。涉及权限或设备选择时，分别验证本机、局域网、全部设备和单设备视图。
+- 在非容器 macOS / Linux 上可用 `npm exec -- playwright install --only-shell chromium` 安装测试浏览器，`npm run test:dashboard` 会构建 Go 程序并在独立临时目录中启动测试 Hub，验证浏览器交互。
 - 手动联调使用临时工作目录、独立端口和模拟数据。macOS / Linux 从工作目录读取 `data/`，Windows 从 EXE 旁读取，Docker 使用 `/data`。**禁止用现有数据库启动第二个采集器。** 检查启动环境，避免测试进程连接真实控制器或向实际 Hub 上报。
 - 仅改文档时，核对引用路径、章节锚点、命令、环境变量和默认值。涉及启动或部署的示例要说明成功的判据。
 
@@ -30,7 +35,7 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 | 看板查询 | `traffic_api.go`、`query.go`、`details.go`、`summary.go`、`trend.go` |
 | Agent 上报和 Hub 接收 | `uploader.go`、`watch.go`、`ingest.go`，两端共用 `internal/replication/` 的协议、校时和在线判定 |
 | SQLite 初始化、日汇总与过期清理 | `internal/storage/` 下的 `database.go`、`schema.sql`、`summary.go`，调度见 `maintenance.go` |
-| 看板结构、样式与交互 | `web/index.html`、`web/styles.css`、`web/app.js`，相关检查见 `dashboard_test.go` |
+| 看板结构、样式与交互 | `web/index.html`、`web/app.js`、`web/App.vue`，业务逻辑在 `web/core/`，组件和设置在 `web/components/` 与 `web/features/`，样式在 `web/styles/`。检查见 `dashboard_test.go` 和 `tests/` |
 
 ## 必须保持的行为
 
@@ -43,7 +48,7 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 
 ## 修改与交付
 
-- 改动聚焦当前任务，复用现有包和响应模式。看板保持紧凑，优先用 HTML 和 CSS 解决布局问题。未经明确要求不引入新的生产依赖、Node 工具链或前端打包器。
+- 改动聚焦当前任务，复用现有包和响应模式。看板保持紧凑，优先用 HTML 和 CSS 解决布局问题。未经明确要求不引入额外生产依赖或更换前端构建工具。
 - 用户可见行为变化时同步更新 README。改动容器配置时一并核对 `.env.example`、`docker-compose.yml`、`Dockerfile` 和 Docker 指南。按用户可见结果组织提交，排除无关改动、凭据、数据库和真实流量记录。
 - 发布流程见 [build.yml](./.github/workflows/build.yml) 和 [release.yml](./.github/workflows/release.yml)。发布时保持 `web/index.html` 页脚与 Git 标签的版本号一致，标签使用 `v` 前缀。部署状态以目标实例为准，个人地址、凭据和机器快照不写入仓库。
 

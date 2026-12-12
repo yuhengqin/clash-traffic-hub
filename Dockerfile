@@ -1,3 +1,11 @@
+FROM --platform=$BUILDPLATFORM node:24-alpine AS dashboard
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY vite.config.js tsconfig.json ./
+COPY web ./web
+RUN npm run build
+
 FROM golang:1.21-alpine AS builder
 
 WORKDIR /app
@@ -10,7 +18,7 @@ RUN go mod download
 COPY main.go ./
 COPY internal ./internal
 COPY LICENSE ./
-COPY web ./web
+COPY --from=dashboard /app/web/dist ./web/dist
 
 RUN CGO_ENABLED=1 GOOS=linux go build -o traffic-monitor-enhanced .
 

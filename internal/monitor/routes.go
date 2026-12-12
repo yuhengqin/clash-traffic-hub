@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -12,11 +13,15 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
 
+const dashboardDir = "web/dist"
+
 type staticAsset struct {
+	gzip        *staticAsset
 	content     []byte
 	contentType string
 	etag        string
@@ -42,7 +47,7 @@ func loadStaticManifest(root fs.FS) (staticAssetManifest, error) {
 	if root == nil {
 		return nil, nil
 	}
-	web, err := fs.Sub(root, "web")
+	web, err := fs.Sub(root, dashboardDir)
 	if err != nil {
 		return nil, err
 	}
@@ -58,12 +63,26 @@ func loadStaticManifest(root fs.FS) (staticAssetManifest, error) {
 		if err != nil {
 			return err
 		}
-		sum := sha256.Sum256(content)
-		assets["/"+name] = staticAsset{
-			content:     content,
-			contentType: staticContentType(name, content),
-			etag:        fmt.Sprintf("\"%x\"", sum[:16]),
+		asset := makeAsset(content, staticContentType(name, content))
+		// 仅压缩公开静态文件，API 响应不经过这里。压缩和原文分别校验缓存。
+		if len(content) >= 1024 {
+			var buf bytes.Buffer
+			writer, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+			if err != nil {
+				return err
+			}
+			if _, err := writer.Write(content); err != nil {
+				return err
+			}
+			if err := writer.Close(); err != nil {
+				return err
+			}
+			if buf.Len() < len(content) {
+				compressed := makeAsset(buf.Bytes(), asset.contentType)
+				asset.gzip = &compressed
+			}
 		}
+		assets["/"+name] = asset
 		return nil
 	})
 	if err != nil {
@@ -73,6 +92,33 @@ func loadStaticManifest(root fs.FS) (staticAssetManifest, error) {
 		assets["/"] = index
 	}
 	return assets, nil
+}
+
+func makeAsset(content []byte, contentType string) staticAsset {
+	sum := sha256.Sum256(content)
+	return staticAsset{content: content, contentType: contentType, etag: fmt.Sprintf(`"%x"`, sum[:16])}
+}
+
+func acceptsGzip(header string) bool {
+	wildcard := false
+	for _, entry := range strings.Split(header, ",") {
+		coding, options, _ := strings.Cut(entry, ";")
+		allowed := true
+		for _, option := range strings.Split(options, ";") {
+			key, value, _ := strings.Cut(option, "=")
+			if strings.EqualFold(strings.TrimSpace(key), "q") {
+				q, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				allowed = err == nil && q > 0 && q <= 1
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(coding)) {
+		case "gzip":
+			return allowed
+		case "*":
+			wildcard = allowed
+		}
+	}
+	return wildcard
 }
 
 func staticContentType(name string, content []byte) string {
@@ -105,6 +151,13 @@ func (assets staticAssetManifest) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		http.NotFound(w, r)
 		return
+	}
+	if asset.gzip != nil {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if acceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ",")) {
+			asset = *asset.gzip
+			w.Header().Set("Content-Encoding", "gzip")
+		}
 	}
 	w.Header().Set("Content-Type", asset.contentType)
 	w.Header().Set("ETag", asset.etag)

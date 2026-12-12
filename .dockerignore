@@ -7,3 +7,8 @@
 !LICENSE
 !web/
 !web/**
+web/dist
+!package.json
+!package-lock.json
+!vite.config.js
+!tsconfig.json

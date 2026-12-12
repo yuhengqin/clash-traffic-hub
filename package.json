@@ -1,0 +1,27 @@
+{
+  "name": "clash-traffic-hub-dashboard",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "node --test tests/*.test.js",
+    "test:dashboard": "node tests/dashboard-flow.cjs"
+  },
+  "dependencies": {
+    "@tabler/icons-vue": "3.57.0",
+    "echarts": "6.1.0",
+    "naive-ui": "2.45.3",
+    "vue": "3.5.47"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.1.1",
+    "playwright": "1.66.0",
+    "typescript": "6.0.3",
+    "vite": "8.4.2",
+    "vue-tsc": "3.4.1"
+  }
+}

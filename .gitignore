@@ -14,3 +14,5 @@ __debug*
 CLAUDE.md
 release/
 vendor/
+
+node_modules/

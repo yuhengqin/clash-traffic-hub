@@ -1,0 +1,13 @@
+name: Build embedded dashboard
+description: Build the offline assets consumed by go:embed
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+    - shell: bash
+      run: |
+        npm ci --ignore-scripts
+        npm run build

@@ -1,4 +1,4 @@
-// 在 macOS 或非容器 Linux 上，从仓库根目录构建并启动独立的测试 Hub：
+// 在 macOS 或非容器 Linux 上，执行 npm ci 和 npm run build 后，从仓库根目录构建并启动独立的测试 Hub：
 //   work=$(mktemp -d) && CGO_ENABLED=1 go build -o "$work/hub" .
 //   (cd "$work" && env -i PATH="$PATH" TRAFFIC_MONITOR_LISTEN=127.0.0.1:18089 TRAFFIC_MONITOR_HUB_MODE=1 ./hub)
 // 在可加载 playwright 且已安装其 Chromium 的环境中另开终端执行：
@@ -56,7 +56,8 @@ async function main() {
   }
 }
 
-main().catch(error => {
+module.exports = { checkDashboard }
+if (require.main === module) main().catch(error => {
   console.error(error)
   process.exitCode = 1
 })

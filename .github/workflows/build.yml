@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/dashboard
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -39,10 +40,18 @@ jobs:
           go test ./...
           go vet ./...
 
+      - name: Check dashboard types, data flow and browser interactions
+        run: |
+          npm run typecheck
+          npm test
+          npm exec -- playwright install --with-deps --only-shell chromium
+          npm run test:dashboard
+
   test-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/dashboard
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -89,6 +98,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/dashboard
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -135,6 +145,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/dashboard
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -160,6 +171,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/dashboard
 
       - name: Set up Go
         uses: actions/setup-go@v5

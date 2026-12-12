@@ -1,6 +1,6 @@
 # Clash Traffic Hub 前端全面重构方案
 
-**状态**　设计定稿，待分里程碑实施。本文记录产品交互规范、工程架构、后端配套、迁移阻塞与验收目标。现有功能以[使用指南](../README.md)和[开发约定](../AGENTS.md)为准。线框中的名称、地址与数值均为示例。
+**历史方案，已被 v2.8.0 的实现取代。** 下文保留原生 JavaScript、手写 SVG、三栏布局和旧性能预算的设计记录。当前看板采用 Vue 3、Naive UI、ECharts 和 Vite，使用侧栏与逐层宽表格，构建产物上限为 1 MiB，首屏静态资源按 gzip 传输不超过 300 KiB。现有功能和构建流程以[使用指南](../README.md)和[开发约定](../AGENTS.md)为准。
 
 用户发现一段异常流量后，应能沿着同一条路径查清来源。
 
@@ -302,7 +302,7 @@ api.example.com
 
 ## 五、前端工程架构
 
-方案修订时，[index.html](../web/index.html) 共 407 行，[app.js](../web/app.js) 共 1,774 行，[styles.css](../web/styles.css) 共 2,025 行，合计 4,206 行，请求、状态、渲染、图表和配置管理高度耦合。本次重构以 **9 个高内聚 JS 模块 + 2 个 CSS 文件**为组织目标，在控制 HTTP/1.1 请求瀑布的同时保持职责清晰（实施过程中若 `drilldown.js` 职责过重，允许按组件边界合理拆出子模块）。
+方案修订时，[index.html](../web/index.html) 共 407 行，[app.js](../web/app.js) 共 1,774 行，[styles.css](https://github.com/yuhengqin/clash-traffic-hub/blob/cd12c1f/web/styles.css) 共 2,025 行，合计 4,206 行，请求、状态、渲染、图表和配置管理高度耦合。本次重构以 **9 个高内聚 JS 模块 + 2 个 CSS 文件**为组织目标，在控制 HTTP/1.1 请求瀑布的同时保持职责清晰（实施过程中若 `drilldown.js` 职责过重，允许按组件边界合理拆出子模块）。
 
 ### 5.1 推荐目录
 

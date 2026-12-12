@@ -6,7 +6,7 @@ import (
 	"traffic-monitor/internal/monitor"
 )
 
-//go:embed LICENSE web/*
+//go:embed LICENSE web/dist
 var assets embed.FS
 
 // Windows distributions can supply defaults via -ldflags -X.

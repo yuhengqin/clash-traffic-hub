@@ -1,0 +1,202 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { toRaw } from "vue"
+import {
+  state, applyDeviceCatalog, applySnapshot, bucketSize, canUseLocalControls, clearFilters,
+  computeDerivedMetrics, expandToFullUTCDays, inputRange, layer, presetRange, queryParams, restoreOriginalRange,
+  setDevice, setDimension, setFocus, setInteractiveRegion, setMode, setRange, setSecondary, shouldRequestLive,
+  useArchiveSummary, zoomToWindow,
+} from "../web/core/store.ts"
+import { around, plottable, verticalScale } from "../web/core/trend.ts"
+import { formatPercent } from "../web/core/utils.ts"
+import { createApiClient } from "../web/core/api.ts"
+
+const minute = 60000
+const hour = 60 * minute
+const day = 24 * hour
+const now = new Date(2026, 1, 6, 10, 42, 35).getTime()
+const catalog = {
+  hubMode: true, localControls: true, localDeviceId: "hub", retentionDays: 30, domainGroupingEnabled: true,
+  devices: ["hub", "mac", "windows"].map(deviceId => ({ deviceId, isLocal: deviceId === "hub" })),
+}
+
+function setup(t, origin = "http://127.0.0.1") {
+  globalThis.window = {
+    location: new URL(origin),
+    localStorage: { getItem() { return null }, setItem() {} },
+    history: { replaceState() {} },
+  }
+  t.after(() => { delete globalThis.window })
+  state.runtime.localDeviceId = ""
+  state.filters.mode = "detail"
+  state.analysis.dimension = "device"
+  applyDeviceCatalog(catalog, now)
+  clearFilters()
+}
+
+test("保留结束分钟，滚动满一小时，连续放大可恢复初始范围", t => {
+  setup(t)
+  const bounds = inputRange("2026-02-06T09:00", "2026-02-06T09:59")
+  assert.equal(bounds.endExclusive - bounds.start, hour)
+  assert.equal(bucketSize(bounds.start, bounds.endExclusive), minute)
+  assert.equal(bucketSize(bounds.start, bounds.endExclusive + 1), 5 * minute)
+  assert.throws(() => inputRange("2026-02-06T09:00", "2026-02-06T08:59"), RangeError)
+  const original = presetRange("1h", now)
+  assert.equal(original.endExclusive, now + 25000)
+  assert.equal(original.endExclusive - original.start, hour)
+  setRange("1h", undefined, now)
+  zoomToWindow(bounds.start, bounds.endExclusive)
+  zoomToWindow(bounds.start, bounds.start + minute)
+  assert.equal(queryParams().trend.end, bounds.start + minute - 1)
+  restoreOriginalRange()
+  assert.equal(state.filters.start, original.start)
+  assert.equal(state.filters.endExclusive, original.endExclusive)
+  assert.equal(state.filters.range, "1h")
+})
+
+test("逐层查询，设备聚焦可继承，未点选时不请求明细", t => {
+  setup(t)
+  assert.equal(queryParams().secondary, null)
+  assert.equal(queryParams().details, null)
+  setFocus("mac")
+  assert.equal(layer.value, "secondary")
+  assert.equal(queryParams().trend.label, "mac")
+  setDimension("process")
+  assert.equal(state.filters.device, "mac")
+  assert.equal(layer.value, "ranking")
+  setFocus("Browser")
+  setSecondary("cdn.example.org")
+  assert.equal(layer.value, "details")
+  assert.equal(queryParams().details.primary, "Browser")
+  assert.equal(queryParams().details.secondary, "cdn.example.org")
+  assert.equal(queryParams().trend.label, "Browser")
+  setMode("summary")
+  assert.equal(layer.value, "ranking")
+  assert.equal(state.analysis.dimension, "host")
+  assert.match(state.runtime.notice, /清除应用筛选/)
+  assert.equal(queryParams().details, null)
+  setDimension("process")
+  assert.equal(state.filters.mode, "detail")
+  useArchiveSummary("device")
+  assert.equal(state.filters.device, "all")
+  assert.equal(state.filters.mode, "summary")
+})
+
+test("关闭域名分组时，主机下钻到设备的请求维度和标签顺序正确", t => {
+  setup(t)
+  state.settings.domainGroupingEnabled = false
+  setDimension("host")
+  setFocus("example.org")
+  assert.equal(queryParams().secondary.group, "device")
+  setSecondary("mac")
+  const { details } = queryParams()
+  assert.equal(details.primary, "mac")
+  assert.equal(details.secondary, "example.org")
+  assert.equal(details.dimension, "device")
+})
+
+test("本机控制与 live 心跳分别按来源、可见性和时间范围判定", t => {
+  setup(t)
+  setRange("today", undefined, now)
+  assert.equal(shouldRequestLive(state, now, true), true)
+  assert.equal(shouldRequestLive(state, now, false), false)
+  assert.equal(canUseLocalControls(), false)
+  setDevice("hub")
+  assert.equal(shouldRequestLive(state, now, true), false)
+  assert.equal(canUseLocalControls(), true)
+  window.location = new URL("http://hub.test")
+  applyDeviceCatalog(catalog, now)
+  assert.equal(canUseLocalControls(), false)
+  setDevice("mac")
+  setRange("yesterday", undefined, now)
+  assert.equal(shouldRequestLive(state, now, true), false)
+  assert.throws(() => applyDeviceCatalog({ ...catalog, retentionDays: 0 }), /无法读取/)
+})
+
+test("未来、历史缺口和零流量分别处理，整日余量只计入合计", () => {
+  const start = Date.UTC(2026, 1, 1)
+  const current = {
+    ...state, filters: { mode: "summary", start, endExclusive: start + hour },
+    analysis: { dimension: "rule", focus: "MATCH" },
+    data: { ...state.data, ranking: [{ label: "MATCH", total: 110 }], trend: [
+      { timestamp: start, upload: 10, download: 90, archived: true, archivedDownload: 90 },
+      { timestamp: start + minute, upload: 0, download: 0 },
+      { timestamp: start + 2 * minute, upload: 0, download: 10 },
+      { timestamp: start + 3 * minute, upload: 0, download: 0 },
+    ] },
+  }
+  const m = computeDerivedMetrics(current, start + 2 * minute)
+  assert.equal(m.total, 110)
+  assert.equal(m.archivedBytes, 90)
+  assert.equal(m.plotPoints[0].total, 10)
+  assert.equal(m.plotPoints[1].archivedOnly, true)
+  assert.equal(m.plotPoints[2].inProgress, true)
+  assert.equal(m.plotPoints[3].future, true)
+  assert.equal(m.averageBytesPerBucket, null)
+  assert.equal(m.focusShare, "占已识别规则流量的 100.0%")
+  assert.deepEqual(m.plotPoints.map(plottable), [true, false, true, false])
+  assert.deepEqual(expandToFullUTCDays(start + minute, start + day), { start, endExclusive: start + day })
+  const normal = computeDerivedMetrics({
+    ...current, data: { ...current.data, trend: current.data.trend.slice(1) },
+  }, start + 2 * minute)
+  assert.equal(normal.averageBytesPerBucket, 5)
+  assert.equal(normal.focusShare, null)
+  assert.equal(formatPercent(0, 0), "—")
+})
+
+test("放大峰值时不超出原始区间，日桶保留实际边界", () => {
+  const bounds = { start: now - hour, endExclusive: now }
+  assert.deepEqual(around({ timestamp: now - minute, endExclusive: now }, bounds, now),
+    { start: now - 15 * minute, endExclusive: now })
+  assert.deepEqual(around({ timestamp: now - day, endExclusive: now }, { start: now - day * 2, endExclusive: now }, now),
+    { start: now - day, endExclusive: now })
+})
+
+test("后台更新仅暂存交互区域的最新结果，逐个释放不覆盖其他区域", t => {
+  setup(t)
+  applySnapshot({ trend: [], ranking: [] }, true)
+  setInteractiveRegion("trend", true)
+  setInteractiveRegion("ranking", true)
+  applySnapshot({ trend: [{ timestamp: 1 }], ranking: [{ label: "a" }], secondary: [{ label: "b" }] })
+  applySnapshot({ trend: [{ timestamp: 2 }] })
+  assert.deepEqual(state.data.trend, [])
+  assert.equal(state.data.secondary[0].label, "b")
+  setInteractiveRegion("ranking", false)
+  assert.equal(state.data.ranking[0].label, "a")
+  assert.deepEqual(state.data.trend, [])
+  setInteractiveRegion("trend", false)
+  assert.equal(state.data.trend[0].timestamp, 2)
+  assert.deepEqual(toRaw(state.runtime.deferred), {})
+})
+
+test("后发请求淘汰未响应取消的旧查询，写操作不受影响", async t => {
+  setup(t)
+  const api = createApiClient(() => "mac")
+  let release
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  globalThis.fetch = async url => {
+    if (url.pathname === "/api/settings") return Response.json({ ok: true })
+    if (url.searchParams.get("start") === "1") return new Promise(resolve => { release = resolve })
+    assert.equal(url.searchParams.get("device"), "mac")
+    return Response.json([{ label: "new" }])
+  }
+  const stale = api.fetchAggregate({ start: 1 })
+  const write = api.saveSettings({})
+  assert.equal((await api.fetchAggregate({ start: 2 }))[0].label, "new")
+  release(Response.json([{ label: "stale" }]))
+  await assert.rejects(stale, { name: "AbortError" })
+  assert.equal((await write).ok, true)
+})
+
+
+test("坐标轴使用统一单位，刻度覆盖最大值且小流量不显示小数字节", () => {
+  for (const max of [0, 1, 2, 10, 1023, 1024, 1.08 * 1024 ** 3, 3.7 * 1024 ** 4]) {
+    const scale = verticalScale(max)
+    assert.ok(scale.interval > 0)
+    assert.ok(scale.max >= max)
+    assert.equal(scale.formatter(0), "0")
+    if (max < 1024) assert.equal(scale.interval % 1, 0)
+  }
+  assert.equal(verticalScale(1.08 * 1024 ** 3).formatter(.4 * 1024 ** 3), "0.4 GB")
+})

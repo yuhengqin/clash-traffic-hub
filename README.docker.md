@@ -4,6 +4,10 @@
 
 > 默认映射宿主机端口 `8080`。能访问 Hub 的局域网设备可以查看流量明细和提交统计，只在受信任的私网开放该端口。
 
+**升级到 v2.8.0 前**请先看[升级须知](./README.md#升级到-v280)。如果当前容器来自 v2.7.1 或更早的发行版，请先正常退出并备份旧目录、原镜像和 `.env`，在新的工作目录中使用空的 `./data` 启动，同时更新所有 Agent。旧数据库不能直接挂给新版容器。版本 4 数据库可继续使用。
+
+构建镜像时由 Node.js 阶段生成看板，最终镜像仅运行内嵌看板的 Go 服务，宿主机无需安装 Node.js。
+
 ## 使用 Docker Compose
 
 在安装了 Docker 和 Compose 的主机上，进入仓库根目录。确保 `./data` 由这个 Hub 独占。首次部署时，如果只接收上报，可以直接使用示例配置。
@@ -20,7 +24,7 @@ docker compose ps
 
 ## 配置和更新
 
-[Compose 文件](./docker-compose.yml)读取仓库根目录的 `.env`，示例见 [`.env.example`](./.env.example)。更改配置后执行 `docker compose up -d`。更新源码后执行 `docker compose up -d --build` 重新构建，保留 `.env` 和 `./data`。
+[Compose 文件](./docker-compose.yml)读取仓库根目录的 `.env`，示例见 [`.env.example`](./.env.example)。更改配置后执行 `docker compose up -d`。使用版本 4 数据库的同版本更新，保留 `.env` 和 `./data`，执行 `docker compose up -d --build` 重新构建。
 
 | 需要调整的内容 | 做法 |
 | --- | --- |
