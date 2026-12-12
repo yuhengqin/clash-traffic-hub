@@ -45,7 +45,7 @@ docker compose ps
 | 已使用版本 5 数据库的开发版 | 可在原目录更新源码，保留 `.env` 和 `./data`。若解压到新目录，请将原 `.env` 和停机后的完整数据目录复制到新版源码根目录，确认数据库位于 `./data/traffic_monitor.db`。 |
 | v2.9.0、v2.8.0 或更早的发行版 | 将源码解压到新目录，执行 `cp -n .env.example .env`，参照原配置填写 `.env`，使用空的 `./data`。不要挂载旧库。各 Agent 也须使用新的空数据目录。 |
 
-在新版源码根目录执行 `docker compose up -d --build`，或按下方 [docker run](#使用-docker-run) 步骤重新构建和启动。按[验证部署](#验证部署)检查版本、历史记录和上报。
+在新版源码根目录执行 `docker compose up -d --build`，或按下方 [docker run](#使用-docker-run) 步骤重新构建和启动。沿用版本 5 数据库时，首次启动会自动补建设备索引和用量合计。等待健康检查通过后，按[验证部署](#验证部署)检查版本、历史记录和上报。
 
 需要回退时，先停止 Agent 和新版 Hub，另存新版数据。在新版目录执行 `docker compose down`，或用 `docker rm traffic-monitor` 移除已停止的 `docker run` 容器。再恢复原镜像、配置和匹配的数据目录，按原方式启动 Hub 和对应版本的 Agent。
 
