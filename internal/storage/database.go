@@ -55,7 +55,7 @@ func initialize(db *sql.DB, deviceID string) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(meterSchema); err != nil {
+	if _, err := tx.Exec(meterSchema + billingSchema); err != nil {
 		return err
 	}
 	if err := initDeviceRollups(tx); err != nil {

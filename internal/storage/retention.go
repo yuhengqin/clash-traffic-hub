@@ -36,6 +36,7 @@ func Expire(tx *sql.Tx, l Limits, protect bool) error {
 		"DELETE FROM rollups WHERE grain=86400000 AND bucket_start<?",
 		"DELETE FROM observations WHERE hour<?",
 		"DELETE FROM billing_cuts WHERE day<?",
+		"DELETE FROM period_edges WHERE day<?",
 		`INSERT INTO retired SELECT device_id,epoch,agent_bucket_start/3600000,
    SUM(1<<((agent_bucket_start/60000)%60)) FROM agent_minutes WHERE bucket_start<?
    GROUP BY device_id,epoch,agent_bucket_start/3600000

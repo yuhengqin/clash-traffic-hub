@@ -99,48 +99,7 @@ func (s *service) prepareCuts(tx *sql.Tx, p *billingPlan, l storage.Limits, now 
 	}
 	c := p.cycles(time.UnixMilli(now))
 	for _, cut := range []int64{c.Previous, c.Current, c.Next} {
-		day, hour := cut/summaryBucketSize*summaryBucketSize, cut/hourMS*hourMS
-		if day == cut || day < l.Day {
-			continue
-		}
-		var old int64
-		err := tx.QueryRow("SELECT cut FROM billing_cuts WHERE day=?", day).Scan(&old)
-		if err != nil && err != sql.ErrNoRows {
-			return err
-		}
-		if old == cut {
-			continue
-		}
-		if day < l.Hour || (cut != hour && hour < l.Minute) {
-			// 纯接收 Hub 可能刚建库，先给尚无数据的旧日期保存边界，便于离线补传。
-			var exists bool
-			if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM rollups WHERE grain=? AND bucket_start>=? AND bucket_start<?)", summaryBucketSize, day, day+summaryBucketSize).Scan(&exists); err != nil {
-				return err
-			}
-			if exists {
-				continue
-			}
-		}
-		// 不合并已拆分的小时，额外的分段仍在同一小时之内。
-		if cut != hour && hour >= l.Minute {
-			if _, err = tx.Exec("DELETE FROM rollups WHERE grain=? AND bucket_start>=? AND bucket_start<?", hourMS, hour, hour+hourMS); err != nil {
-				return err
-			}
-			if _, err = tx.Exec(`INSERT INTO rollups SELECT ?,CASE WHEN bucket_start<? THEN ? ELSE ? END,device_id,path_id,
-    SUM(upload),SUM(download),SUM(count) FROM minutes WHERE bucket_start>=? AND bucket_start<? GROUP BY 2,3,4`,
-				hourMS, cut, hour, cut, hour, hour+hourMS); err != nil {
-				return err
-			}
-		}
-		if _, err = tx.Exec("DELETE FROM rollups WHERE grain=? AND bucket_start>=? AND bucket_start<?", summaryBucketSize, day, day+summaryBucketSize); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(`INSERT INTO rollups SELECT ?,CASE WHEN bucket_start<? THEN ? ELSE ? END,device_id,path_id,
-   SUM(upload),SUM(download),SUM(count) FROM rollups WHERE grain=? AND bucket_start>=? AND bucket_start<? GROUP BY 2,3,4`,
-			summaryBucketSize, cut, day, cut, hourMS, day, day+summaryBucketSize); err != nil {
-			return err
-		}
-		if _, err = tx.Exec("INSERT INTO billing_cuts VALUES(?,?) ON CONFLICT DO UPDATE SET cut=excluded.cut", day, cut); err != nil {
+		if err := storage.SplitAt(tx, l, cut); err != nil {
 			return err
 		}
 	}
