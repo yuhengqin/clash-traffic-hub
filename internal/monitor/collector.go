@@ -59,7 +59,7 @@ func (s *service) collectOnce(ctx context.Context) {
 	s.mu.Lock()
 	settings, generation := s.mihomoSettings, s.controllerGeneration
 	s.mu.Unlock()
-	if settings.URL == "" {
+	if settings.URL == "" || s.currentTime().UnixMilli() < s.captureFrom {
 		return
 	}
 	resp, err := s.fetchConnections(ctx, settings)
@@ -81,7 +81,7 @@ func (s *service) collectOnce(ctx context.Context) {
 	s.controlMu.Lock()
 	defer s.controlMu.Unlock()
 	s.mu.Lock()
-	if generation != s.controllerGeneration {
+	if generation != s.controllerGeneration || s.currentTime().UnixMilli() < s.captureFrom {
 		s.mu.Unlock()
 		return
 	}
@@ -127,6 +127,9 @@ func (c connection) baseline() connectionCounters {
 func (s *service) processConnections(ctx context.Context, payload *connectionsResponse) error {
 	now := s.currentTime()
 	nowMS := now.UnixMilli()
+	if nowMS < s.captureFrom {
+		return errors.New("尚未到达恢复后的首个完整分钟")
+	}
 	at := nowMS / minuteMS * minuteMS
 	used, err := s.meterUsage(ctx, at)
 	if err != nil {

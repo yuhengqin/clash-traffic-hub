@@ -63,6 +63,10 @@ docker compose ps
 
 通过端口映射访问时，即使用宿主机的 `127.0.0.1`，容器也可能将请求识别为局域网访问，此时看板会隐藏本机控制项。需要排查启动或采集问题时，运行 `docker compose logs --tail=100 traffic-monitor`。
 
+### 可选的自动备份
+
+在 `.env` 中设置 `TRAFFIC_MONITOR_BACKUP_DIR=/data/backups` 可将自动副本保存在已有挂载下。若要分盘保存，在 Compose 的 `volumes` 增加独立目录挂载，再将变量改为对应的容器内绝对路径。目标文件系统需要支持硬链接。启动后检查宿主机备份目录，应有带 UTC 日期和摘要的数据库副本。镜像内可用 `/root/traffic-monitor-enhanced verify-backup <副本文件>` 校验，提示检查通过才表示可读。副本包含敏感配置，轮换与离线恢复流程见[自动备份与恢复](./README.md#自动备份与恢复)。
+
 ### 可选的 HTTPS
 
 启用[设备授权](./README.md#可选的-https-和设备授权)时，把宿主机的证书和授权目录以只读方式单独挂载到容器，`.env` 中填写容器内路径。不要把私钥复制到项目目录或打包进镜像。同步把健康检查地址改为与证书匹配的 HTTPS 地址，确保容器信任签发机构。官方示例中的 HTTP 探针只适用于默认配置。启动后 `docker compose ps` 应显示 healthy，局域网无凭据请求 `/api/devices` 应返回 401。

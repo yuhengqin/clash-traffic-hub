@@ -15,6 +15,7 @@ interface Check extends Device {
   }
 }
 interface Diagnostics {
+  backup?: { day: string; running: boolean; failed: boolean }
   now: number; protocol: number; upload: boolean; lastDelivery: number; deliveryFailed: boolean
   devices: Check[]
 }
@@ -41,6 +42,13 @@ onUnmounted(() => api.abort("diagnostics"))
     <p class="notice error" v-if="failed" role="alert">设备诊断读取失败。{{ snapshot ? "仍显示上次记录。" : "" }}</p>
     <p class="empty" v-if="!snapshot && loading" role="status">正在核对设备状态…</p>
     <template v-if="snapshot">
+      <div class="backup" v-if="snapshot.backup">
+        <strong>自动备份</strong>
+        <span v-if="snapshot.backup.day">已校验 {{ snapshot.backup.day }}（UTC）的副本</span>
+        <span v-if="snapshot.backup.running">正在检查副本…</span>
+        <span v-else-if="snapshot.backup.failed" class="caution">备份或轮换未完成，请检查备份目录、磁盘空间和服务日志。</span>
+        <span v-else-if="!snapshot.backup.day">等待首次备份</span>
+      </div>
       <p v-if="snapshot.upload" :class="{ caution: snapshot.deliveryFailed }">
         最近成功上报 {{ time(snapshot.lastDelivery) }}。{{ snapshot.deliveryFailed ? "本次上报失败，请检查中心地址、网络和授权。" : "" }}
       </p>
@@ -74,6 +82,7 @@ onUnmounted(() => api.abort("diagnostics"))
   </Modal>
 </template>
 <style scoped>
+.backup { margin: 6px 0 12px; display: flex; flex-wrap: wrap; gap: 4px 12px; }
 article { border-top: 1px solid var(--line); padding: 16px 0; }
 article p, article .muted { margin-top: 5px; }
 .spread { justify-content: space-between; }

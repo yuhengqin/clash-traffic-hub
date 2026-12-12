@@ -73,6 +73,7 @@ type deviceCheck struct {
 	Pending     bool                `json:"pending"`
 }
 type diagnostics struct {
+	Backup         *backupStatus `json:"backup,omitempty"`
 	Now            int64         `json:"now"`
 	Protocol       int           `json:"protocol"`
 	Upload         bool          `json:"upload"`
@@ -98,6 +99,10 @@ func (s *service) diagnostics(ctx context.Context) (diagnostics, error) {
 	d := diagnostics{Now: s.currentTime().UnixMilli(), Protocol: replication.ProtocolVersion, Upload: s.uploadURL != "", Devices: []deviceCheck{}}
 	s.mu.Lock()
 	d.LastDelivery, d.DeliveryFailed = s.lastDeliveryMS, s.deliveryFailed
+	if s.cfg.BackupDir != "" {
+		b := s.backup
+		d.Backup = &b
+	}
 	s.mu.Unlock()
 	var after *int64
 	if d.Upload {

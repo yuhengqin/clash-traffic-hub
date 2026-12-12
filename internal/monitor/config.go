@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ var isContainerRuntime = func() bool {
 }
 
 type config struct {
+	BackupDir      string
 	TLS            *tls.Config
 	Access         *accessList
 	uploadToken    string
@@ -64,6 +66,7 @@ func loadConfig() (config, error) {
 	}
 	hubMode := strings.TrimSpace(os.Getenv("TRAFFIC_MONITOR_HUB_MODE"))
 	cfg := config{
+		BackupDir:      getenv("TRAFFIC_MONITOR_BACKUP_DIR", ""),
 		DeviceID:       localDeviceID(getenv("TRAFFIC_MONITOR_DEVICE_ID", defaultDeviceID)),
 		HubMode:        hubMode == "1" || strings.EqualFold(hubMode, "true"),
 		UploadURL:      strings.TrimRight(getenv("TRAFFIC_MONITOR_UPLOAD_URL", defaultUploadURL), "/"),
@@ -74,6 +77,9 @@ func loadConfig() (config, error) {
 		MihomoSecret:   getenv("MIHOMO_SECRET", ""),
 	}
 
+	if cfg.BackupDir != "" && !filepath.IsAbs(cfg.BackupDir) {
+		return config{}, errors.New("TRAFFIC_MONITOR_BACKUP_DIR 必须使用绝对路径")
+	}
 	if err := cfg.loadAccessSettings(); err != nil {
 		return config{}, err
 	}

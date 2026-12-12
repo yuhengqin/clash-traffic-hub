@@ -69,7 +69,7 @@ async function launchHub(dir) {
   await new Promise(resolve => probe.close(resolve))
   const server = spawn(bin, [], { cwd: dir, env: {
     PATH: process.env.PATH, TRAFFIC_MONITOR_LISTEN: address, TRAFFIC_MONITOR_HUB_MODE: "1",
-    TRAFFIC_MONITOR_LAN_HOST: "hub.test",
+    TRAFFIC_MONITOR_LAN_HOST: "hub.test", TRAFFIC_MONITOR_BACKUP_DIR: path.join(dir, "backups"),
   } })
   await new Promise((resolve, reject) => {
     const limit = setTimeout(() => { server.kill("SIGINT"); reject(Error("测试 Hub 启动超时")) }, 15000)
@@ -133,6 +133,7 @@ async function checkAnalysis(browser, origin, width, height) {
   await page.click("#deviceStatusSummary")
   if (origin.includes("127.0.0.1")) {
     await page.click("#diagnosticsBtn")
+    await page.getByText(/已校验 .*的副本/).waitFor()
     await page.getByText("15 秒 · 过滤").waitFor()
     await page.getByText("3 条", { exact: true }).waitFor()
     await page.getByText("16.00 MB", { exact: true }).waitFor()
@@ -809,6 +810,18 @@ async function main() {
     await checkAnalysis(browser, origin, 1366, 768)
     await checkAnalysis(browser, lan, 390, 844)
     await checkAnalysis(browser, origin, 390, 844)
+    const copies = path.join(dir, "backups")
+    const folder = path.join(copies, fs.readdirSync(copies).find(name => name.startsWith("cth-")))
+    const snapshot = path.join(folder, fs.readdirSync(folder).find(name => name.endsWith(".db")))
+    const cwd = fs.mkdtempSync(path.join(dir, "offline-"))
+    const run = (...args) => execFileSync(path.join(dir, "hub"), args, {
+      cwd, encoding: "utf8", timeout: 10000, env: { PATH: process.env.PATH, TRAFFIC_MONITOR_LISTEN: "127.0.0.1:0" },
+    })
+    assert.match(run("verify-backup", snapshot), /检查通过/)
+    assert.match(run("restore-backup", snapshot, "recovered"), /服务未启动/)
+    assert.ok(fs.statSync(path.join(cwd, "recovered", "traffic_monitor.db")).size > 0)
+    assert.equal(fs.existsSync(path.join(cwd, "data")), false)
+    console.log("设备诊断、离线备份校验与新目录恢复通过")
     console.log("桌面和手机筛选、逐层查询与返回通过")
     await checkChart(browser, origin, false)
     await checkChart(browser, lan, true)

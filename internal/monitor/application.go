@@ -23,6 +23,7 @@ import (
 var collectorShutdownTimeout = 5 * time.Second
 
 type service struct {
+	backup               backupStatus                  // mu 下更新
 	remoteHealth         map[string]replication.Health // trafficMu 下与收据同步发布
 	lastDeliveryMS       int64                         // mu 下读写
 	deliveryFailed       bool
@@ -80,6 +81,7 @@ type service struct {
 	observed               map[int64]bool
 	meters                 map[int64]replication.Meter
 	lastSampleMS           int64
+	captureFrom            int64 // 恢复后首个允许重新建立基线的分钟
 }
 
 // application owns the runtime components (database, service, HTTP server and
@@ -95,6 +97,7 @@ type application struct {
 	cancel        context.CancelFunc
 	collectorDone chan struct{}
 	providersDone chan struct{}
+	backupsDone   chan struct{}
 	uploaderDone  chan struct{}
 	serverErr     chan error
 	shutdownOnce  sync.Once
@@ -104,6 +107,13 @@ type application struct {
 var webAssets fs.FS
 
 func Run(assets fs.FS, deviceID, uploadURL string) {
+	if len(os.Args) > 1 {
+		if err := offlineCommand(os.Args[1:]); err != nil {
+			reportPlatformFatal(err)
+			os.Exit(1)
+		}
+		return
+	}
 	webAssets = assets
 	defaultDeviceID, defaultUploadURL = deviceID, uploadURL
 	if err := runPlatform(); err != nil {
@@ -178,6 +188,9 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		hostMinuteWindows: make(map[string]*hostTrafficWindow),
 	}
 
+	if svc.captureFrom, err = loadCaptureFloor(db, svc.currentTime()); err != nil {
+		return closeDBOnError(err)
+	}
 	if err := svc.loadSwitchGuard(); err != nil {
 		return closeDBOnError(err)
 	}
@@ -208,6 +221,10 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 }
 
 func (a *application) start() {
+	if a.cfg.BackupDir != "" {
+		a.backupsDone = make(chan struct{})
+		go func() { defer close(a.backupsDone); a.svc.runBackups(a.ctx) }()
+	}
 	a.providersDone = make(chan struct{})
 	go func() { defer close(a.providersDone); a.svc.runProviders(a.ctx) }()
 	collectorDone := a.collectorDone
@@ -294,6 +311,14 @@ func (a *application) shutdownApplication() error {
 	}
 	if flushErr != nil {
 		errs = append(errs, fmt.Errorf("flush aggregate buffer: %w", flushErr))
+	}
+	// 备份只在复制前用相同的流量锁刷盘。即使外部磁盘无响应，仍先保存采集器的最终增量。
+	if a.backupsDone != nil {
+		select {
+		case <-a.backupsDone:
+		case <-workerCtx.Done():
+			return errors.Join(append(errs, errors.New("backup shutdown timed out after final flush; database left open"))...)
+		}
 	}
 	if err := a.db.Close(); err != nil {
 		log.Printf("close database on shutdown: %v", err)
