@@ -42,8 +42,9 @@ type service struct {
 	clockOffsetMS          int64        // owned by the uploader
 	lastLoggedShiftMS      int64        // owned by the uploader
 	maintenanceMu          sync.Mutex   // 串行执行 WAL 检查点和清理，先于 trafficMu 获取。
-	trafficMu              sync.RWMutex // protects buffer-to-database transfers and summary reads
-	syncVer                int64        // protected by trafficMu
+	trafficMu              sync.RWMutex // 保证内存增量与 SQLite 读快照的交接一致。
+	reads                  trafficReads
+	syncVer                int64 // protected by trafficMu
 	db                     *sql.DB
 	client                 *http.Client
 	now                    func() time.Time

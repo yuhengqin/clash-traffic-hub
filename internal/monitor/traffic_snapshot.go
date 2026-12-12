@@ -34,13 +34,18 @@ func (s *service) readTraffic(ctx context.Context, start, end int64, device []st
 	}
 	q := &trafficSnapshot{tx: tx, limits: limits, local: localDeviceID(s.deviceID), collecting: s.currentMihomoSettings().URL != "", plan: s.plan}
 	if s.includesLocalDevice(device) {
+		// 覆盖率的设备分母与 observations 一样按整小时确定。
+		// 控制器已停用时，也要保留查询小时内曾有本机采样的事实。
+		firstHour := start / hourMS * hourMS
 		for _, entry := range s.aggregateBuffer {
 			if aggregateEntryOverlapsRange(*entry, max(start, limits.Day), end) {
 				q.entries = append(q.entries, *entry)
+			} else if entry.BucketStart >= firstHour && entry.BucketStart/hourMS <= end/hourMS {
+				q.collecting = true
 			}
 		}
 		for at := range s.observed {
-			if at+minuteMS > start && at <= end {
+			if at >= firstHour && at/hourMS <= end/hourMS {
 				q.observed = append(q.observed, at)
 			}
 		}

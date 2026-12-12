@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 
@@ -77,6 +78,7 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 		oldest = (nowMS - int64(days)*summaryBucketSize) / summaryBucketSize * summaryBucketSize
 	}
 	var lastBucketEnd, lastUploadAt int64
+	earliest := int64(math.MaxInt64)
 	var expired int
 	type placement struct{ id, start int64 }
 	placed := make(map[int64]placement)
@@ -94,6 +96,7 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 			expired++
 			continue
 		}
+		earliest = min(earliest, slot.start)
 		if b.ObservedOnly {
 			if err := w.Observe(payload.DeviceID, slot.start); err != nil {
 				return 0, err
@@ -109,6 +112,14 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 			return 0, err
 		}
 	}
+	// 新设备即使只有心跳，也会改变全部设备的历史采样覆盖率。
+	var known bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id=?)", payload.DeviceID).Scan(&known); err != nil {
+		return 0, err
+	}
+	if !known {
+		earliest = 0
+	}
 	displayName := defaultString(strings.TrimSpace(payload.DisplayName), payload.DeviceID)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO devices (device_id, display_name, last_seen_at, last_upload_at, last_clock_offset_ms, last_bucket_end, heartbeat_ms)
@@ -120,5 +131,11 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 	`, payload.DeviceID, displayName, nowMS, lastUploadAt, payload.ClockOffsetMS, lastBucketEnd, payload.HeartbeatMS); err != nil {
 		return 0, err
 	}
-	return expired, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if earliest != math.MaxInt64 {
+		s.reads.invalidate(earliest)
+	}
+	return expired, nil
 }

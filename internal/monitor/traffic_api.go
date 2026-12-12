@@ -6,49 +6,35 @@ import (
 	"strconv"
 )
 
-func (s *service) handleAggregate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
-
+func (s *service) handleAggregate(r *http.Request) trafficResult {
 	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	dimension := r.URL.Query().Get("dimension")
 	start, end, err := parseTimeRange(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 
 	raw := r.URL.Query().Get("raw") == "1"
 	data, err := s.queryAggregate(r.Context(), dimension, start, end, raw, device)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 
-	writeJSON(w, http.StatusOK, data)
+	return trafficResult{http.StatusOK, data}
 }
 
-func (s *service) handleSubstats(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
-
+func (s *service) handleSubstats(r *http.Request) trafficResult {
 	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	dimension := r.URL.Query().Get("dimension")
 	label := r.URL.Query().Get("label")
 	start, end, err := parseTimeRange(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 	if label == "" {
-		writeError(w, http.StatusBadRequest, errors.New("label is required"))
-		return
+		return trafficResult{http.StatusBadRequest, errors.New("label is required")}
 	}
 
 	var data []aggregatedData
@@ -61,18 +47,12 @@ func (s *service) handleSubstats(w http.ResponseWriter, r *http.Request) {
 		data, err = s.querySubstats(r.Context(), dimension, label, start, end, device)
 	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
-	writeJSON(w, http.StatusOK, data)
+	return trafficResult{http.StatusOK, data}
 }
 
-func (s *service) handleProxyStats(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
-
+func (s *service) handleProxyStats(r *http.Request) trafficResult {
 	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	dimension := r.URL.Query().Get("dimension")
@@ -80,12 +60,10 @@ func (s *service) handleProxyStats(w http.ResponseWriter, r *http.Request) {
 	host := r.URL.Query().Get("host")
 	start, end, err := parseTimeRange(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 	if parentLabel == "" || host == "" {
-		writeError(w, http.StatusBadRequest, errors.New("parentLabel and host are required"))
-		return
+		return trafficResult{http.StatusBadRequest, errors.New("parentLabel and host are required")}
 	}
 
 	var data []aggregatedData
@@ -95,29 +73,21 @@ func (s *service) handleProxyStats(w http.ResponseWriter, r *http.Request) {
 		data, err = s.queryProxyStats(r.Context(), dimension, parentLabel, host, start, end, device)
 	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
-	writeJSON(w, http.StatusOK, data)
+	return trafficResult{http.StatusOK, data}
 }
 
-func (s *service) handleDevicesByHost(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
-
+func (s *service) handleDevicesByHost(r *http.Request) trafficResult {
 	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	host := r.URL.Query().Get("host")
 	start, end, err := parseTimeRange(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 	if host == "" {
-		writeError(w, http.StatusBadRequest, errors.New("host is required"))
-		return
+		return trafficResult{http.StatusBadRequest, errors.New("host is required")}
 	}
 
 	hostFilter, hostArgs := s.hostFilterArgs(host)
@@ -134,30 +104,22 @@ func (s *service) handleDevicesByHost(w http.ResponseWriter, r *http.Request) {
 		data, err = s.queryByFilters(r.Context(), "source_ip", hostFilter, hostArgs, start, end, device)
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+		return trafficResult{http.StatusInternalServerError, err}
 	}
-	writeJSON(w, http.StatusOK, data)
+	return trafficResult{http.StatusOK, data}
 }
 
-func (s *service) handleDevicesByProxyHost(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
-
+func (s *service) handleDevicesByProxyHost(r *http.Request) trafficResult {
 	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	proxy := r.URL.Query().Get("proxy")
 	host := r.URL.Query().Get("host")
 	start, end, err := parseTimeRange(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 	if proxy == "" || host == "" {
-		writeError(w, http.StatusBadRequest, errors.New("proxy and host are required"))
-		return
+		return trafficResult{http.StatusBadRequest, errors.New("proxy and host are required")}
 	}
 
 	data, err := s.queryByFilters(r.Context(),
@@ -169,61 +131,44 @@ func (s *service) handleDevicesByProxyHost(w http.ResponseWriter, r *http.Reques
 		device,
 	)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+		return trafficResult{http.StatusInternalServerError, err}
 	}
-	writeJSON(w, http.StatusOK, data)
+	return trafficResult{http.StatusOK, data}
 }
 
-func (s *service) handleTrend(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
-
+func (s *service) handleTrend(r *http.Request) trafficResult {
 	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	start, end, err := parseTimeRange(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 	q := r.URL.Query()
 	bucket, err := strconv.ParseInt(defaultString(q.Get("bucket"), "60000"), 10, 64)
 	if err != nil || bucket <= 0 {
-		writeError(w, http.StatusBadRequest, errors.New("bucket must be positive"))
-		return
+		return trafficResult{http.StatusBadRequest, errors.New("bucket must be positive")}
 	}
 
 	offset, err := strconv.ParseInt(defaultString(q.Get("utcOffset"), "0"), 10, 32)
 	if err != nil || offset < -14*60 || offset > 14*60 || bucket > 365*summaryBucketSize || (end-start)/bucket > 2_200_000 {
-		writeError(w, http.StatusBadRequest, errors.New("时间间隔或时区无效，请缩小查询范围"))
-		return
+		return trafficResult{http.StatusBadRequest, errors.New("时间间隔或时区无效，请缩小查询范围")}
 	}
 	scope, err := s.trendScope(q.Get("dimension"), q.Get("label"), q.Get("summary") == "1")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 	scope.offset = offset * minuteMS
 	data, err := s.queryTrend(r.Context(), start, end, bucket, scope, device)
 	if err != nil {
 		if errors.Is(err, errRange) {
-			writeError(w, http.StatusBadRequest, err)
-		} else {
-			writeError(w, http.StatusInternalServerError, err)
+			return trafficResult{http.StatusBadRequest, err}
 		}
-		return
+		return trafficResult{http.StatusInternalServerError, err}
 	}
-	writeJSON(w, http.StatusOK, data)
+	return trafficResult{http.StatusOK, data}
 }
 
-func (s *service) handleConnectionDetails(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
-
+func (s *service) handleConnectionDetails(r *http.Request) trafficResult {
 	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
 
 	dimension := r.URL.Query().Get("dimension")
@@ -231,25 +176,21 @@ func (s *service) handleConnectionDetails(w http.ResponseWriter, r *http.Request
 	secondary := r.URL.Query().Get("secondary")
 	start, end, err := parseTimeRange(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
 	if primary == "" || secondary == "" {
-		writeError(w, http.StatusBadRequest, errors.New("primary and secondary are required"))
-		return
+		return trafficResult{http.StatusBadRequest, errors.New("primary and secondary are required")}
 	}
 
 	if r.URL.Query().Get("summary") == "1" {
-		writeJSON(w, http.StatusOK, []connectionDetail{})
-		return
+		return trafficResult{http.StatusOK, []connectionDetail{}}
 	}
 
 	data, err := s.queryConnectionDetails(r.Context(), dimension, primary, secondary, start, end, device)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+		return trafficResult{http.StatusBadRequest, err}
 	}
-	writeJSON(w, http.StatusOK, data)
+	return trafficResult{http.StatusOK, data}
 }
 
 func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -286,6 +227,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	// 保留连接基线和单调递增的同步版本，清除前在途的确认不会跳过新分钟。
 	clear(s.aggregateBuffer)
 	clear(s.observed)
+	s.reads.invalidate(0)
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -189,6 +189,7 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 			s.observed = make(map[int64]bool)
 		}
 		s.observed[nowMS/minuteMS*minuteMS] = true
+		s.reads.invalidate(nowMS / hourMS * hourMS)
 		s.trafficMu.Unlock()
 	} else {
 		if err := s.addToAggregateBuffer(logs, nowMS); err != nil {

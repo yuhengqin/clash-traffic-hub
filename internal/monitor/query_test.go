@@ -513,7 +513,7 @@ func TestHandleConnectionDetailsReturnsGroupedDetails(t *testing.T) {
 	req := localTestRequest(http.MethodGet, "/api/traffic/details?dimension=host&primary=a.com&secondary=192.168.1.2&start=1&end=120000", nil)
 	rec := httptest.NewRecorder()
 
-	svc.handleConnectionDetails(rec, req)
+	svc.shareTraffic(svc.handleConnectionDetails)(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("unexpected status: %d body=%s", rec.Code, rec.Body.String())
@@ -564,7 +564,7 @@ func TestHandleConnectionDetailsIncludesBufferedData(t *testing.T) {
 	req := localTestRequest(http.MethodGet, "/api/traffic/details?dimension=host&primary=a.com&secondary=192.168.1.2&start=1&end=180000", nil)
 	rec := httptest.NewRecorder()
 
-	svc.handleConnectionDetails(rec, req)
+	svc.shareTraffic(svc.handleConnectionDetails)(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("unexpected status: %d body=%s", rec.Code, rec.Body.String())

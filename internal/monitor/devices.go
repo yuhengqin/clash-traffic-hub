@@ -33,7 +33,7 @@ func (s *service) handleDevices(w http.ResponseWriter, r *http.Request) {
 	localControls, _ := s.requestAccess(r)
 	var bufferedEnd int64
 	s.trafficMu.RLock()
-	limits, err := storage.ReadLimits(s.db)
+	limits, err := storage.ReadLimitsContext(r.Context(), s.db)
 	if err != nil {
 		s.trafficMu.RUnlock()
 		writeError(w, 500, err)

@@ -163,6 +163,7 @@ func (s *service) setMihomoSettingsLocked(settings mihomoSettings) {
 	}
 
 	s.mihomoSettings = settings
+	s.reads.invalidate(0)
 }
 
 func (s *service) updateMihomoSettings(settings mihomoSettings) error {
@@ -190,6 +191,7 @@ func (s *service) updateDomainGroupingEnabled(enabled bool) error {
 	}
 	s.mu.Lock()
 	s.domainGroupingEnabled = enabled
+	s.reads.invalidate(0)
 	s.mu.Unlock()
 	return nil
 }
@@ -311,6 +313,7 @@ func (s *service) savePolicy(m int, input policyInput, raw json.RawMessage, cont
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.aggregateRetentionDays, s.hourlyDays, s.dailyDays, s.plan = m, h, d, p
+	s.reads.invalidate(0)
 	if controller != nil {
 		s.setMihomoSettingsLocked(*controller)
 	}

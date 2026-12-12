@@ -159,25 +159,18 @@ type planUsage struct {
 }
 
 // 同一个套餐由所有设备共享，不随列表聚焦或设备筛选缩小。
-func (s *service) handlePlan(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
+func (s *service) handlePlan(r *http.Request) trafficResult {
 	period := r.URL.Query().Get("period")
 	if period != "" && period != "current" && period != "previous" {
-		writeError(w, 400, errors.New("请选择本周期或上周期"))
-		return
+		return trafficResult{400, errors.New("请选择本周期或上周期")}
 	}
 	q, err := s.readTraffic(r.Context(), 0, math.MaxInt64, nil)
 	if err != nil {
-		writeError(w, 500, errors.New("无法读取套餐用量"))
-		return
+		return trafficResult{500, errors.New("无法读取套餐用量")}
 	}
 	defer q.tx.Rollback()
 	if q.plan == nil {
-		writeJSON(w, 200, nil)
-		return
+		return trafficResult{200, nil}
 	}
 	now := s.currentTime()
 	c := q.plan.cycles(now)
@@ -187,10 +180,9 @@ func (s *service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	usage, err := q.usage(r.Context(), start, end, now.UnixMilli())
 	if err != nil {
-		writeError(w, 500, errors.New("无法读取套餐用量"))
-		return
+		return trafficResult{500, errors.New("无法读取套餐用量")}
 	}
-	writeJSON(w, 200, usage)
+	return trafficResult{200, usage}
 }
 
 func (q *trafficSnapshot) usage(ctx context.Context, start, end, now int64) (planUsage, error) {

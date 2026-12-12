@@ -78,5 +78,9 @@ func (s *service) expireTraffic(nowMS int64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.reads.invalidate(0)
+	return nil
 }

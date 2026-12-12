@@ -35,6 +35,7 @@ func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
 
 	bucketStart := (nowMS / 60000) * 60000 // 1分钟桶
 	bucketEnd := bucketStart + 60000
+	defer s.reads.invalidate(bucketStart / hourMS * hourMS)
 
 	for _, log := range logs {
 		chainsJSON, err := json.Marshal(sanitizeChains(log.Chains))
@@ -142,6 +143,7 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 	}
 
 	s.syncVer = version
+	s.reads.invalidate(0)
 	for _, start := range idle {
 		delete(s.observed, start)
 	}

@@ -131,3 +131,31 @@ func TestCanceledTrafficReadReleasesConnection(t *testing.T) {
 	defer stop()
 	mustOK(t, s.db.PingContext(next))
 }
+
+// 本机停采后，选区外同一小时的采样在刷盘前后都应参与设备覆盖分母。
+func TestCoverageUnchangedAcrossFlushAfterControllerRemoved(t *testing.T) {
+	now := time.Now().Truncate(time.Hour)
+	at := now.Add(-time.Hour).UnixMilli()
+	for _, idle := range []bool{false, true} {
+		s := newSyncTestService(t, "hub", true, now)
+		s.setMihomoSettings(mihomoSettings{URL: "http://mock.example"})
+		b := syncTestBatch(t, s, "remote", syncTestBucket(at, 7))
+		mustOK(t, s.ingestBuckets(context.Background(), b, now.UnixMilli()))
+		if idle {
+			s.observed = map[int64]bool{at + 5*minuteMS: true}
+		} else {
+			mustOK(t, s.addToAggregateBuffer([]trafficLog{{Host: "local.test", Upload: 9}}, at+5*minuteMS))
+		}
+		s.setMihomoSettings(mihomoSettings{})
+		for _, phase := range []string{"before", "after"} {
+			if phase == "after" {
+				mustOK(t, s.flushAggregateBuffer())
+			}
+			v, e := s.queryTrend(context.Background(), at, at+minuteMS-1, minuteMS, trendFilter{})
+			mustOK(t, e)
+			if len(v) != 1 || v[0].Coverage != "partial" || v[0].Upload != 7 {
+				t.Errorf("%s flush, idle=%t: %+v", phase, idle, v)
+			}
+		}
+	}
+}
