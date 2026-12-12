@@ -9,7 +9,7 @@ import (
 
 type autoSwitchSettings struct {
 	ObserveOnly             bool                    `json:"observeOnly"`
-	SustainedMinutes        int64                   `json:"sustainedMinutes"`
+	SustainedMinutes        int64                   `json:"sustainedMinutes,omitempty"`
 	Process                 string                  `json:"process"`
 	HostSuffix              string                  `json:"hostSuffix"`
 	Enabled                 bool                    `json:"enabled"`

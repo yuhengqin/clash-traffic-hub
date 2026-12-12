@@ -60,6 +60,7 @@ func (s *service) handleSwitchReplay(w http.ResponseWriter, r *http.Request) {
 		Days     int64              `json:"days"`
 		Settings autoSwitchSettings `json:"settings"`
 	}
+	input.Settings.SustainedMinutes = 1
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&input) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || input.Days < 1 || input.Days > 30 {
