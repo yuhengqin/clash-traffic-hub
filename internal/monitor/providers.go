@@ -33,11 +33,7 @@ func (s *service) runProviders(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		// 部分控制器没有订阅接口，失败仅影响这份可选对照数据。
-		if err := s.refreshProviders(ctx); err != nil && ctx.Err() == nil {
-			s.mu.Lock()
-			s.providerUnavailable = true
-			s.mu.Unlock()
-		}
+		s.refreshProviders(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -47,13 +43,24 @@ func (s *service) runProviders(ctx context.Context) {
 	}
 }
 
-func (s *service) refreshProviders(ctx context.Context) error {
+func (s *service) refreshProviders(ctx context.Context) (fetchErr error) {
 	s.mu.Lock()
+	s.providerRequest++
+	ticket := s.providerRequest
 	cfg, gen := s.mihomoSettings, s.controllerGeneration
 	s.mu.Unlock()
 	if cfg.URL == "" {
 		return nil
 	}
+	defer func() {
+		if fetchErr != nil && ctx.Err() == nil {
+			s.mu.Lock()
+			if gen == s.controllerGeneration && ticket == s.providerRequest {
+				s.providerUnavailable = true
+			}
+			s.mu.Unlock()
+		}
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.URL+"/providers/proxies", nil)
 	if err != nil {
 		return err
@@ -112,7 +119,7 @@ func (s *service) refreshProviders(ctx context.Context) error {
 	sort.Slice(snap.Items, func(i, j int) bool { return snap.Items[i].Name < snap.Items[j].Name })
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if gen != s.controllerGeneration {
+	if gen != s.controllerGeneration || ticket != s.providerRequest {
 		return errors.New("采集地址已变化，请重试")
 	}
 	s.setProvidersLocked(localDeviceID(s.deviceID), &snap)

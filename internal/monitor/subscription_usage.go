@@ -18,7 +18,14 @@ type dailyUsage struct {
 	Bytes int64 `json:"bytes"`
 }
 
+func (q *trafficSnapshot) awaitingUpload(ctx context.Context, device string) (bool, error) {
+	var pending bool
+	err := q.tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM app_settings WHERE key GLOB 'partial_batch:*' AND (?='' OR key=?))", device, "partial_batch:"+device).Scan(&pending)
+	return pending, err
+}
+
 type subscriptionUsage struct {
+	Pending       bool                    `json:"pending"`
 	Reports       []reportedProvider      `json:"reports,omitempty"`
 	ID            int64                   `json:"id"`
 	Name          string                  `json:"name"`
@@ -60,6 +67,9 @@ func (v charge) rounded() int64 { return v.bytes + (v.fraction+500)/1000 }
 
 func (r subscriptionRule) price(e aggregatedEntry) (rate int64, missing bool) {
 	route := decodeRoute(e.Chains)
+	if e.Outbound == "Unknown" && len(route.Providers) == 0 {
+		return 0, true
+	}
 	any := func(names, values []string) bool {
 		for _, v := range values {
 			if containsString(names, v) {
@@ -98,6 +108,10 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 			u.Start, u.End = c.Previous, c.Current
 			u.Until = u.End
 		}
+	}
+	u.Pending, err = q.awaitingUpload(ctx, "")
+	if err != nil {
+		return u, err
 	}
 	u.HistoryGap = u.Start < q.limits.Day
 	lo := max(u.Start, q.limits.Day)
@@ -177,7 +191,18 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 		})
 		u.Top[dim] = out[:min(len(out), 10)]
 	}
-	if !previous && u.Active && u.End > u.Until && u.Coverage == "observed" && !u.HistoryGap && !u.Inexact && u.MissingSource == 0 {
+	// 按累计值的相邻差额分配余数，避免逐日舍入后总量漂移。
+	var cumulative charge
+	for i, day := range u.Days {
+		before := cumulative.rounded()
+		v := daily[day.Start]
+		cumulative.bytes += v.bytes
+		cumulative.fraction += v.fraction
+		cumulative.bytes += cumulative.fraction / 1000
+		cumulative.fraction %= 1000
+		u.Days[i].Bytes = cumulative.rounded() - before
+	}
+	if !previous && !u.Pending && u.Active && u.End > u.Until && u.Coverage == "observed" && !u.HistoryGap && !u.Inexact && u.MissingSource == 0 {
 		budget := int64(float64(max(u.Quota-u.Used, 0)) / math.Ceil(float64(u.End-u.Until)/float64(summaryBucketSize)))
 		u.Budget = &budget
 		elapsed := u.Until - u.Start

@@ -183,17 +183,18 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 			return errMeterLimit
 		}
 		remaining -= uploadDelta + downloadDelta
-		filtered := s.filterDirectTraffic && isDirectConnection(conn.Chains)
+		explicit, known := false, false
+		for _, hop := range conn.Chains {
+			hop = strings.TrimSpace(hop)
+			explicit = explicit || strings.EqualFold(hop, directOutboundName)
+			known = known || hop != ""
+		}
+		filtered := s.filterDirectTraffic && explicit
 		// 总量回退的这一帧仅沿用原排行语义，不能将重置前后的流量硬凑成差额。
 		if !reset {
 			meter.LinkedUp += uploadDelta
 			meter.LinkedDown += downloadDelta
-			explicit, known := false, false
-			for _, hop := range conn.Chains {
-				hop = strings.TrimSpace(hop)
-				explicit = explicit || strings.EqualFold(hop, directOutboundName)
-				known = known || hop != ""
-			}
+
 			if explicit {
 				meter.DirectUp += uploadDelta
 				meter.DirectDown += downloadDelta
@@ -213,14 +214,18 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		if logs == nil {
 			logs = make([]trafficLog, 0, len(payload.Connections)-i)
 		}
+		chains := sanitizeChains(conn.Chains)
+		if !known {
+			chains = []string{"Unknown"}
+		}
 		logs = append(logs, trafficLog{
 			Timestamp:     nowMS,
 			SourceIP:      defaultString(conn.Metadata.SourceIP, "Inner"),
 			Host:          defaultString(firstNonEmpty(conn.Metadata.Host, conn.Metadata.DestinationIP), "Unknown"),
 			DestinationIP: strings.TrimSpace(conn.Metadata.DestinationIP),
 			Process:       defaultString(conn.Metadata.Process, "Unknown"),
-			Outbound:      outboundName(conn.Chains),
-			Chains:        sanitizeChains(conn.Chains),
+			Outbound:      outboundName(chains),
+			Chains:        chains,
 			Providers:     providerNames(conn.ProviderChains),
 			RuleGroup:     ruleGroupLabel(conn.Rule, conn.RulePayload),
 			Upload:        uploadDelta,
@@ -324,15 +329,6 @@ func outboundName(chains []string) string {
 // bypass every proxy node. A chain that contains it never reached a proxy, so
 // the connection counts as direct traffic.
 const directOutboundName = "DIRECT"
-
-func isDirectConnection(chains []string) bool {
-	for _, hop := range sanitizeChains(chains) {
-		if strings.EqualFold(hop, directOutboundName) {
-			return true
-		}
-	}
-	return false
-}
 
 func sanitizeChains(chains []string) []string {
 	if len(chains) == 0 {

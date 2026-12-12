@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"traffic-monitor/internal/storage"
 
 	"traffic-monitor/internal/replication"
 )
@@ -127,6 +130,17 @@ func TestForecastRequiresCoverageAndKnownSource(t *testing.T) {
 	if u.Budget == nil || *u.Budget != 68 || u.Forecast == nil || *u.Forecast != 15500 || u.Exhaustion == 0 || u.Used != 1000 {
 		t.Fatal(u)
 	}
+	pending := syncTestBatch(t, s, "mac", b)
+	pending.More = true
+	mustOK(t, s.ingestBuckets(context.Background(), pending, now.UnixMilli()))
+	if u = usage(); !u.Pending || u.Forecast != nil || u.Budget != nil {
+		t.Fatal(u)
+	}
+	pending.More = false
+	mustOK(t, s.ingestBuckets(context.Background(), pending, now.UnixMilli()))
+	if u = usage(); u.Pending || u.Forecast == nil {
+		t.Fatal(u)
+	}
 	b.Chains = `["node","group"]`
 	b.Upload = 22
 	b.Download = 0
@@ -168,5 +182,85 @@ func TestProviderReportAllowlistAndSync(t *testing.T) {
 	batch.Providers = &replication.ProviderSnapshot{Fetched: now.UnixMilli(), Items: []replication.ProviderUsage{{Name: "https://private.example"}}}
 	if r := syncTestRequest(t, h.routes(), "POST", "/api/ingest/buckets", batch); r.Code != 400 {
 		t.Fatal(r.Code)
+	}
+}
+
+func TestPendingRestartUnknownRouteAndFractionalDays(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 4, 3, 12, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "hub.db")
+	open := func() *service {
+		db, err := storage.Open(path, "hub")
+		mustOK(t, err)
+		s := newTestServiceOnDB(db)
+		s.deviceID = "hub"
+		s.hubMode = true
+		s.now = func() time.Time { return now }
+		return s
+	}
+	s := open()
+	p := makePlan("A")
+	p.Providers = nil
+	p.Include = []string{"proxy"}
+	p.Rates = map[string]int64{"proxy": 500}
+	_, err := s.saveSubscription(ctx, p)
+	mustOK(t, err)
+	a := syncTestBucket(now.Add(-24*time.Hour).UnixMilli(), 1)
+	a.Download = 0
+	batch := syncTestBatch(t, s, "mac", a)
+	batch.More = true
+	mustOK(t, s.ingestBuckets(ctx, batch, now.UnixMilli()))
+	mustOK(t, s.db.Close())
+	s = open()
+	defer s.db.Close()
+	read := func() subscriptionUsage {
+		return readSyncResponse[[]subscriptionUsage](t, syncTestRequest(t, s.routes(), "GET", "/api/traffic/subscriptions", nil))[0]
+	}
+	mustOK(t, s.ingestBuckets(ctx, syncTestBatch(t, s, "mac"), now.UnixMilli()))
+	if !read().Pending {
+		t.Fatal("empty heartbeat cleared incomplete batch")
+	}
+	b := syncTestBucket(now.UnixMilli(), 1)
+	b.Download = 0
+	mustOK(t, s.ingestBuckets(ctx, syncTestBatch(t, s, "mac", b), now.UnixMilli()))
+	s.filterDirectTraffic = true
+	mustOK(t, s.processConnections(ctx, &connectionsResponse{UploadTotal: 50, Connections: []connection{testConnection("unknown", nil, 50, 0)}}))
+	v := read()
+	if v.Pending || v.MissingSource != 50 || v.Used != 1 || len(v.Days) != 2 || v.Days[0].Bytes+v.Days[1].Bytes != 1 {
+		t.Fatal(v)
+	}
+}
+
+func TestSlowerProviderRefreshCannotOverwriteNewerResult(t *testing.T) {
+	ctx := context.Background()
+	s := newSyncTestService(t, "mac", false, time.Now())
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var n atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := n.Add(1)
+		if call == 1 {
+			close(entered)
+			<-release
+		}
+		fmt.Fprintf(w, "{\"providers\":{\"node%d\":{}}}", call)
+	}))
+	defer mock.Close()
+	s.setMihomoSettings(mihomoSettings{URL: mock.URL})
+	go func() { done <- s.refreshProviders(ctx) }()
+	<-entered
+	err := s.refreshProviders(ctx)
+	close(release)
+	mustOK(t, err)
+	if <-done == nil || s.providerUnavailable || s.providerReports()[0].Name != "node2" {
+		t.Fatal("late provider result won")
+	}
+	h := newSyncTestService(t, "hub", true, time.Now())
+	b := syncTestBatch(t, h, "mac")
+	for _, ts := range []int64{20, 10} {
+		b.Providers = &replication.ProviderSnapshot{Fetched: ts, Items: []replication.ProviderUsage{{Name: "report"}}}
+		mustOK(t, h.ingestBuckets(ctx, b, time.Now().UnixMilli()))
+	}
+	if h.providerReports()[0].Fetched != 20 {
+		t.Fatal("hub report moved backwards")
 	}
 }

@@ -25,6 +25,7 @@ type service struct {
 	providers            map[string]*replication.ProviderSnapshot
 	providerChanged      chan struct{}
 	providerUnavailable  bool
+	providerRequest      uint64
 	staticFS             fs.FS
 	staticOnce           sync.Once
 	staticAssets         staticAssetManifest
