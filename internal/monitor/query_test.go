@@ -141,6 +141,119 @@ func TestQueryTrendDetailArchiveCoverage(t *testing.T) {
 	})
 }
 
+func TestQueryTrendPartialDayExpiry(t *testing.T) {
+	const hour = 60 * minuteMS
+	day := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	// 清理条件是 bucket_end < 14:50，14:49 开始的分钟仍在保留范围。
+	boundary := day + 14*hour + 49*minuteMS
+	now := boundary + minuteMS + 2*summaryBucketSize
+	entry := func(at int64, process string) aggregatedEntry {
+		return aggregatedEntry{BucketStart: at, BucketEnd: at + minuteMS, Process: process, Host: "example.com", Upload: 1, Count: 1}
+	}
+	setup := func(t *testing.T) *service {
+		t.Helper()
+		s := newSyncTestService(t, "local", false, time.UnixMilli(now))
+		mustOK(t, s.updateRetentionDays(2))
+		rows := []aggregatedEntry{entry(day+8*hour, "Chrome"), entry(day+9*hour, "Chrome")}
+		for at := day + 20*hour; at < day+21*hour; at += minuteMS {
+			rows = append(rows, entry(at, "Viewer"))
+		}
+		insertTestAggregates(t, s.db, rows)
+		mustOK(t, storage.BackfillSummary(s.db, now))
+		return s
+	}
+	checkChrome := func(t *testing.T, s *service, start, end int64) {
+		t.Helper()
+		scope, err := s.trendScope("process", "Chrome", false)
+		mustOK(t, err)
+		points, err := s.queryTrend(start, end-1, minuteMS, scope)
+		mustOK(t, err)
+		if want := (end - start) / minuteMS; int64(len(points)) != want {
+			t.Fatalf("got %d minutes, want %d", len(points), want)
+		}
+		for i, point := range points {
+			at := start + int64(i)*minuteMS
+			want := trendPoint{Timestamp: at, Archived: at < boundary}
+			if point != want {
+				t.Fatalf("%s: got %+v, want %+v", time.UnixMilli(at).UTC(), point, want)
+			}
+		}
+	}
+
+	t.Run("cleanup", func(t *testing.T) {
+		s := setup(t)
+		mustOK(t, s.expireTraffic(now))
+		checkChrome(t, s, day+20*hour, day+21*hour)
+		checkChrome(t, s, day+14*hour, day+16*hour)
+		// 下一轮没有删到记录，不能把空闲的分钟标成已过期。
+		mustOK(t, s.expireTraffic(now+hour))
+		checkChrome(t, s, day+14*hour, day+16*hour)
+	})
+	t.Run("longer retention cannot restore expired minutes", func(t *testing.T) {
+		s := setup(t)
+		mustOK(t, s.expireTraffic(now))
+		mustOK(t, s.updateRetentionDays(30))
+		// 再清理一条更早的记录，验证写入的边界不会倒退。
+		insertTestAggregates(t, s.db, []aggregatedEntry{entry(day-31*summaryBucketSize, "Viewer")})
+		mustOK(t, s.expireTraffic(now))
+		checkChrome(t, s, day+14*hour, day+16*hour)
+	})
+	t.Run("legacy database", func(t *testing.T) {
+		s := setup(t)
+		_, err := s.db.Exec("DELETE FROM traffic_aggregated WHERE bucket_start < ?", boundary)
+		mustOK(t, err)
+		checkChrome(t, s, day+20*hour, day+21*hour)
+		checkChrome(t, s, day+14*hour, day+16*hour)
+	})
+}
+
+func TestExpireTrafficHubBoundaryIsAtomic(t *testing.T) {
+	day := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	now := day + 8*summaryBucketSize + minuteMS
+	s := newSyncTestService(t, "local", true, time.UnixMilli(now))
+	mustOK(t, s.updateRetentionDays(2))
+	insertTestAggregates(t, s.db, []aggregatedEntry{
+		{BucketStart: day - minuteMS, BucketEnd: day, Upload: 1, Count: 1},
+		{BucketStart: day, BucketEnd: day + minuteMS, Upload: 2, Count: 1},
+	})
+	_, err := s.db.Exec(`CREATE TRIGGER reject_boundary BEFORE INSERT ON app_settings
+		WHEN NEW.key = 'aggregate_expired_before' BEGIN SELECT RAISE(ABORT, 'write failed'); END`)
+	mustOK(t, err)
+	if err := s.expireTraffic(now); err == nil {
+		t.Fatal("expected expiry boundary write to fail")
+	}
+	_, err = s.db.Exec("DROP TRIGGER reject_boundary")
+	mustOK(t, err)
+	// 写入失败时必须保留待删记录，否则重试不会再写入边界。
+	mustOK(t, s.expireTraffic(now))
+	boundary, err := loadExpiredBefore(s.db)
+	mustOK(t, err)
+	if boundary != day {
+		t.Fatalf("Hub expiry boundary = %d, want %d", boundary, day)
+	}
+	var upload int64
+	mustOK(t, s.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&upload))
+	if upload != 2 {
+		t.Fatalf("retained upload = %d, want 2", upload)
+	}
+}
+
+func TestLogsResetExpiryBoundary(t *testing.T) {
+	s := newTestService(t)
+	_, err := s.db.Exec(`INSERT INTO app_settings(key, value) VALUES ('aggregate_expired_before', '60000')`)
+	mustOK(t, err)
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, localTestRequest(http.MethodDelete, "/api/traffic/logs", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear logs: %d %s", rec.Code, rec.Body.String())
+	}
+	var count int
+	mustOK(t, s.db.QueryRow(`SELECT COUNT(*) FROM app_settings WHERE key='aggregate_expired_before'`).Scan(&count))
+	if count != 0 {
+		t.Fatal("clearing logs left the expiry boundary in place")
+	}
+}
+
 func TestBackfillSummaryBuildsDailySummaryRows(t *testing.T) {
 	svc := newTestService(t)
 

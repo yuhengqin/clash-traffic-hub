@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"log"
+	"strconv"
 	"time"
 
 	"traffic-monitor/internal/storage"
@@ -81,17 +82,25 @@ func (s *service) expireTraffic(nowMS int64) error {
 	defer tx.Rollback()
 
 	summaryCutoff := nowMS - 4*retentionMS
+	cutoff := nowMS - retentionMS
 	deleteAggregates := `DELETE FROM traffic_aggregated WHERE bucket_end < ?`
-	args := []any{nowMS - retentionMS}
+	args := []any{cutoff}
+	var deletedBefore int64
 	if s.hubMode {
 		// A retained rollup must remain rebuildable after an Agent sends an
 		// older bucket. Expire its minutes and their time mapping as a full day.
 		firstRetainedDay := (summaryCutoff - 1) / summaryBucketSize * summaryBucketSize
+		deletedBefore = firstRetainedDay
 		deleteAggregates = `DELETE FROM traffic_aggregated WHERE bucket_start < ?`
 		args[0] = firstRetainedDay
 		if _, err := tx.Exec(`DELETE FROM agent_minutes WHERE bucket_start < ?`, firstRetainedDay); err != nil {
 			return err
 		}
+	} else if cutoff > minuteMS {
+		// 结束时间恰好等于 cutoff 的分钟不会被删除。
+		deletedBefore = (cutoff - 1) / minuteMS * minuteMS
+	} else {
+		deletedBefore = maxInt64(0, cutoff)
 	}
 
 	if s.uploadURL != "" {
@@ -100,8 +109,19 @@ func (s *service) expireTraffic(nowMS int64) error {
 		), 0)`
 		args = append(args, storage.CursorPrefix)
 	}
-	if _, err := tx.Exec(deleteAggregates, args...); err != nil {
+	res, err := tx.Exec(deleteAggregates, args...)
+	if err != nil {
 		return err
+	}
+	rowsAffected, _ := res.RowsAffected()
+	if rowsAffected > 0 && deletedBefore > 0 {
+		if _, err := tx.Exec(`
+			INSERT INTO app_settings(key, value) VALUES ('aggregate_expired_before', ?)
+			ON CONFLICT(key) DO UPDATE
+			SET value = CAST(MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)`,
+			strconv.FormatInt(deletedBefore, 10)); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM traffic_summary WHERE bucket_end < ?`, summaryCutoff); err != nil {
 		return err

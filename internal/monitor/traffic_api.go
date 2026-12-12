@@ -278,6 +278,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if _, err := tx.Exec(`DELETE FROM traffic_aggregated;
 		DELETE FROM traffic_summary;
 		DELETE FROM agent_minutes;
+		DELETE FROM app_settings WHERE key='aggregate_expired_before';
 		UPDATE devices SET last_upload_at=0, last_bucket_end=0;
 		UPDATE app_settings SET value=lower(hex(randomblob(16))) WHERE key='upload_epoch'`); err != nil {
 		writeError(w, http.StatusInternalServerError, err)

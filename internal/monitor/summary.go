@@ -1,8 +1,10 @@
 package monitor
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"traffic-monitor/internal/storage"
@@ -232,24 +234,75 @@ func (s *service) hasArchivedMinutes(start, end int64, device []string) (bool, e
 	return incomplete, err
 }
 
-func (s *service) archivedMinuteDays(start, end int64, device []string) ([]int64, error) {
+func loadExpiredBefore(db *sql.DB) (int64, error) {
+	var value string
+	err := db.QueryRow(`SELECT value FROM app_settings WHERE key = 'aggregate_expired_before'`).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(value, 10, 64)
+}
+
+type archiveSpan struct{ start, end int64 }
+
+func (s *service) archivedMinuteSpans(start, end int64, device []string) ([]archiveSpan, error) {
+	expiredBefore, err := loadExpiredBefore(s.db)
+	if err != nil {
+		return nil, err
+	}
+	var retentionCutoff int64
+	if !s.hubMode {
+		nowMS := s.currentTime().UnixMilli()
+		retentionMS := int64(s.currentRetentionDays()) * summaryBucketSize
+		if nowMS > retentionMS+minuteMS {
+			retentionCutoff = (nowMS - retentionMS - 1) / minuteMS * minuteMS
+		}
+	}
+	localID := localDeviceID(s.deviceID)
 	id := specificDevice(device)
-	rows, err := s.db.Query(`SELECT DISTINCT d.bucket_start`+archivedMinuteDaysFrom+` ORDER BY d.bucket_start ASC`,
+	rows, err := s.db.Query(`
+		SELECT d.device_id, d.bucket_start, (
+			SELECT MIN(a.bucket_start)
+			FROM traffic_aggregated a
+			WHERE a.device_id = d.device_id
+			  AND a.bucket_start >= d.bucket_start
+			  AND a.bucket_start < d.bucket_end
+		)`+archivedMinuteDaysFrom+` ORDER BY d.bucket_start ASC, d.device_id ASC`,
 		start/summaryBucketSize*summaryBucketSize, end, id, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var days []int64
+	var spans []archiveSpan
 	for rows.Next() {
-		var day int64
-		if err := rows.Scan(&day); err != nil {
+		var deviceID string
+		var dayStart int64
+		var minBucketStart sql.NullInt64
+		if err := rows.Scan(&deviceID, &dayStart, &minBucketStart); err != nil {
 			return nil, err
 		}
-		days = append(days, day)
+		dayEnd := dayStart + summaryBucketSize
+		spanEnd := dayEnd
+		if expiredBefore > dayStart && (!s.hubMode || deviceID == localID || expiredBefore >= dayEnd) {
+			spanEnd = minInt64(dayEnd, expiredBefore)
+		} else {
+			// 旧库和远端设备的日内缺口只能根据该设备保留的分钟推断。
+			if minBucketStart.Valid && minBucketStart.Int64 > dayStart && minBucketStart.Int64 < spanEnd {
+				spanEnd = minBucketStart.Int64
+			}
+			if !s.hubMode && retentionCutoff > dayStart && retentionCutoff < spanEnd {
+				spanEnd = retentionCutoff
+			}
+		}
+		if spanEnd > dayStart {
+			spans = append(spans, archiveSpan{start: dayStart, end: spanEnd})
+		}
 	}
-	return days, rows.Err()
+	return spans, rows.Err()
 }
 
 func (s *service) summaryWindow(start, end int64, device []string) (summaryWindow, error) {

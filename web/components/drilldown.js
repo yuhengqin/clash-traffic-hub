@@ -95,6 +95,7 @@ function pageOf(key, rows) {
 function emptyText(key, fallback, metrics) {
   if (runtime.errors?.[key]) return "读取失败，请刷新重试"
   if (runtime.loading) return "正在读取…"
+  if (filters.mode === "detail" && runtime.errors?.trend) return "趋势数据读取失败，无法确认明细是否已过期，请刷新重试"
   if (filters.mode === "detail" && metrics?.archivedOnly) return "所选时段的明细已过期，请切换到汇总查看"
   return fallback
 }
@@ -191,6 +192,7 @@ function renderDetails(metrics) {
   const host = byDevice() ? parentLabel() : secondary
   const badge = byId("detailBadge")
   const ready = !runtime.loading && !runtime.errors.details && !runtime.errors.secondary
+  const trendError = Boolean(runtime.errors.trend)
   const summary = '<button data-detail-action="summary">切换到汇总</button>'
   const clear = '<button data-detail-action="clear">清除当前选择</button>'
   function showEmpty(title, message, actions) {
@@ -202,7 +204,7 @@ function renderDetails(metrics) {
       ${actions}
     </div>`)
   }
-  if (ready && metrics.archivedOnly) {
+  if (ready && !trendError && metrics.archivedOnly) {
     if (dimension === "process") {
       return showEmpty("明细已过期", "连接明细已过期。应用维度不支持汇总，可改用主机或设备汇总查看。",
         '<button data-detail-action="summary-host">改用主机汇总</button>')
@@ -210,15 +212,20 @@ function renderDetails(metrics) {
     return showEmpty("明细已过期", "连接明细已过期，请切换到汇总查看。", summary + (secondarySelected ? clear : ""))
   }
   const distribution = latestSecondary()
-  if (ready && isSecondaryMissing(analysis, distribution)) {
+  const missing = isSecondaryMissing(analysis, distribution)
+  if (ready && (missing || (trendError && !data.details.length))) {
     const first = distribution[0]
+    const showFirst = first
+      ? `<button data-detail-action="first" data-label="${escapeHTML(first.label)}">改看首项（${escapeHTML(secondaryName(first.label))}）</button>` : ""
+    if (trendError) {
+      return showEmpty("归档状态未知", "趋势数据读取失败，无法确认当前时段是无记录还是明细已过期，请刷新重试。",
+        missing ? clear + showFirst : "")
+    }
     const name = escapeHTML(secondaryName(secondary))
     const message = metrics.hasArchived
       ? `所选时间范围内未找到「${name}」的未过期连接明细，部分早期记录可能已过期，可切换到汇总查看。`
       : `所选时间范围内「${name}」没有连接记录。`
     const switchMode = metrics.hasArchived && dimension !== "process" ? summary : ""
-    const showFirst = first
-      ? `<button data-detail-action="first" data-label="${escapeHTML(first.label)}">改看首项（${escapeHTML(secondaryName(first.label))}）</button>` : ""
     return showEmpty(metrics.hasArchived ? "未找到未过期明细" : "当前时段无记录", message, switchMode + clear + showFirst)
   }
   badge.hidden = !secondary
