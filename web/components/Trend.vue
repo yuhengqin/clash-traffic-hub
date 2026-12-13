@@ -8,12 +8,13 @@ import { SVGRenderer } from "echarts/renderers"
 import type { Bounds, PlotPoint, Series } from "../core/models.ts"
 import { chartScale, computeTrend, restoreOriginalRange, setInteractiveRegion, setRange, setTrendBucket, state, zoomToWindow } from "../core/store.ts"
 import { around, bucketLabel, intervals, plottable, tick, tickInterval, trendStats, verticalScale } from "../core/trend.ts"
+import { groupRows, groupSeries, weekLabel, type TrendGroup } from "../core/trendSeries.ts"
 import { formatBytes, formatPercent, formatShortTime } from "../core/utils.ts"
 import { deviceName, primaryName, rangeLabel } from "../core/labels.ts"
 import Modal from "./Modal.vue"
 
 use([LineChart, GridComponent, SVGRenderer])
-const props = defineProps<{ dark: boolean }>()
+const props = defineProps<{ dark: boolean; groups?: TrendGroup[]; groupTitle?: string }>()
 const { runtime, filters, data, analysis } = state
 const panel = ref<HTMLElement>()
 const modal = ref<InstanceType<typeof Modal>>()
@@ -23,28 +24,45 @@ const box = ref<HTMLDivElement>()
 const series = { total: "总量", upload: "上传", download: "下载" }
 const keys = Object.keys(series) as Series[]
 const stacked = ref(false), expanded = ref(false)
-const title = computed(() => stacked.value ? "流量构成" : "流量趋势")
+const grouped = computed(() => !!props.groupTitle)
+const title = computed(() => props.groupTitle || (stacked.value ? "流量构成" : "流量趋势"))
 const solo = ref<Series | null>("total")
 const part = ref<Series | null>(null)
 const focus = computed(() => stacked.value ? part.value : solo.value)
-const measure = computed(() => focus.value ?? "total")
+const groupMeasure = ref<Series>("total")
+const groupFocus = ref<string | null>(null)
+const measure = computed(() => grouped.value ? groupMeasure.value : focus.value ?? "total")
 const enabled = computed(() => focus.value ? [focus.value] : keys)
 const scale = computed(() => chartScale(state))
 const metrics = computed(() => computeTrend())
-const points = computed(() => metrics.value.plotPoints.filter(p => !p.future))
-const stats = computed(() => measure.value === "total" ? metrics.value : trendStats(points.value, measure.value, metrics.value.bucketMs))
+const weekly = computed(() => metrics.value.bucketMs === 604800000)
+const timeline = computed(() => metrics.value.plotPoints.filter(p => !p.future))
+const groups = computed(() => groupSeries(props.groups ?? [], metrics.value.plotPoints))
+const focusedGroup = computed(() => groups.value.find(g => g.id === groupFocus.value))
+const visible = computed(() => focusedGroup.value ? [focusedGroup.value] : groups.value)
+const points = computed(() => grouped.value ? groupRows(visible.value, measure.value, stacked.value) : timeline.value)
+const stats = computed(() => !grouped.value && measure.value === "total" ? metrics.value
+  : trendStats(points.value, measure.value, metrics.value.bucketMs))
+const multiple = computed(() => grouped.value && visible.value.length > 1)
 const peak = computed(() => stats.value.peakPoint)
+const peakGroup = computed(() => {
+  const p = peak.value
+  if (!grouped.value || !p || (multiple.value && stacked.value)) return
+  const index = points.value.indexOf(p)
+  return visible.value.find(g => plottable(g.points[index]) && g.points[index][measure.value] === p[measure.value])
+})
+const peakName = computed(() => grouped.value ? peakGroup.value?.name ?? "图中合计" : "")
 const active = ref(-1), anchor = ref(-1)
 const selected = computed(() => points.value[active.value])
 const cursor = ref(0), startX = ref(0), width = ref(0), divisions = ref(3)
-const future = computed(() => !!data.trend.length && !points.value.length)
+const future = computed(() => !!data.trend.length && !timeline.value.length)
 const zoomable = computed(() => filters.endExclusive - filters.start > 60000)
 const marker = shallowRef<{ left: number; top: number }>()
 const pinned = ref(false)
 const peakLabel = computed(() => {
   const point = peak.value
   if (!point) return ""
-  if (metrics.value.utc || metrics.value.bucketMs === 86400000) return axisTick(point.timestamp)
+  if (weekly.value || metrics.value.utc || metrics.value.bucketMs === 86400000) return axisTick(point)
   const day = filters.endExclusive - filters.start > 86400000 ? tick(point.timestamp, 86400000) + " " : ""
   return day + formatShortTime(point.timestamp) + "–" + formatShortTime(point.endExclusive)
 })
@@ -54,19 +72,34 @@ let keyboard = false
 let inspected: Bounds | undefined
 let press: { id: number; index: number; x: number; y: number; mouse: boolean } | null = null
 
-const note = computed(() => {
-  const p = selected.value
-  if (!p) return ""
+function sampleNote(p: PlotPoint) {
   if (p.coverage === "expired") return "已超出保留期"
   if (p.coverage === "unobserved") return "未采集"
   if (p.archivedOnly) return "汇总精度不足，无法拆分"
   return [p.inProgress && "进行中", p.coverage === "partial" && "部分采样", p.archived && "仅显示可定位的流量"].filter(Boolean).join(" · ")
+}
+const note = computed(() => selected.value ? sampleNote(selected.value) : "")
+const readings = computed(() => visible.value.map(g => {
+  const point = g.points[active.value]
+  const status = !plottable(point) ? sampleNote(point)
+    : point.archived ? "部分可定位" : point.coverage === "partial" ? "部分采样" : ""
+  return { id: g.id, name: g.name, color: g.color, point, status }
+}))
+const tipWidth = computed(() => Math.min(width.value, grouped.value ? 266 : 206))
+const tipLeft = computed(() => {
+  const space = tipWidth.value + 12
+  return Math.max(0, Math.min(width.value - tipWidth.value, cursor.value + (cursor.value + space > width.value ? -space : 12)))
 })
 const empty = computed(() => {
   if (runtime.pending.has("trend")) return "正在读取趋势…"
   if (!data.trend.length && runtime.errors.trend) return "趋势读取失败，请重试"
   if (future.value) return "所选时段尚未开始"
   if (metrics.value.archivedOnly) return "该时段没有可精确绘制的流量"
+  if (grouped.value) {
+    if (!groups.value.length) return "所选时段没有可对比的分组。"
+    if (!points.value.some(plottable)) return "当前分组没有可绘制的采样记录。"
+    return ""
+  }
   if (!metrics.value.total && !data.ranking.length && !runtime.errors.ranking) {
     if (runtime.hubMode && filters.device === "all" && data.devices.length === 1 && !data.devices[0].lastBucketEnd) {
       return "还没有收到流量。请在采集设备上设置此中心的上报地址。"
@@ -91,14 +124,18 @@ async function collapse() {
   await nextTick()
   opener.value?.focus({ preventScroll: true })
 }
-function axisTick(at: number) {
+function axisTick(point: PlotPoint) {
+  if (weekly.value) return weekLabel(point, metrics.value.utc)
+  const at = point.timestamp
   if (metrics.value.utc) return new Date(at).toISOString().slice(5, 10)
   if (metrics.value.bucketMs === 86400000) return tick(at, 86400000)
   return filters.endExclusive - filters.start > 86400000 ? tick(at, 3600000) : formatShortTime(at)
 }
 const left = computed(() => width.value < 560 ? 54 : 65)
-const plotWidth = computed(() => width.value - left.value - 20)
-const step = computed(() => tickInterval(points.value.length, metrics.value.bucketMs, plotWidth.value))
+const right = computed(() => weekly.value ? 34 : 20)
+const plotWidth = computed(() => width.value - left.value - right.value)
+const step = computed(() => weekly.value ? Math.max(1, Math.ceil(points.value.length * 84 / Math.max(1, plotWidth.value)))
+  : tickInterval(points.value.length, metrics.value.bucketMs, plotWidth.value))
 const axis = computed(() => verticalScale(points.value.reduce((max, p) => Math.max(max, p[measure.value]), 0), divisions.value))
 const slotWidth = computed(() => plotWidth.value / points.value.length)
 
@@ -129,34 +166,41 @@ function draw() {
   const color = (key: string) => styles.getPropertyValue("--" + key).trim()
   const rows = points.value
   const font = { color: color("muted"), fontFamily: "system-ui", fontSize: width.value < 560 ? 10 : 11, hideOverlap: true }
-  const lines: LineSeriesOption[] = stacked.value ? [] : enabled.value.map(key => ({
-    type: "line", name: key, silent: true, animation: false,
-    data: rows.map((p, i) => {
-      if (!plottable(p)) return null
-      if (!plottable(rows[i - 1]) && !plottable(rows[i + 1])) return { value: p[key], symbolSize: 6 }
-      return p[key]
-    }),
-    showSymbol: rows.some((p, i) => plottable(p) && !plottable(rows[i - 1]) && !plottable(rows[i + 1])),
-    showAllSymbol: true, symbol: "circle", symbolSize: 0, connectNulls: false,
-    lineStyle: { color: color(key), width: focus.value ? 2 : 1.65, type: !focus.value && key === "total" ? "dashed" : "solid" },
-    itemStyle: { color: color(key) }, z: key === "total" ? 4 : 3,
-    areaStyle: focus.value ? { color: new graphic.LinearGradient(0, 0, 0, 1,
-      [{ offset: 0, color: color(key) + "49" }, { offset: 1, color: color(key) + "04" }]) } : undefined,
-  }))
+  function line(name: string, samples: PlotPoint[], key: Series, stroke: string, single: boolean): LineSeriesOption {
+    const total = !grouped.value && key === "total"
+    const isolated = (i: number) => !plottable(samples[i - 1]) && !plottable(samples[i + 1])
+    return {
+      type: "line", name, silent: true, animation: false,
+      data: samples.map((p, i) => {
+        if (!plottable(p)) return null
+        return isolated(i) ? { value: p[key], symbolSize: 6 } : p[key]
+      }),
+      showSymbol: samples.some((p, i) => plottable(p) && isolated(i)),
+      showAllSymbol: true, symbol: "circle", symbolSize: 0, connectNulls: false,
+      lineStyle: { color: stroke, width: single ? 2 : 1.65, type: !single && total ? "dashed" : "solid" },
+      itemStyle: { color: stroke }, z: total ? 4 : 3,
+      areaStyle: single ? { color: new graphic.LinearGradient(0, 0, 0, 1,
+        [{ offset: 0, color: stroke + "49" }, { offset: 1, color: stroke + "04" }]) } : undefined,
+    }
+  }
+  const lines = stacked.value ? [] : grouped.value
+    ? visible.value.map(g => line(g.id, g.points, measure.value, color(g.color), !multiple.value))
+    : enabled.value.map(key => line(key, rows, key, color(key), !!focus.value))
   const { interval, max, formatter } = axis.value
   const { bucketMs, utc } = metrics.value
   const first = rows[0].timestamp
   chart.setOption({
     animation: false,
-    grid: { left: left.value, top: 33, right: 20, bottom: 27, outerBoundsMode: "none" },
+    grid: { left: left.value, top: 33, right: right.value, bottom: 27, outerBoundsMode: "none" },
     xAxis: {
       type: "category", data: rows.map(p => String(p.timestamp)), boundaryGap: true,
       axisLine: { show: false }, axisTick: { show: false },
       axisLabel: { ...font, interval: (index: number, ts: string) => {
+        if (weekly.value) return index % step.value === 0
         if (bucketMs === 86400000) return index % (step.value / bucketMs) === 0
         const offset = utc ? 0 : new Date(+ts).getTimezoneOffset() * 60000
         return (+ts - offset) % step.value === 0 || (+ts === first && rows.length < 3)
-      }, formatter: (ts: string) => axisTick(+ts) },
+      }, formatter: (_ts: string, index: number) => axisTick(rows[index]) },
     },
     yAxis: {
       type: "value", min: 0, max, interval,
@@ -193,7 +237,7 @@ function hitPeak(event: PointerEvent) {
 }
 // 在折线段上命中最近的曲线。几条线完全重合时仍可用图例单独选择。
 function hitLine(event: PointerEvent) {
-  if (stacked.value || solo.value || !plottable(selected.value)) return
+  if (grouped.value || stacked.value || solo.value || !plottable(selected.value)) return
   const rect = box.value!.getBoundingClientRect()
   const pos = (event.clientX - rect.left - left.value) / slotWidth.value - .5
   const next = active.value + (pos >= active.value ? 1 : -1)
@@ -211,7 +255,8 @@ function hitLine(event: PointerEvent) {
 function zoom(point: PlotPoint | null, nearby = false) {
   if (!point || !plottable(point) || !zoomable.value) return
   const bounds = inspected ?? filters
-  const { start, endExclusive } = nearby ? around(point, bounds) : { start: point.timestamp, endExclusive: point.endExclusive }
+  const { start, endExclusive } = nearby && !weekly.value ? around(point, bounds)
+    : { start: Math.max(bounds.start, point.timestamp), endExclusive: Math.min(bounds.endExclusive, point.endExclusive) }
   reset()
   zoomToWindow(start, endExclusive)
   if (!nearby) modal.value?.dismiss()
@@ -293,7 +338,12 @@ function resizeChart() {
 watch([active, anchor], updateCursor)
 watch(expanded, () => nextTick(resizeChart))
 watch(() => runtime.revision, reset)
-watch([points, enabled, stacked, () => props.dark, empty], draw, { flush: "post" })
+watch(() => props.groupTitle, () => { groupFocus.value = null; reset() })
+watch(empty, message => { if (message && inspected) reset() })
+watch(groups, next => {
+  if (next.length && !focusedGroup.value) groupFocus.value = null
+})
+watch([points, measure, enabled, stacked, () => props.dark, empty], draw, { flush: "post" })
 onMounted(() => {
   chart = init(chartElement.value!, undefined, { renderer: "svg" })
   resize = new ResizeObserver(resizeChart)
@@ -319,22 +369,29 @@ onBeforeUnmount(() => {
       <div id="trendLarge"></div>
     </Modal>
     <Teleport :to="expanded ? '#trendLarge' : 'body'" :disabled="!expanded">
-      <div class="trend-view" :style="{ '--metric': 'var(--' + measure + ')' }">
+      <div class="trend-view" :class="{ grouped, dark }" :style="{ '--metric': 'var(--' + (peakGroup?.color ?? measure) + ')' }">
         <div v-if="expanded" class="trend-scope row muted">
           {{ deviceName(filters.device) }}{{ analysis.focus ? " · " + primaryName(analysis.focus) : "" }} · {{ rangeLabel }}
           <button v-if="runtime.originalRangeSnapshot" class="link" @click="restoreOriginalRange">恢复原范围</button>
         </div>
-        <div class="trend-heading row">
+        <div class="trend-heading row" :class="{ selectable: $slots.group && !grouped }">
           <h2 v-if="!expanded">{{ title }}</h2>
-          <label class="trend-grain row">
-            <select :value="scale.manual" aria-label="时间粒度" @change="setTrendBucket(Number(($event.target as HTMLSelectElement).value))">
-              <option value="0">自动 · {{ intervals[scale.auto] }}</option>
-              <option v-for="size in scale.options" :key="size" :value="size">{{ intervals[size] }}</option>
-            </select>
-            <IconChevronDown aria-hidden="true" />
-          </label>
-          <span v-if="metrics.utc" class="muted">UTC</span>
-          <span class="muted average" v-if="stats.averageBytesPerBucket !== null">均值 {{ formatBytes(stats.averageBytesPerBucket) }}</span>
+          <div class="trend-options row">
+            <slot name="group" />
+            <label class="trend-grain row">
+              <select :value="scale.manual" aria-label="时间粒度" @change="setTrendBucket(Number(($event.target as HTMLSelectElement).value))">
+                <option value="0">自动 · {{ intervals[scale.auto] }}</option>
+                <option v-for="size in scale.options" :key="size" :value="size">{{ intervals[size] }}</option>
+              </select>
+              <IconChevronDown aria-hidden="true" />
+            </label>
+            <span v-if="metrics.utc" class="muted">UTC</span>
+            <div v-if="grouped" class="group-measure row" role="group" aria-label="流量指标">
+              <button v-for="k in keys" :key="k" class="plain" :data-series="k"
+                :aria-pressed="measure === k" @click="groupMeasure = k">{{ series[k] }}</button>
+            </div>
+          </div>
+          <span class="muted average" v-if="!empty && !multiple && stats.averageBytesPerBucket !== null">均值 {{ formatBytes(stats.averageBytesPerBucket) }}</span>
           <div class="segmented trend-mode" :class="{ summary: stacked }" role="group" aria-label="图表视图">
             <button class="plain" :aria-pressed="!stacked" @click="stacked = false">趋势</button>
             <button class="plain" :aria-pressed="stacked" @click="stacked = true">构成</button>
@@ -353,21 +410,28 @@ onBeforeUnmount(() => {
             {{ empty }}<button v-if="future" class="link" @click="setRange('today')">回到今天</button>
           </div>
           <template v-else>
-            <div class="trend-slots" v-memo="[points, stacked, focus, axis.max, left]" :style="{ left: left + 'px' }" aria-hidden="true">
-              <div v-for="p in points" :key="p.timestamp" :class="{
+            <div class="trend-slots" v-memo="[points, stacked, measure, focus, axis.max, left, right]" :style="{ left: left + 'px', right: right + 'px' }" aria-hidden="true">
+              <div v-for="(p, index) in points" :key="p.timestamp" :class="{
                 missing: !plottable(p), partial: plottable(p) && (p.archived || p.coverage === 'partial'), ongoing: p.inProgress,
               }">
-                <div v-if="stacked && plottable(p)" class="trend-bar" :style="{ height: p[measure] / axis.max * 100 + '%' }">
+                <div v-if="grouped && stacked && plottable(p) && p[measure]" class="trend-bar group-bar" :style="{ height: p[measure] / axis.max * 100 + '%' }">
+                  <template v-for="g in visible" :key="g.id">
+                    <i v-if="plottable(g.points[index]) && g.points[index][measure]"
+                      :style="{ background: 'var(--' + g.color + ')', height: g.points[index][measure] / p[measure] * 100 + '%' }"></i>
+                  </template>
+                </div>
+                <div v-else-if="!grouped && stacked && plottable(p)" class="trend-bar" :style="{ height: p[measure] / axis.max * 100 + '%' }">
                   <i v-if="part !== 'download'" :style="{ height: part || !p.total ? '100%' : p.upload / p.total * 100 + '%' }"></i>
                 </div>
               </div>
             </div>
             <template v-if="marker && peak">
               <span class="peak-dot" :style="{ left: marker.left + 'px', top: marker.top + 'px' }"></span>
-              <button class="peak plain" :disabled="!zoomable" :title="'查看' + series[measure] + '峰值时段排行'"
-                :aria-label="'查看' + series[measure] + '峰值时段 ' + bucketLabel(peak, metrics.utc)"
+              <button class="peak plain" :disabled="!zoomable" :title="'查看' + peakName + series[measure] + '峰值时段排行'"
+                :aria-label="'查看' + peakName + series[measure] + '峰值时段 ' + bucketLabel(peak, metrics.utc)"
                 :style="{ left: Math.max(118, Math.min(marker.left, width - 118)) + 'px', top: marker.top + 'px' }"
                 @pointerdown.stop @pointermove.stop @click.stop="zoom(peak)" @keydown.stop>
+                <span v-if="grouped" class="group-name">{{ peakName }}</span>
                 <span class="peak-text">{{ peakLabel }}　{{ formatBytes(peak[measure]) }}</span>
                 <IconZoomIn v-if="zoomable" />
               </button>
@@ -375,9 +439,22 @@ onBeforeUnmount(() => {
             <template v-if="selected">
               <div class="cursor" :style="{ left: cursor + 'px' }"></div>
               <div class="band" v-if="anchor >= 0" :style="{ left: Math.min(cursor, startX) - slotWidth / 2 + 'px', width: Math.abs(cursor - startX) + slotWidth + 'px' }"></div>
-              <div role="tooltip" id="trendTooltip" aria-live="polite" :style="{ left: Math.max(0, Math.min(width - 206, cursor + (cursor + 218 > width ? -218 : 12))) + 'px' }">
+              <div role="tooltip" id="trendTooltip" aria-live="polite" :style="{ left: tipLeft + 'px', width: tipWidth + 'px' }"
+                :class="{ scrollable: grouped && pinned && visible.length > 7 }" @pointerdown.stop @pointermove.stop>
                 <time>{{ bucketLabel(selected, metrics.utc) }}</time>
-                <template v-if="plottable(selected)">
+                <template v-if="grouped">
+                  <div class="row spread">
+                    <span>{{ series[measure] }}{{ selected.inProgress ? " · 进行中" : "" }}</span>
+                    <span v-if="multiple && stacked && plottable(selected)">图中合计 {{ formatBytes(selected[measure]) }}</span>
+                  </div>
+                  <div v-for="g in readings" class="row group-reading" :key="g.id">
+                    <i class="swatch" :style="{ background: 'var(--' + g.color + ')' }"></i>
+                    <span class="group-name">{{ g.name }}</span>
+                    <span v-if="g.status">{{ g.status }}</span>
+                    <strong v-if="plottable(g.point)">{{ formatBytes(g.point[measure]) }}</strong>
+                  </div>
+                </template>
+                <template v-else-if="plottable(selected)">
                   <div v-for="k in (measure === 'total' ? keys : [measure])" class="row spread" :key="k">
                     {{ series[k] }}<strong>{{ formatBytes(selected[k]) }}</strong>
                   </div>
@@ -386,23 +463,31 @@ onBeforeUnmount(() => {
                     平均速率<strong>{{ formatBytes(selected[measure] * 1000 / (selected.endExclusive - selected.timestamp)) }}/s</strong>
                   </div>
                 </template>
-                <div v-if="note">{{ note }}</div>
+                <div v-if="!grouped && note">{{ note }}</div>
               </div>
             </template>
           </template>
         </div>
-        <div v-if="!empty" class="trend-footer row">
-          <div class="legend row" role="group" aria-label="图例">
+        <div v-if="!empty || (grouped && groups.length && !future && !runtime.pending.has('trend'))" class="trend-footer row">
+          <div v-if="grouped" class="legend group-legend row" role="group" aria-label="图例">
+            <button class="plain" :aria-pressed="!focusedGroup" @click="groupFocus = null">全部</button>
+            <button v-for="g in groups" :key="g.id" class="plain" :title="g.name" :aria-pressed="focusedGroup === g"
+              @click="groupFocus = focusedGroup === g ? null : g.id">
+              <i class="swatch" :style="{ background: 'var(--' + g.color + ')' }"></i>
+              <span class="group-name">{{ g.name }}</span>
+            </button>
+          </div>
+          <div v-else class="legend row" role="group" aria-label="图例">
             <button class="plain" :aria-pressed="!focus" @click="toggle(null)">全部</button>
             <button v-for="k in (stacked ? keys.slice(1) : keys)" :key="k" :data-series="k" :aria-pressed="focus === k"
               :title="focus === k ? '显示全部' : '只看' + series[k]" class="plain" @click="toggle(k)">{{ series[k] }}</button>
           </div>
           <span v-if="metrics.hasInProgress" class="muted ongoing-note">末段进行中</span>
-          <span v-if="!pinned && zoomable" class="muted chart-hint">{{ !stacked && !focus ? '点击曲线单独查看' : '拖动选择时段' }}</span>
-          <div v-if="pinned && selected" class="trend-actions row">
+          <span v-if="!empty && !pinned && zoomable" class="muted chart-hint">{{ !grouped && !stacked && !focus ? '点击曲线单独查看' : '拖动选择时段' }}</span>
+          <div v-if="!empty && pinned && selected" class="trend-actions row">
             <template v-if="zoomable && plottable(selected)">
               <button class="link" @click="zoom(selected)">查看该时段</button>
-              <button v-if="selected.endExclusive - selected.timestamp < 3600000 && filters.endExclusive - filters.start > 900000"
+              <button v-if="!weekly && selected.endExclusive - selected.timestamp < 3600000 && filters.endExclusive - filters.start > 900000"
                 class="link" @click="zoom(selected, true)"><IconZoomIn />放大附近</button>
             </template>
             <button class="plain" aria-label="取消选中" @click="reset"><IconX /></button>
@@ -412,3 +497,60 @@ onBeforeUnmount(() => {
     </Teleport>
   </section>
 </template>
+
+<style scoped>
+.grouped {
+  --group-0: var(--total);
+  --group-1: var(--download);
+  --group-2: var(--upload);
+  --group-3: #aa5108;
+  --group-4: #bb3568;
+  --group-5: #517518;
+  --group-6: #246c93;
+  --group-7: #835745;
+}
+.grouped.dark {
+  --group-3: #ffae61;
+  --group-4: #ff89bc;
+  --group-5: #b3d770;
+  --group-6: #74d1ef;
+  --group-7: #ddb398;
+}
+.grouped .trend-heading { gap: 4px 8px; }
+.trend-options { display: contents; }
+.group-measure { gap: 2px; }
+.group-measure .plain { font-weight: 520; color: var(--muted); }
+.group-measure [aria-pressed="true"] { font-weight: 630; background: var(--tint); color: var(--accent); }
+.group-bar { flex-direction: column-reverse; background: transparent; }
+.grouped .peak { max-width: 236px; }
+.group-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.swatch { flex: none; width: 12px; height: 4px; border-radius: 2px; }
+.group-legend { flex-wrap: wrap; max-width: 100%; }
+.group-legend button { max-width: min(100%, 16em); }
+.group-legend [aria-pressed="true"] { max-width: 100%; }
+.group-legend [aria-pressed="true"] .group-name { white-space: normal; text-align: left; }
+.grouped #trendChartWrap { min-height: 212px; }
+.grouped #trendTooltip { max-height: calc(100% - 12px); overflow: auto; padding: 8px 10px; line-height: 1.5; }
+.grouped #trendTooltip.scrollable { pointer-events: auto; }
+.group-reading { gap: 6px; }
+.group-reading .group-name { flex: 1; }
+.group-reading strong { white-space: nowrap; }
+.group-reading .swatch { height: 8px; width: 8px; outline: 1px solid var(--surface); }
+@media (max-width: 767px), (any-pointer: coarse) {
+  .group-measure .plain { min-width: 44px; }
+  .grouped .trend-actions { order: -1; }
+}
+@media (max-width: 767px) {
+  .grouped .trend-heading { gap: 0 4px; }
+  .trend-heading.selectable { flex-wrap: nowrap; }
+  .selectable h2, .selectable .expand-trend, .trend-options .muted { flex: none; }
+  .selectable .trend-options, .grouped .trend-options { display: flex; gap: 4px; }
+  .grouped .trend-options { flex-basis: 100%; order: 1; }
+  .group-measure { margin-left: auto; gap: 0; flex: none; }
+  .group-legend button { max-width: min(100%, 12em); }
+  #trendLarge .grouped #trendChartWrap { height: max(230px, 100dvh - 440px); }
+}
+@media (max-width: 379px) {
+  .selectable h2 { display: none; }
+}
+</style>
