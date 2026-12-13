@@ -19,15 +19,31 @@ function save(focus: string | null = null) {
   history.replaceState({ session, depth, view: snapshot(focus) }, "")
 }
 
-export const undoView = shallowRef<{ view: Navigation; depth: number }>()
-export function changeWithUndo(action: () => void, message?: string) {
+const undoMessages = {
+  range: "已恢复原时间范围",
+  devices: "已显示全部设备",
+  focus: "已取消聚焦",
+  filters: "已重置筛选",
+}
+export interface UndoView {
+  view: Navigation
+  depth: number
+  kind: keyof typeof undoMessages
+  message: string
+  detail?: string
+}
+export const undoView = shallowRef<UndoView>()
+export function changeWithUndo(action: () => void | { message: string; detail: string }, kind?: UndoView["kind"]) {
   const before = { view: snapshot(), depth }
   before.view.control = document.activeElement?.id
+  const keyboard = document.activeElement?.matches(":focus-visible")
   const revision = runtime.revision
-  action()
+  const result = action()
   if (runtime.revision === revision) return
-  if (message) runtime.notice = message
-  if (runtime.notice) undoView.value = before
+  const feedback = kind ? { message: undoMessages[kind] } : result
+  if (!feedback) return
+  undoView.value = { ...before, kind: kind ?? "filters", ...feedback }
+  if (keyboard && kind) nextTick(() => document.getElementById("undoBtn")?.focus({ preventScroll: true }))
 }
 
 export function undoChange() {
@@ -88,6 +104,7 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
     }
     returning = false
     if (view.filters.device !== "all" && !state.data.devices.some(d => d.deviceId === view.filters.device)) {
+      undoView.value = undefined
       runtime.notice = "原设备已不可用，请重新选择设备。"
       return
     }
@@ -114,7 +131,10 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
       save()
     } else {
       const selected = [...root.querySelectorAll<HTMLButtonElement>("[data-label]")].find(b => b.dataset.label === target.focus)
-      const targetButton = (target.control && document.getElementById(target.control)) || selected ||
+      const control = target.control === "restoreLargeRangeBtn" || target.control === "restoreRangeBtn"
+        ? document.getElementById("restoreLargeRangeBtn") ?? document.getElementById("restoreRangeBtn")
+        : target.control && document.getElementById(target.control)
+      const targetButton = control || selected ||
         root.querySelector<HTMLElement>(".back, .policy")
       targetButton?.focus({ preventScroll: true })
       window.scrollTo(0, target.scrollY)

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue"
+import { computed, ref } from "vue"
 import { IconCalendarEvent, IconChevronDown, IconRestore, IconX } from "@tabler/icons-vue"
 import {
   clearFilters, deviceMissing, isMultiDeviceMode, restoreOriginalRange, setDevice, setFocus,
@@ -17,12 +17,6 @@ const quick = computed<Preset[]>(() => runtime.cycles ? ["current", "previous", 
 const custom = computed(() => filters.range === "custom" || !quick.value.includes(filters.range))
 const { panel: menu, open: openMenu, close: closeMenu } = usePanel()
 const menuButton = ref<HTMLButtonElement>()
-async function clearScope(action: () => void, message: string) {
-  const keyboard = document.activeElement?.matches(":focus-visible")
-  changeWithUndo(action, message)
-  await nextTick()
-  if (keyboard) (document.getElementById("undoBtn") ?? menuButton.value)?.focus({ preventScroll: true })
-}
 </script>
 <template>
   <div class="controls row">
@@ -43,12 +37,12 @@ async function clearScope(action: () => void, message: string) {
   </div>
   <div v-if="filters.range !== 'today' || analysis.focus || (filters.device !== 'all' && isMultiDeviceMode())" class="scope row arrive">
     <span v-if="scopeDates">{{ scopeDates }}</span>
-    <button v-if="runtime.originalRangeSnapshot" id="restoreRangeBtn" class="link" @click="clearScope(restoreOriginalRange, '已恢复原时间范围。')"><IconRestore />恢复原范围</button>
-    <button v-if="filters.device !== 'all' && isMultiDeviceMode()" id="allDevicesBtn" class="link" @click="deviceMissing ? setDevice('all') : clearScope(() => setDevice('all'), '已显示全部设备。')">切回全部设备</button>
-    <button v-if="analysis.focus" class="focus-tag plain" id="clearFocusBtn" :aria-label="'清除聚焦 ' + primaryName(analysis.focus)" @click="clearScope(() => setFocus(null), '已清除聚焦，恢复当前排行。')">
+    <button v-if="runtime.originalRangeSnapshot" id="restoreRangeBtn" class="link" @click="changeWithUndo(restoreOriginalRange, 'range')"><IconRestore />恢复原范围</button>
+    <button v-if="filters.device !== 'all' && isMultiDeviceMode()" id="allDevicesBtn" class="link" @click="deviceMissing ? setDevice('all') : changeWithUndo(() => setDevice('all'), 'devices')">切回全部设备</button>
+    <button v-if="analysis.focus" class="focus-tag plain" id="clearFocusBtn" :aria-label="'清除聚焦 ' + primaryName(analysis.focus)" @click="changeWithUndo(() => setFocus(null), 'focus')">
       <span>聚焦 {{ primaryName(analysis.focus) }}</span><IconX />
     </button>
-    <button class="link" id="clearFiltersBtn" @click="clearScope(clearFilters, '已重置设备、时间和列表筛选。')">重置筛选</button>
+    <button class="link" id="clearFiltersBtn" @click="changeWithUndo(clearFilters, 'filters')">重置筛选</button>
   </div>
   <component :is="menu" v-if="menu" :anchor="menuButton" @close="closeMenu" />
 </template>

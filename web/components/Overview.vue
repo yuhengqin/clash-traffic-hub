@@ -10,13 +10,15 @@ import type { Dimension } from "../core/models.ts"
 import { primaryName } from "../core/labels.ts"
 import { usePanel } from "../core/panel.ts"
 import { plottable } from "../core/trend.ts"
-import { changeWithUndo } from "../core/navigation.ts"
+import { changeWithUndo, undoView } from "../core/navigation.ts"
 import { formatBytes, formatPercent } from "../core/utils.ts"
 import Plan from "./Plan.vue"
 import Trend from "./Trend.vue"
+import UndoNotice from "./UndoNotice.vue"
 
 defineProps<{ dark: boolean }>()
 const { filters, runtime, analysis, data, settings } = state
+const trend = ref<InstanceType<typeof Trend>>()
 const sampling = computed(() => {
   if (!canUseLocalControls() || runtime.catalogError) return ""
   switch (runtime.samplingStatus) {
@@ -136,9 +138,9 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
   </div>
   <div v-if="missed && !detailArchive && !metrics.inexact" class="notice" role="status">
     所选时段没有当前聚焦项的记录。
-    <button class="link" @click="changeWithUndo(() => setFocus(null), '已清除聚焦，恢复当前排行。')">清除聚焦</button>
+    <button class="link" @click="changeWithUndo(() => setFocus(null), 'focus')">清除聚焦</button>
   </div>
-  <Trend v-if="analysis.overview || analysis.focus || group" :dark :groups="series" :group-title="groupTitle">
+  <Trend v-if="analysis.overview || analysis.focus || group" ref="trend" :dark :groups="series" :group-title="groupTitle">
     <template v-if="analysis.overview && !analysis.focus" #group>
       <label class="trend-grain row">
         <select aria-label="趋势分组" :value="group || ''"
@@ -149,5 +151,11 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
       </label>
     </template>
   </Trend>
+  <!-- 原生对话框打开时，撤销按钮也要在可交互的顶层。 -->
+  <Teleport :to="trend?.large ?? 'body'">
+    <div role="status" aria-live="polite">
+      <Transition name="reveal"><UndoNotice v-if="undoView" :notice="undoView" /></Transition>
+    </div>
+  </Teleport>
   <component :is="panel" v-if="panel" @close="close" />
 </template>

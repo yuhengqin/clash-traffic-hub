@@ -7,7 +7,7 @@ import { IconActivity, IconAdjustmentsHorizontal, IconApps, IconDevices, IconFil
 import { analysisDevice, canUseLocalControls, deviceMissing, dimensions, setDimension, state, visibleDimensions } from "./core/store.ts"
 import { createApiClient } from "./core/api.ts"
 import { message, refresh, status, useDashboard } from "./core/dashboard.ts"
-import { changeWithUndo, undoChange, undoView } from "./core/navigation.ts"
+import { changeWithUndo } from "./core/navigation.ts"
 import { vSelection } from "./core/selection.ts"
 import TopBar from "./components/TopBar.vue"
 import Filters from "./components/Filters.vue"
@@ -99,7 +99,6 @@ useDashboard()
           </div>
           <div v-else-if="runtime.notice" class="notice" role="status">
             <span>{{ runtime.notice }}</span>
-            <button v-if="undoView" id="undoBtn" class="link" @click="undoChange">撤销</button>
             <button class="plain" aria-label="关闭提示" @click="runtime.notice = ''"><IconX /></button>
           </div>
         </Transition>

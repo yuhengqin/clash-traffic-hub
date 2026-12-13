@@ -138,13 +138,13 @@ export const state = reactive({
   autoSwitch: { open: false, observeOnly: false, enabled: null as boolean | null },
 })
 
-function queryChanged(notice = "") {
+function queryChanged() {
   const { runtime } = state
+  runtime.notice = ""
   if (state.analysis.secondary && state.filters.start < runtime.minuteStart) {
     state.analysis.secondary = null
-    notice ||= "所选时段的连接明细已过期，已返回关联分布。"
+    runtime.notice = "所选时段的连接明细已过期，已返回关联分布。"
   }
-  runtime.notice = notice
   runtime.deferred = shallowReactive({})
   runtime.revision++
 }
@@ -322,14 +322,10 @@ export function setSecondary(label: string | null) {
   queryChanged()
 }
 
-function focusLabel({ dimension, focus }: Analysis) {
-  return dimension === "process" && (!focus || focus === "Unknown") ? "未知" : focus
-}
-
-function resetAnalysis(dimension: Dimension, notice = "", groupBy?: Dimension) {
+function resetAnalysis(dimension: Dimension, groupBy?: Dimension) {
   Object.assign(state.analysis, { dimension, groupBy, focus: null, secondary: null })
   state.lists = freshLists()
-  queryChanged(notice)
+  queryChanged()
 }
 
 /** 锁定单台设备或切回全部。设备切换清除依赖原范围的所有选择。 */
@@ -363,17 +359,22 @@ export function setDimension(dimension: Dimension | "overview") {
   }
   if (!Object.hasOwn(dimensions, dimension) || (!analysis.overview && dimension === analysis.dimension)) return
   if (dimension === "device" && allowedDimension(dimension) !== "device") return
-  let notice = ""
+  let removed
   if (analysis.focus !== null) {
     if (analysis.dimension === "device" && dimension !== "device") {
       updateSource(analysis.focus)
     } else {
-      notice = `查看${dimensions[dimension]}时已移除${dimensions[analysis.dimension]}筛选「${focusLabel(analysis)}」。`
+      const { dimension: previous, focus } = analysis
+      removed = {
+        message: `已移除${dimensions[previous]}筛选`,
+        detail: previous === "process" && (!focus || focus === "Unknown") ? "未知" : focus,
+      }
     }
   }
   analysis.overview = false
   preference("dimension", dimension)
-  resetAnalysis(dimension, notice)
+  resetAnalysis(dimension)
+  return removed
 }
 
 export const visibleDimensions = computed(() => (Object.keys(dimensions) as Dimension[]).filter(
@@ -384,7 +385,7 @@ export const visibleDimensions = computed(() => (Object.keys(dimensions) as Dime
 export function groupTrend(groupBy?: Dimension) {
   const { analysis } = state
   if (analysis.focus || groupBy === analysis.groupBy || (groupBy && !visibleDimensions.value.includes(groupBy))) return
-  if (analysis.overview) return resetAnalysis(groupBy ?? allowedDimension("device"), "", groupBy)
+  if (analysis.overview) return resetAnalysis(groupBy ?? allowedDimension("device"), groupBy)
   if (groupBy && groupBy !== analysis.dimension) return
   analysis.groupBy = groupBy
   queryChanged()

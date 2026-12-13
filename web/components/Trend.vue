@@ -11,6 +11,7 @@ import { around, bucketLabel, intervals, plottable, tick, tickInterval, trendSta
 import { groupRows, groupSeries, weekLabel, type TrendGroup } from "../core/trendSeries.ts"
 import { formatBytes, formatPercent, formatShortTime } from "../core/utils.ts"
 import { deviceName, primaryName, rangeLabel } from "../core/labels.ts"
+import { changeWithUndo } from "../core/navigation.ts"
 import Modal from "./Modal.vue"
 
 use([LineChart, GridComponent, SVGRenderer])
@@ -24,6 +25,8 @@ const box = ref<HTMLDivElement>()
 const series = { total: "总量", upload: "上传", download: "下载" }
 const keys = Object.keys(series) as Series[]
 const stacked = ref(false), expanded = ref(false)
+const large = ref<HTMLElement>()
+defineExpose({ large })
 const grouped = computed(() => !!props.groupTitle)
 const title = computed(() => props.groupTitle || (stacked.value ? "流量构成" : "流量趋势"))
 const solo = ref<Series | null>("total")
@@ -375,13 +378,13 @@ onBeforeUnmount(() => {
 <template>
   <section ref="panel" id="trendPanel" :aria-label="title">
     <Modal v-if="expanded" ref="modal" :title="title" @close="collapse">
-      <div id="trendLarge"></div>
+      <div id="trendLarge" ref="large"></div>
     </Modal>
     <Teleport :to="expanded ? '#trendLarge' : 'body'" :disabled="!expanded">
       <div class="trend-view" :class="{ grouped, dark }" :style="{ '--metric': 'var(--' + (peakGroup?.color ?? measure) + ')' }">
         <div v-if="expanded" class="trend-scope row muted">
           {{ deviceName(filters.device) }}{{ analysis.focus ? " · " + primaryName(analysis.focus) : "" }} · {{ rangeLabel }}
-          <button v-if="runtime.originalRangeSnapshot" class="link" @click="restoreOriginalRange">恢复原范围</button>
+          <button v-if="runtime.originalRangeSnapshot" id="restoreLargeRangeBtn" class="link" @click="changeWithUndo(restoreOriginalRange, 'range')">恢复原范围</button>
         </div>
         <div class="trend-heading row" :class="{ selectable: $slots.group && !grouped }">
           <h2 v-if="!expanded">{{ title }}</h2>
