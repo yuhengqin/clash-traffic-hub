@@ -36,6 +36,10 @@ func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
 
+	return s.addToAggregateBufferLocked(logs, nowMS)
+}
+
+func (s *service) addToAggregateBufferLocked(logs []trafficLog, nowMS int64) error {
 	bucketStart := (nowMS / 60000) * 60000 // 1分钟桶
 	bucketEnd := bucketStart + 60000
 	defer s.reads.invalidate(bucketStart / hourMS * hourMS)
@@ -43,16 +47,20 @@ func (s *service) addToAggregateBuffer(logs []trafficLog, nowMS int64) error {
 	if len(s.aggregateBuffer) == 0 && len(logs) > 0 {
 		s.aggregateBuffer = make(map[bucketKey]*aggregatedEntry, len(logs))
 	}
-	var lastChains []string
+	var lastChains, lastProviders []string
 	var chainsJSON string
 	for _, log := range logs {
 		chains := sanitizeChains(log.Chains)
-		if !slices.Equal(chains, lastChains) {
-			raw, err := json.Marshal(chains)
+		if !slices.Equal(chains, lastChains) || !slices.Equal(log.Providers, lastProviders) {
+			var route any = chains
+			if len(log.Providers) > 0 {
+				route = trafficRoute{Nodes: chains, Providers: log.Providers}
+			}
+			raw, err := json.Marshal(route)
 			if err != nil {
 				return err
 			}
-			lastChains, chainsJSON = chains, string(raw)
+			lastChains, lastProviders, chainsJSON = chains, log.Providers, string(raw)
 		}
 		key := bucketKey{bucketStart, log.SourceIP, log.Host, log.DestinationIP, log.Process, log.Outbound, chainsJSON, defaultString(log.RuleGroup, unknownRuleGroup)}
 
@@ -122,7 +130,14 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 			earliest = min(earliest, start)
 		}
 	}
-	if len(keys) == 0 && len(idle) == 0 {
+	var meters []int64
+	for start := range s.meters {
+		if shouldFlush(&aggregatedEntry{BucketStart: start, BucketEnd: start + minuteMS}) {
+			meters = append(meters, start)
+			earliest = min(earliest, start)
+		}
+	}
+	if len(keys) == 0 && len(idle) == 0 && len(meters) == 0 {
 		return nil
 	}
 	// 按主机顺序写入，后续同一批主机再出现时也能顺序访问路径、分钟和汇总。
@@ -165,11 +180,20 @@ func (s *service) flushAggregateEntriesContext(ctx context.Context, shouldFlush 
 			version += n
 		}
 	}
+	for _, start := range meters {
+		version++
+		if err := storeMeter(tx, deviceID, start, 0, version, s.uploadURL != "", s.meters[start]); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 
 	s.syncVer = version
+	for _, at := range meters {
+		delete(s.meters, at)
+	}
 	s.reads.invalidate(earliest / hourMS * hourMS)
 	for _, start := range idle {
 		delete(s.observed, start)

@@ -131,7 +131,7 @@ export const state = reactive({
     domainGroupingEnabled: false, filterDirectTraffic: null as boolean | null, retentionDays: 7,
     hourlyDays: 31, dailyDays: 63, plan: null as Settings["plan"],
   },
-  autoSwitch: { open: false, enabled: null as boolean | null },
+  autoSwitch: { open: false, observeOnly: false, enabled: null as boolean | null },
 })
 
 function queryChanged(notice = "") {
@@ -194,6 +194,11 @@ export function restoreOriginalRange() {
 /** 沿用 Hub 的全部设备入口，即使尚未接入远端设备。 */
 export function isMultiDeviceMode(current = state) {
   return current.runtime.hubMode || current.data.devices.length > 1
+}
+
+/** 洞察和联合筛选沿用看板当前聚焦的设备。 */
+export function analysisDevice(current = state) {
+  return current.analysis.dimension === "device" && current.analysis.focus || current.filters.device
 }
 
 /** 仅允许浏览器直接通过回环地址访问本机设置。 */

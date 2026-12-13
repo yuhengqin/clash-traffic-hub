@@ -50,7 +50,7 @@ type Writer struct {
 	Limits      Limits
 	labels      map[string]int64
 	paths       map[Path]int64
-	cuts        map[int64]int64
+	cuts        map[int64][]int64
 	observed    map[observedHour]int64
 	insertFirst bool
 	stmts       map[string]*sql.Stmt
@@ -63,7 +63,7 @@ func NewWriter(tx *sql.Tx) (*Writer, error) {
 	}
 	return &Writer{
 		tx: tx, Limits: l, labels: make(map[string]int64), paths: make(map[Path]int64),
-		cuts: make(map[int64]int64), observed: make(map[observedHour]int64), stmts: make(map[string]*sql.Stmt),
+		cuts: make(map[int64][]int64), observed: make(map[observedHour]int64), stmts: make(map[string]*sql.Stmt),
 	}, nil
 }
 
@@ -227,22 +227,19 @@ func (w *Writer) Add(row Row) error {
 		return nil
 	}
 	day := row.Start / Day * Day
-	cut, ok := w.cuts[day]
+	cuts, ok := w.cuts[day]
 	if !ok {
-		err = w.tx.QueryRow("SELECT cut FROM billing_cuts WHERE day=?", day).Scan(&cut)
-		if err != nil && err != sql.ErrNoRows {
+		cuts, err = dayCuts(w.tx, day)
+		if err != nil {
 			return err
 		}
-		w.cuts[day] = cut
+		w.cuts[day] = cuts
 	}
 	for _, grain := range []int64{Day, Hour} {
 		if grain == Hour && row.Start < w.Limits.Hour {
 			continue
 		}
-		at := row.Start / grain * grain
-		if row.Start >= cut {
-			at = max(at, cut)
-		}
+		at, _ := CutBounds(cuts, row.Start, grain)
 		if err = w.exec(`INSERT INTO rollups VALUES(?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
    upload=upload+excluded.upload,download=download+excluded.download,count=count+excluded.count`,
 			grain, at, row.Device, path, row.Upload, row.Download, row.Count); err != nil {

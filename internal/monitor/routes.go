@@ -171,19 +171,28 @@ func (s *service) routes() http.Handler {
 	mux.Handle("/", s.staticManifest())
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/api/devices", s.handleDevices)
+	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 	if s.hubMode {
 		mux.HandleFunc("/api/time", s.handleTime)
 		mux.HandleFunc("/api/ingest/buckets", s.handleIngestBuckets)
 	}
+	mux.HandleFunc("/api/subscriptions/providers", s.handleProviders)
+	mux.HandleFunc("/api/subscriptions", s.handleSubscriptions)
+	mux.HandleFunc("/api/traffic/subscriptions", s.shareTraffic(s.handleSubscriptionUsage))
+	mux.HandleFunc("/api/traffic/subscription-sources", s.shareTraffic(s.handleSubscriptionSources))
 	mux.HandleFunc("/api/settings", s.handleDashboardSettings)
 	mux.HandleFunc("/api/settings/mihomo", s.handleMihomoSettings)
 	mux.HandleFunc("/api/settings/domain-grouping", s.handleDomainGroupingSettings)
 	mux.HandleFunc("/api/settings/direct-traffic-filter", s.handleDirectTrafficFilterSettings)
 	mux.HandleFunc("/api/settings/retention", s.handleRetentionSettings)
+	mux.HandleFunc("/api/auto-switch/replay", s.handleSwitchReplay)
 	mux.HandleFunc("/api/auto-switch/settings", s.handleAutoSwitchSettings)
 	mux.HandleFunc("/api/auto-switch/groups", s.handleAutoSwitchGroups)
 	mux.HandleFunc("/api/auto-switch/events", s.handleAutoSwitchEvents)
+	mux.HandleFunc("/api/traffic/meter", s.shareTraffic(s.handleMeter))
 	mux.HandleFunc("/api/traffic/plan", s.shareTraffic(s.handlePlan))
+	mux.HandleFunc("/api/traffic/insights", s.shareTraffic(s.handleInsights))
+	mux.HandleFunc("/api/traffic/explore", s.shareTraffic(s.handleExplore))
 	mux.HandleFunc("/api/traffic/aggregate", s.shareTraffic(s.handleAggregate))
 	mux.HandleFunc("/api/traffic/substats", s.shareTraffic(s.handleSubstats))
 	mux.HandleFunc("/api/traffic/proxy-stats", s.shareTraffic(s.handleProxyStats))
@@ -204,13 +213,21 @@ func (s *service) withCORS(next http.Handler) http.Handler {
 		if r.Method == http.MethodHead {
 			w = headResponseWriter{w}
 		}
-		if _, allowed := s.requestAccess(r); !allowed {
+		local, allowed := s.requestAccess(r)
+		if !allowed {
 			http.Error(w, "local access only", http.StatusForbidden)
 			return
 		}
+		if !s.authorize(w, r, local) {
+			return
+		}
+		scheme := "http://"
+		if r.TLS != nil {
+			scheme = "https://"
+		}
 		origin := r.Header.Get("Origin")
 		isTopNavigation := r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/index.html") && r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document"
-		if (origin != "" && origin != "http://"+r.Host) || (r.Header.Get("Sec-Fetch-Site") == "cross-site" && !isTopNavigation) {
+		if (origin != "" && origin != scheme+r.Host) || (r.Header.Get("Sec-Fetch-Site") == "cross-site" && !isTopNavigation) {
 			http.Error(w, "cross-origin access denied", http.StatusForbidden)
 			return
 		}

@@ -1,18 +1,19 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, shallowRef } from "vue"
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue"
 import { NButton, NCheckbox } from "naive-ui"
 import { canUseLocalControls, state } from "../core/store.ts"
 import { api, applySwitchBadge, toast } from "../core/dashboard.ts"
 import { isAbortError, UnconfirmedWrite } from "../core/api.ts"
-import type { Group, SwitchEvent, SwitchSettings, Target } from "../core/models.ts"
+import type { Group, SwitchEvent, SwitchReplay, SwitchSettings, Target } from "../core/models.ts"
 import { bytesToMegabytes, formatBytes, formatDateTime, megabytesToBytes, secondsToMinutes } from "../core/utils.ts"
 import Modal from "../components/Modal.vue"
 
 const labels: Record<string, string> = {
-  switched: "已切换", skipped: "已跳过切换", error: "切换失败",
+  observed: "仅观察，未切换", pending: "结果待核对，请检查当前节点", switched: "已切换", skipped: "已跳过切换", error: "切换失败",
   restored: "已恢复原节点", restore_skipped: "已跳过恢复", restore_error: "恢复失败",
 }
 const reasons: Record<string, string> = {
+  cooldown: "仍在冷却", "restore read failed": "读取恢复记录失败", "restore record failed": "未能更新恢复记录，请核对当前节点和恢复任务",
   "already selected": "已在使用该节点", "group not found": "找不到策略组",
   "selection changed manually": "节点已被手动更改", "original proxy is no longer available": "原节点已不可用",
   "cyclic auto switch target chain": "目标策略组互相指向，请修改目标节点",
@@ -26,7 +27,7 @@ function reason(message?: string) {
 
 const modal = ref<InstanceType<typeof Modal>>()
 const original = shallowRef<SwitchSettings>()
-const draft = reactive({ enabled: false, threshold: "", cooldown: "", restore: false, quiet: "" })
+const draft = reactive({ observeOnly: false, sustained: "1", process: "", suffix: "", enabled: false, threshold: "", cooldown: "", restore: false, quiet: "" })
 const targets = reactive(new Map<string, Target>())
 const groups = shallowRef<Group[]>([])
 const events = shallowRef<SwitchEvent[]>([])
@@ -63,6 +64,8 @@ async function loadConfig() {
     }
     applySwitchBadge(config)
     Object.assign(draft, {
+      observeOnly: !!config.observeOnly, sustained: String(config.sustainedMinutes || 1),
+      process: config.process ?? "", suffix: config.hostSuffix ?? "",
       enabled: config.enabled, threshold: bytesToMegabytes(config.thresholdBytesPerMinute),
       cooldown: secondsToMinutes(config.cooldownSeconds), restore: config.restoreEnabled, quiet: String(config.restoreQuietMinutes),
     })
@@ -108,20 +111,50 @@ async function loadEvents() {
 function matches(result: SwitchSettings, payload: SwitchSettings) {
   const saved = result?.groupTargets ?? []
   const targets = payload.groupTargets ?? []
-  return result?.enabled === payload.enabled && result.restoreEnabled === payload.restoreEnabled &&
+  return result?.enabled === payload.enabled && !!result.observeOnly === !!payload.observeOnly &&
+    (result.sustainedMinutes || 1) === (payload.sustainedMinutes || 1) && (result.process ?? "") === (payload.process ?? "") &&
+    (result.hostSuffix ?? "") === (payload.hostSuffix ?? "") && result.restoreEnabled === payload.restoreEnabled &&
     result.cooldownSeconds === payload.cooldownSeconds && result.restoreQuietMinutes === payload.restoreQuietMinutes &&
     result.thresholdBytesPerMinute === payload.thresholdBytesPerMinute && Array.isArray(saved) && saved.length === targets.length &&
     targets.every((item, i) => saved[i]?.groupName === item.groupName && saved[i].targetProxy === item.targetProxy &&
       saved[i].enabled === item.enabled)
 }
+const replay = shallowRef<SwitchReplay>()
+const days = ref(7), running = ref(false), replayError = ref("")
+const conditions = computed(() => ({
+  observeOnly: draft.observeOnly, sustainedMinutes: Number(draft.sustained), process: draft.process.trim(),
+  hostSuffix: draft.suffix.trim(),
+}))
+const proposed = computed<SwitchSettings>(() => ({
+  ...conditions.value, enabled: true, thresholdBytesPerMinute: megabytesToBytes(draft.threshold),
+  cooldownSeconds: Math.round(Number(draft.cooldown) * 60), restoreEnabled: false, restoreQuietMinutes: 0,
+  groupTargets: [...targets.values()].filter(item => item.targetProxy).map(item => ({ ...item })),
+}))
+watch([proposed, days, () => draft.enabled], () => {
+  api.abort("replay")
+  replay.value = undefined
+  replayError.value = ""
+})
+async function preview() {
+  if (running.value || !canUseLocalControls()) return
+  running.value = true
+  replayError.value = ""
+  replay.value = undefined
+  try {
+    replay.value = await api.replaySwitch(proposed.value, days.value)
+  } catch (err) {
+    if (!isAbortError(err)) replayError.value = err instanceof Error ? err.message : "回放失败，请重试。"
+  } finally { running.value = false }
+}
+
 async function save() {
   const config = original.value
   if (!config || saving.value || !(canSave.value || uncertain.value) || !canUseLocalControls()) return
   const threshold = megabytesToBytes(draft.threshold)
   const cooldown = Math.round(Number(draft.cooldown) * 60)
   if (draft.enabled) {
-    if (!Number.isSafeInteger(threshold) || threshold < 1 || !Number.isSafeInteger(cooldown) || cooldown < 0) {
-      error.value = "请检查每分钟阈值和冷却时间。"
+    if (!Number.isSafeInteger(threshold) || threshold < 1 || !Number.isSafeInteger(cooldown) || cooldown < 0 || cooldown > 31536000) {
+      error.value = "请检查每分钟阈值，冷却时间不得超过 365 天。"
       return
     }
     const invalid = online.value.find(group => group.target.enabled && !group.all.includes(group.target.targetProxy))
@@ -140,6 +173,7 @@ async function save() {
   }
   // 暂停时保留原配置。在线组并不代表所有已配置的组，离线组也要一并提交。
   const payload = {
+    ...(draft.enabled ? conditions.value : config),
     enabled: draft.enabled, thresholdBytesPerMinute: draft.enabled ? threshold : config.thresholdBytesPerMinute,
     cooldownSeconds: draft.enabled ? cooldown : config.cooldownSeconds, restoreEnabled: draft.restore,
     restoreQuietMinutes: draft.restore ? Number(draft.quiet) : config.restoreQuietMinutes,
@@ -172,7 +206,7 @@ async function save() {
 }
 onMounted(() => { loadConfig(); loadEvents() })
 onUnmounted(() => {
-  for (const channel of ["autoSwitch", "groups", "events"]) api.abort(channel)
+  for (const channel of ["autoSwitch", "groups", "events", "replay"]) api.abort(channel)
 })
 </script>
 <template>
@@ -207,6 +241,31 @@ onUnmounted(() => {
             </label>
           </div>
           <p v-if="!loading && !groupError && offline.length" class="muted">暂不可用的策略组将保留原设置：{{ offline.map(item => item.groupName).join("、") }}</p>
+          <details class="replay">
+            <summary>触发条件与历史回放</summary>
+            <div class="form">
+              <NCheckbox v-model:checked="draft.observeOnly">仅观察，记录命中并暂停切换与恢复</NCheckbox>
+              <div class="fields">
+                <label>连续达标分钟数<input v-model="draft.sustained" type="number" min="1" max="60" required /></label>
+                <label>应用名称（可选）<input v-model="draft.process" placeholder="完整进程名" maxlength="512" /></label>
+              </div>
+              <label>域名及其子域名（可选）<input v-model="draft.suffix" placeholder="example.org" maxlength="253" /></label>
+              <div class="row spread">
+                <select v-model="days" aria-label="回放时段"><option v-for="n in [1,3,7,30]" :key="n" :value="n">近 {{ n }} 天</option></select>
+                <NButton id="replaySwitch" :loading="running" :disabled="running" @click="preview">回放当前规则</NButton>
+              </div>
+              <p v-if="replayError" role="alert">{{ replayError }}</p>
+              <div v-if="replay" class="preview" role="status">
+                <strong v-if="replay.observedMinutes">预计触发 {{ replay.eligible }} 次，冷却跳过 {{ replay.suppressed }} 次</strong>
+                <strong v-else>没有可回放的采样记录</strong>
+                <p>已采样 {{ replay.observedMinutes }} 分钟 · 已过期 {{ replay.expiredMinutes }} 分钟 · 缺采 {{ days * 1440 - replay.observedMinutes - replay.expiredMinutes }} 分钟</p>
+                <p v-if="replay.eligible">命中分钟的相关用量 {{ formatBytes(replay.totalBytes) }}，实际可转移用量未知。</p>
+                <p v-for="hit in [...replay.recent].reverse()" :key="hit.at">{{ formatDateTime(hit.at) }} · {{ hit.host }} · {{ hit.group }} · {{ formatBytes(hit.total) }}</p>
+              </div>
+              <p class="muted">仅回放本机已结束的分钟，按每分钟最终累计值和分钟起点估算，无法重现秒级顺序、节点状态和切换结果。不会保存规则或操作节点。</p>
+            </div>
+          </details>
+          <p v-if="draft.observeOnly" class="notice">保存后仅观察。已有恢复任务会暂停，退出观察模式后继续检查。</p>
         </div>
       </Transition>
       <NCheckbox :checked="draft.restore" @update:checked="restore">自动恢复原节点</NCheckbox>
@@ -237,8 +296,16 @@ onUnmounted(() => {
         <p v-for="item in event.results" :key="item.groupName" :class="{ danger: item.status.endsWith('error') }">
           {{ item.groupName }} → {{ item.targetProxy }}　{{ labels[item.status] || "状态未知" }} {{ reason(item.message) }}
         </p>
-        <p v-if="event.error && !event.results?.length" class="danger">{{ reason(event.error) }}</p>
+        <p v-if="event.error && (!event.results?.length || event.error === 'restore record failed')" class="danger">{{ reason(event.error) }}</p>
       </article>
     </section>
   </Modal>
 </template>
+<style scoped>
+.replay { border-block: 1px solid var(--line); padding: 4px 0; }
+.replay summary { font-weight: 550; cursor: pointer; line-height: var(--target); color: var(--accent); }
+.replay .form { margin: 4px 0 10px; }
+.replay select { max-width: 45%; }
+.preview { padding: 12px; background: var(--soft); border-radius: var(--radius); }
+.preview p { margin-top: 6px; font-size: 13px; }
+</style>

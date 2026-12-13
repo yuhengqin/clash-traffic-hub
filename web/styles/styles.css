@@ -129,9 +129,16 @@ footer a:hover { color: var(--text); }
 }
 .source:disabled { -webkit-text-fill-color: currentColor; }
 .source:enabled:hover { border-color: var(--accent); }
-.search.n-input { background: var(--surface); }
-.search .n-input__border { border-color: var(--border); }
-.search .n-input__placeholder { color: var(--muted); }
+.search {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0 10px;
+  min-height: var(--target);
+}
+.search:focus-within { border-color: var(--total); box-shadow: 0 0 0 2px var(--tint); }
+.search input { background: transparent; outline: none; border: 0; flex: 1; padding: 0; }
+.search input::placeholder { color: var(--muted); }
 .ranges { gap: 4px; }
 .ranges .plain, .segmented .plain { color: var(--muted); padding: 4px 14px; font-weight: 520; white-space: nowrap; }
 .segmented { --inset: 3px; --gap: 2px; position: relative; isolation: isolate; flex: none; margin-left: auto; padding: var(--inset); border: 1px solid var(--line); border-radius: 9px; gap: var(--gap); }
@@ -237,7 +244,7 @@ dialog:has(#trendLarge) { width: min(1560px, 100vw - 32px); }
 .policy { color: var(--muted); min-width: 28px; padding: 4px; }
 .policy-body { max-width: min(305px, 78vw); font-size: 13px; }
 .policy-body p + p { margin-top: 6px; }
-.search.n-input { max-width: 198px; margin-left: auto; font-size: 13px; }
+.search { max-width: 198px; margin-left: auto; font-size: 13px; }
 .search svg, .sort { color: var(--muted); }
 .clear-query { min-height: 28px; width: 28px; padding: 0; margin-right: -7px; }
 .sort { font-size: 13px; padding-inline: 10px; margin-left: 6px; }
@@ -404,8 +411,8 @@ dialog input:not([type="checkbox"]), dialog select {
   #trendChartWrap { touch-action: pan-y pinch-zoom; cursor: auto; }
   .trend-actions { display: flex; justify-content: space-between; flex-basis: 100%; }
   .copy, .modal-header button, .plain.policy { width: 44px; opacity: 1; }
-  dialog input, dialog select, .n-input input { font-size: 16px; }
-  dialog .n-button, .n-checkbox, .segmented .plain, .search.n-input, footer a { min-height: 44px; align-items: center; }
+  dialog input, dialog select, .search input { font-size: 16px; }
+  dialog .n-button, .n-checkbox, .segmented .plain, .search, footer a { min-height: 44px; align-items: center; }
   footer a { display: inline-flex; }
   .n-checkbox { display: flex; }
   .legend button { min-width: 44px; }
@@ -541,4 +548,15 @@ button.other span:first-child { margin-right: auto; }
   .plan .row { gap: 4px 8px; }
   .plan .reset { margin: 0; width: 100%; }
   .fields.retention { font-size: 13px; gap: 6px; }
+}
+
+.workspace-tools { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); }
+@media (max-width: 990px) {
+  .dimensions { flex-wrap: wrap; }
+  .workspace-tools { display: flex; flex: 1 0 100%; border-top: 1px solid var(--line); padding-top: 3px; margin-top: 3px; justify-content: space-around; }
+  .workspace-tools button { flex: 1; }
+}
+.finding-count { border-radius: var(--radius); padding: 1px 6px; color: var(--warn); background: var(--warn-bg); font-size: 12px; }
+@media (max-width: 399px) {
+  .workspace-tools .tabler-icon { display: none; }
 }

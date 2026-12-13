@@ -90,18 +90,18 @@ func (s *service) handleDevicesByHost(r *http.Request) trafficResult {
 		return trafficResult{http.StatusBadRequest, errors.New("host is required")}
 	}
 
-	hostFilter, hostArgs := s.hostFilterArgs(host)
+	hostFilter := pathFilter{s.hostTerm(host)}
 	var data []aggregatedData
 	if r.URL.Query().Get("group") == "device" {
 		if r.URL.Query().Get("summary") == "1" {
 			data, err = s.querySummarySecondary(r.Context(), "hostDevice", host, start, end, device)
 		} else {
-			data, err = s.queryByFilters(r.Context(), "device_id", hostFilter, hostArgs, start, end, device)
+			data, err = s.queryByFilters(r.Context(), "device_id", hostFilter, start, end, device)
 		}
 	} else if r.URL.Query().Get("summary") == "1" {
 		data, err = s.querySummarySecondary(r.Context(), "host", host, start, end, device)
 	} else {
-		data, err = s.queryByFilters(r.Context(), "source_ip", hostFilter, hostArgs, start, end, device)
+		data, err = s.queryByFilters(r.Context(), "source_ip", hostFilter, start, end, device)
 	}
 	if err != nil {
 		return trafficResult{http.StatusInternalServerError, err}
@@ -124,8 +124,7 @@ func (s *service) handleDevicesByProxyHost(r *http.Request) trafficResult {
 
 	data, err := s.queryByFilters(r.Context(),
 		"source_ip",
-		"outbound = ? AND host = ?",
-		[]any{proxy, host},
+		pathFilter{equal("outbound", proxy), equal("host", host)},
 		start,
 		end,
 		device,
@@ -211,7 +210,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM minutes; DELETE FROM idle_uploads; DELETE FROM observations;
+	if _, err := tx.Exec(`DELETE FROM app_settings WHERE key GLOB 'partial_batch:*'; DELETE FROM upload_epochs; DELETE FROM minutes; DELETE FROM meter_minutes; DELETE FROM idle_uploads; DELETE FROM observations;
  DELETE FROM rollups; DELETE FROM receipts; DELETE FROM agent_minutes; DELETE FROM retired;
  DELETE FROM paths; DELETE FROM labels;
  UPDATE devices SET last_upload_at=0, last_bucket_end=0;
@@ -227,6 +226,7 @@ func (s *service) handleLogs(w http.ResponseWriter, r *http.Request) {
 	// 保留连接基线和单调递增的同步版本，清除前在途的确认不会跳过新分钟。
 	clear(s.aggregateBuffer)
 	clear(s.observed)
+	clear(s.meters)
 	s.reads.invalidate(0)
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

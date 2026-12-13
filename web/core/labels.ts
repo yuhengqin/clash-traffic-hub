@@ -14,6 +14,11 @@ export function deviceName(id: string) {
   return Object.hasOwn(knownNames, id) ? knownNames[id] : id
 }
 
+export const samplingLabels = {
+  unconfigured: "未配置本机采集", waiting: "等待首次采样", baseline: "已连接，等待下次采样",
+  active: "最近一次采样成功", denied: "控制器拒绝访问", failed: "最近一次采集失败",
+}
+
 export function health(device: Device) {
   if (device.isLocal) return state.runtime.hubMode ? "中心在线" : "服务在线"
   return device.status === "online" ? "在线" : device.status === "waiting" ? "等待上报" : "离线或休眠"

@@ -63,12 +63,7 @@ func (s *service) handleDevices(w http.ResponseWriter, r *http.Request) {
 	if localControls {
 		// 只公开状态类别，控制器地址、密钥和原始错误都不进入设备目录。
 		s.mu.Lock()
-		result.SamplingStatus = s.samplingStatus
-		if s.mihomoSettings.URL == "" {
-			result.SamplingStatus = "unconfigured"
-		} else if result.SamplingStatus == "" {
-			result.SamplingStatus = "waiting"
-		}
+		result.SamplingStatus = s.samplingLocked()
 		s.mu.Unlock()
 	}
 	for rows.Next() {

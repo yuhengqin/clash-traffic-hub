@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -22,6 +23,14 @@ import (
 var collectorShutdownTimeout = 5 * time.Second
 
 type service struct {
+	backup               backupStatus                  // mu 下更新
+	remoteHealth         map[string]replication.Health // trafficMu 下与收据同步发布
+	lastDeliveryMS       int64                         // mu 下读写
+	deliveryFailed       bool
+	providers            map[string]*replication.ProviderSnapshot
+	providerChanged      chan struct{}
+	providerUnavailable  bool
+	providerRequest      uint64
 	staticFS             fs.FS
 	staticOnce           sync.Once
 	staticAssets         staticAssetManifest
@@ -59,7 +68,8 @@ type service struct {
 	lastUploadTotal        int64
 	lastDownloadTotal      int64
 	lastAutoSwitchAt       int64
-	lastAutoSwitchMin      int64
+
+	lastObservedAt         int64
 	lastCleanup            time.Time
 	lastVacuum             time.Time
 	lastCheckpoint         time.Time
@@ -69,6 +79,9 @@ type service struct {
 	hourlyDays, dailyDays  int
 	plan                   *billingPlan
 	observed               map[int64]bool
+	meters                 map[int64]replication.Meter
+	lastSampleMS           int64
+	captureFrom            int64 // 恢复后首个允许重新建立基线的分钟
 }
 
 // application owns the runtime components (database, service, HTTP server and
@@ -83,6 +96,8 @@ type application struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	collectorDone chan struct{}
+	providersDone chan struct{}
+	backupsDone   chan struct{}
 	uploaderDone  chan struct{}
 	serverErr     chan error
 	shutdownOnce  sync.Once
@@ -92,6 +107,13 @@ type application struct {
 var webAssets fs.FS
 
 func Run(assets fs.FS, deviceID, uploadURL string) {
+	if len(os.Args) > 1 {
+		if err := offlineCommand(os.Args[1:]); err != nil {
+			reportPlatformFatal(err)
+			os.Exit(1)
+		}
+		return
+	}
 	webAssets = assets
 	defaultDeviceID, defaultUploadURL = deviceID, uploadURL
 	if err := runPlatform(); err != nil {
@@ -132,7 +154,9 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 
 	var syncVer int64
 	if err := db.QueryRow(`SELECT MAX(COALESCE((SELECT MAX(sync_ver) FROM minutes WHERE device_id=?1 AND sync_ver>0),0),
- COALESCE((SELECT MAX(sync_ver) FROM idle_uploads WHERE device_id=?1),0))`,
+ COALESCE((SELECT MAX(sync_ver) FROM meter_minutes WHERE device_id=?1 AND sync_ver>0),0),
+ COALESCE((SELECT MAX(sync_ver) FROM idle_uploads WHERE device_id=?1),0),
+ COALESCE((SELECT MAX(through_ver) FROM upload_epochs WHERE device_id=?1),0))`,
 		cfg.DeviceID).Scan(&syncVer); err != nil {
 		return closeDBOnError(fmt.Errorf("load local sync version: %w", err))
 	}
@@ -146,6 +170,7 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	svc := &service{
 		deviceID:              cfg.DeviceID,
 		sampled:               make(chan struct{}, 1),
+		providerChanged:       make(chan struct{}, 1),
 		hubMode:               cfg.HubMode,
 		uploadURL:             cfg.UploadURL,
 		uploadInterval:        cfg.UploadInterval,
@@ -164,6 +189,12 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 		hostMinuteWindows: make(map[string]*hostTrafficWindow),
 	}
 
+	if svc.captureFrom, err = loadCaptureFloor(db, svc.currentTime()); err != nil {
+		return closeDBOnError(err)
+	}
+	if err := svc.loadSwitchGuard(); err != nil {
+		return closeDBOnError(err)
+	}
 	if err := svc.loadPolicy(); err != nil {
 		return closeDBOnError(err)
 	}
@@ -174,6 +205,9 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return closeDBOnError(fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err))
+	}
+	if cfg.TLS != nil {
+		listener = tls.NewListener(listener, cfg.TLS)
 	}
 	app.svc = svc
 	app.listener = listener
@@ -188,6 +222,12 @@ func newApplication(cfg config, dbPath string) (*application, error) {
 }
 
 func (a *application) start() {
+	if a.cfg.BackupDir != "" {
+		a.backupsDone = make(chan struct{})
+		go func() { defer close(a.backupsDone); a.svc.runBackups(a.ctx) }()
+	}
+	a.providersDone = make(chan struct{})
+	go func() { defer close(a.providersDone); a.svc.runProviders(a.ctx) }()
 	collectorDone := a.collectorDone
 	go func() {
 		defer close(collectorDone)
@@ -241,7 +281,7 @@ func (a *application) shutdownApplication() error {
 	for _, worker := range []struct {
 		name string
 		done <-chan struct{}
-	}{{"collector", a.collectorDone}, {"uploader", a.uploaderDone}} {
+	}{{"providers", a.providersDone}, {"collector", a.collectorDone}, {"uploader", a.uploaderDone}} {
 		if worker.done == nil {
 			continue
 		}
@@ -272,6 +312,14 @@ func (a *application) shutdownApplication() error {
 	}
 	if flushErr != nil {
 		errs = append(errs, fmt.Errorf("flush aggregate buffer: %w", flushErr))
+	}
+	// 备份只在复制前用相同的流量锁刷盘。即使外部磁盘无响应，仍先保存采集器的最终增量。
+	if a.backupsDone != nil {
+		select {
+		case <-a.backupsDone:
+		case <-workerCtx.Done():
+			return errors.Join(append(errs, errors.New("backup shutdown timed out after final flush; database left open"))...)
+		}
 	}
 	if err := a.db.Close(); err != nil {
 		log.Printf("close database on shutdown: %v", err)

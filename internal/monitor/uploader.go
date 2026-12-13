@@ -39,6 +39,12 @@ func (s *service) runUploader(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		s.mu.Lock()
+		s.deliveryFailed = err != nil
+		if err == nil {
+			s.lastDeliveryMS = s.currentTime().UnixMilli()
+		}
+		s.mu.Unlock()
 		if err != nil {
 			if backoff == 0 {
 				backoff = 30 * time.Second
@@ -124,6 +130,9 @@ func (s *service) checkHub(ctx context.Context, client *http.Client, wait time.D
 	if err != nil {
 		return err
 	}
+	if err := s.signUpload(req); err != nil {
+		return err
+	}
 	c := *client
 	c.Timeout = wait + 10*time.Second
 	t0 := s.currentTime().UnixMilli()
@@ -137,8 +146,11 @@ func (s *service) checkHub(ctx context.Context, client *http.Client, wait time.D
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errors.New("Hub 未接受设备凭据，请核对设备 ID 和上报令牌")
+	}
 	if resp.StatusCode != http.StatusOK || len(data) > 4096 || json.Unmarshal(data, &result) != nil ||
-		result.ProtocolVersion != replication.ProtocolVersion || result.ServerTimeMS <= 0 || result.HubID == "" || result.WaitMS < 0 || result.WaitMS > wait.Milliseconds()+2000 {
+		!result.Metering || result.ProtocolVersion != replication.ProtocolVersion || result.ServerTimeMS <= 0 || result.HubID == "" || result.WaitMS < 0 || result.WaitMS > wait.Milliseconds()+2000 {
 		return errors.New("无法验证 Hub，请检查地址并先升级 Hub")
 	}
 	s.clockOffsetMS = result.Offset(t0, s.currentTime().UnixMilli(), s.clockOffsetMS)
@@ -217,6 +229,17 @@ func (s *service) uploadPending(ctx context.Context, client *http.Client) error 
 		payload.DisplayName = deviceID
 		payload.ClientSentAtMS = s.currentTime().UnixMilli()
 		payload.ClockOffsetMS = s.clockOffsetMS
+		health := s.healthSummary(ctx, &batchMax)
+		payload.Health = &health
+		if !payload.More {
+			s.mu.Lock()
+			payload.Providers = s.providers[deviceID]
+			s.mu.Unlock()
+			// 重启后尚未读取到订阅（含停用授权或控制器不可用）时明确撤回旧报告。
+			if payload.Providers == nil {
+				payload.Providers = &replication.ProviderSnapshot{Fetched: payload.ClientSentAtMS, Items: []replication.ProviderUsage{}}
+			}
+		}
 		if err := s.sendUpload(ctx, client, payload); err != nil {
 			return err
 		}
@@ -252,7 +275,9 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 		       chains, rule_group, upload, download, count, sync_ver,0
  FROM traffic_aggregated WHERE device_id = ?1 AND sync_ver > ?2 AND sync_ver>0
  UNION ALL SELECT bucket_start,bucket_start+60000,'','','','','','[]','unknown',0,0,0,sync_ver,1
- FROM idle_uploads WHERE device_id=?1 AND sync_ver>?2 ORDER BY sync_ver ASC LIMIT ?3
+ FROM idle_uploads WHERE device_id=?1 AND sync_ver>?2
+ UNION ALL SELECT bucket_start,bucket_start+60000,'','','','','','[]','unknown',0,0,0,sync_ver,2
+ FROM meter_minutes WHERE device_id=?1 AND sync_ver>?2 AND sync_ver>0 ORDER BY sync_ver ASC LIMIT ?3
 	`, device, cursor, replication.BatchSize+1)
 	if err != nil {
 		return replication.Batch{}, 0, err
@@ -260,15 +285,40 @@ func (s *service) readUploadBatch(ctx context.Context, cursor, shift int64) (rep
 	defer rows.Close()
 
 	batchMax := cursor
+	var through int64
 	for rows.Next() {
 		if len(batch.Buckets) == replication.BatchSize {
 			batch.More = true
 			break
 		}
 		var b replication.Bucket
+		var kind int
+		var version int64
 		if err := rows.Scan(&b.BucketStart, &b.BucketEnd, &b.SourceIP, &b.Host, &b.DestinationIP, &b.Process,
-			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &batchMax, &b.ObservedOnly); err != nil {
+			&b.Outbound, &b.Chains, &b.RuleGroup, &b.Upload, &b.Download, &b.Count, &version, &kind); err != nil {
 			return replication.Batch{}, 0, err
+		}
+		// 以实际读到的首行选代次，不能用游标加一推测，保留期可能已清除中间版本。
+		if len(batch.Buckets) == 0 {
+			var historical string
+			err := tx.QueryRowContext(ctx, "SELECT through_ver,epoch FROM upload_epochs WHERE device_id=? AND through_ver>=? ORDER BY through_ver LIMIT 1", device, version).Scan(&through, &historical)
+			if err == nil {
+				batch.Epoch = historical
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return replication.Batch{}, 0, err
+			}
+		}
+		if through > 0 && version > through {
+			batch.More = true
+			break
+		}
+		batchMax = version
+		b.ObservedOnly = kind != 0
+		if kind == 2 {
+			b.Meter, err = readMeter(ctx, tx, device, batchMax)
+			if err != nil {
+				return replication.Batch{}, 0, err
+			}
 		}
 		b.AgentBucketStart = b.BucketStart
 		b.BucketStart += shift
@@ -287,6 +337,9 @@ func (s *service) sendUpload(ctx context.Context, client *http.Client, payload r
 	if err != nil {
 		return err
 	}
+	if err := s.signUpload(req); err != nil {
+		return err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -294,6 +347,9 @@ func (s *service) sendUpload(ctx context.Context, client *http.Client, payload r
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == 401 || resp.StatusCode == 403 {
+			return errors.New("Hub 拒绝上报，请核对授权设备、令牌和地址")
+		}
 		return fmt.Errorf("hub returned HTTP %d", resp.StatusCode)
 	}
 	// 心跳的合法确认是 0，缺少 accepted 字段不能解释为 0。

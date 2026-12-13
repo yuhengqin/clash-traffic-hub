@@ -57,6 +57,7 @@ export interface Settings {
 export interface Traffic { upload: number; download: number; total: number }
 export interface Ranking extends Traffic { label: string }
 export interface Point {
+  missingSourceBytes?: number
   coverage?: "observed" | "partial" | "unobserved" | "expired" | "future"
   precision?: "minute" | "hour" | "day"
   noDetails?: boolean
@@ -75,6 +76,8 @@ export interface PlotPoint extends Point, Traffic {
   inProgress: boolean
 }
 export interface Detail extends Traffic {
+  ruleGroup?: string
+  providers?: string[]
   deviceId: string
   sourceIP: string
   destinationIP: string
@@ -90,7 +93,16 @@ export interface Snapshot {
 }
 export type Region = keyof Snapshot
 export interface Target { groupName: string; targetProxy: string; enabled: boolean }
+export interface SwitchReplay {
+  start: number; end: number; observedMinutes: number; expiredMinutes: number
+  eligible: number; suppressed: number; totalBytes: number
+  recent: { at: number; host: string; group: string; total: number }[]
+}
 export interface SwitchSettings {
+  observeOnly?: boolean
+  sustainedMinutes?: number
+  process?: string
+  hostSuffix?: string
   enabled: boolean
   thresholdBytesPerMinute: number
   cooldownSeconds: number

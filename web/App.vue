@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watchEffect } from "vue"
+import { computed, onUnmounted, ref, watch, watchEffect } from "vue"
 import {
-  NConfigProvider, buttonDark, checkboxDark, commonDark, dropdownDark, inputDark, popoverDark, zhCN,
+  NConfigProvider, buttonDark, checkboxDark, commonDark, dropdownDark, popoverDark, zhCN,
 } from "naive-ui"
-import { IconApps, IconDevices, IconFilter, IconRoute, IconWorld, IconX } from "@tabler/icons-vue"
-import { canUseLocalControls, deviceMissing, dimensions, isMultiDeviceMode, setDimension, state } from "./core/store.ts"
+import { IconActivity, IconAdjustmentsHorizontal, IconApps, IconDevices, IconFilter, IconRoute, IconWallet, IconWorld, IconX } from "@tabler/icons-vue"
+import { analysisDevice, canUseLocalControls, deviceMissing, dimensions, isMultiDeviceMode, setDimension, state } from "./core/store.ts"
+import { createApiClient } from "./core/api.ts"
 import { message, refresh, status, useDashboard } from "./core/dashboard.ts"
 import { changeWithUndo, undoChange, undoView } from "./core/navigation.ts"
 import { vSelection } from "./core/selection.ts"
@@ -13,10 +14,28 @@ import TopBar from "./components/TopBar.vue"
 import Filters from "./components/Filters.vue"
 import Overview from "./components/Overview.vue"
 import Explorer from "./components/Explorer.vue"
+import { usePanel } from "./core/panel.ts"
 import Settings from "./features/Settings.vue"
 import AutoSwitch from "./features/AutoSwitch.vue"
 
+const { panel, attrs, open, close } = usePanel()
+const openAnalysis = (initial: string) => open(() => import("./features/Analysis.vue"), { initial })
+const openPlans = () => open(() => import("./features/Subscriptions.vue"))
 const { runtime, filters, analysis, settings, autoSwitch } = state
+const findingCount = ref(0)
+const insightClient = createApiClient(analysisDevice)
+// 只在包含当前时间的看板随成功刷新检查，每分钟每个设备一次。
+watch([() => analysisDevice(), () => Math.floor(runtime.lastUpdated / 60000), () => filters.endExclusive > Date.now()],
+  async ([, minute, live], _, cleanup) => {
+    findingCount.value = 0
+    if (!live || !minute || document.hidden) return
+    let current = true
+    cleanup(() => { current = false; insightClient.abort("insightCount") })
+    try {
+      const data = await insightClient.read<{ items: unknown[] }>("insightCount", "traffic/insights")
+      if (current) findingCount.value = data.items.length
+    } catch { /* 角标不阻塞排行，窗口内独立读取并提示失败。 */ }
+  })
 const icons = { device: IconDevices, process: IconApps, host: IconWorld, outbound: IconRoute, rule: IconFilter }
 const visibleDimensions = computed(() => (Object.keys(dimensions) as Dimension[]).filter(
   key => key !== "device" || (isMultiDeviceMode() && filters.device === "all"),
@@ -39,7 +58,7 @@ onUnmounted(() => system.removeEventListener("change", syncTheme))
 watchEffect(() => { document.documentElement.dataset.theme = dark.value ? "dark" : "light" })
 const darkTheme = {
   name: "dark", common: commonDark, Button: buttonDark, Checkbox: checkboxDark, Dropdown: dropdownDark,
-  Input: inputDark, Popover: popoverDark,
+  Popover: popoverDark,
 }
 const themeOverrides = computed(() => ({
   common: {
@@ -63,6 +82,15 @@ useDashboard()
           :aria-pressed="analysis.dimension === key" @click="changeWithUndo(() => setDimension(key))">
           <component :is="icons[key]" aria-hidden="true" />{{ dimensions[key] }}
         </button>
+        <div class="workspace-tools">
+          <button id="exploreBtn" aria-haspopup="dialog" @click="openAnalysis('explore')">
+            <IconAdjustmentsHorizontal aria-hidden="true" />交叉分析
+          </button>
+          <button id="insightsBtn" aria-haspopup="dialog" @click="openAnalysis('report')">
+            <IconActivity aria-hidden="true" />用量洞察<span v-if="findingCount" class="finding-count">{{ findingCount }}</span>
+          </button>
+          <button id="subscriptionsBtn" aria-haspopup="dialog" @click="openPlans"><IconWallet aria-hidden="true" />套餐管理</button>
+        </div>
       </nav>
       <div class="content">
         <Filters v-if="runtime.ready" />
@@ -84,6 +112,7 @@ useDashboard()
       </div>
       <Explorer v-if="runtime.ready" />
     </main>
+    <component :is="panel" v-if="panel" v-bind="attrs" @close="close" />
     <Settings v-if="settings.open && canUseLocalControls()" />
     <AutoSwitch v-if="autoSwitch.open && canUseLocalControls() && settings.mihomo?.url" />
     <div role="status" aria-live="polite">

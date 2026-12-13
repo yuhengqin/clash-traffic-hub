@@ -43,33 +43,27 @@ func (q *trafficSnapshot) selectRange(ctx context.Context, start, end, first, bu
 	if lo >= hi {
 		return out, nil
 	}
-	rows, err := q.tx.QueryContext(ctx, "SELECT day,cut FROM billing_cuts WHERE day BETWEEN ? AND ?", lo/summaryBucketSize*summaryBucketSize, hi)
+	rows, err := q.tx.QueryContext(ctx, "SELECT day,cut FROM period_cuts WHERE day BETWEEN ? AND ? ORDER BY day,cut", lo/summaryBucketSize*summaryBucketSize, hi)
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
-	cuts := map[int64]int64{}
+	cuts := map[int64][]int64{}
 	for rows.Next() {
 		var day, cut int64
 		if err = rows.Scan(&day, &cut); err != nil {
 			return out, err
 		}
-		cuts[day] = cut
+		cuts[day] = append(cuts[day], cut)
 	}
 	if err = rows.Err(); err != nil {
 		return out, err
 	}
 	for at := lo; at < hi; {
 		day := at / summaryBucketSize * summaryBucketSize
-		cut := cuts[day]
+		edges := cuts[day]
 		for _, grain := range []int64{summaryBucketSize, hourMS, minuteMS} {
-			left := at / grain * grain
-			right := left + grain
-			if cut > at {
-				right = min(right, cut)
-			} else {
-				left = max(left, cut)
-			}
+			left, right := storage.CutBounds(edges, at, grain)
 			finer := grain == summaryBucketSize && at >= l.Hour || grain == hourMS && at >= l.Minute
 			whole := at == left && right <= hi
 			crosses := bucket > 0 && (max(at, start)-first)/bucket != (min(right-1, end)-first)/bucket
@@ -158,8 +152,7 @@ func (s *service) querySummarySecondary(ctx context.Context, dimension, primary 
 		if dimension == "hostDevice" {
 			group = "device_id"
 		}
-		filter, args := s.hostFilterArgs(primary)
-		return s.queryByFilters(ctx, group, filter, args, start, end, device...)
+		return s.queryByFilters(ctx, group, pathFilter{s.hostTerm(primary)}, start, end, device...)
 	case "subdomain":
 		dimension = "host"
 	}

@@ -27,6 +27,7 @@ func NormalizeDeviceID(value string) string {
 }
 
 type Bucket struct {
+	Meter            *Meter `json:"meter,omitempty"`
 	ObservedOnly     bool   `json:"observedOnly,omitempty"`
 	BucketStart      int64  `json:"bucketStart"`
 	AgentBucketStart int64  `json:"agentBucketStart"`
@@ -44,16 +45,18 @@ type Bucket struct {
 }
 
 type Batch struct {
-	ProtocolVersion int      `json:"protocolVersion"`
-	Epoch           string   `json:"epoch"`
-	HubID           string   `json:"hubId"`
-	HeartbeatMS     int64    `json:"heartbeatMs,omitempty"`
-	More            bool     `json:"more,omitempty"`
-	DeviceID        string   `json:"deviceId"`
-	DisplayName     string   `json:"displayName"`
-	ClientSentAtMS  int64    `json:"clientSentAtMs"`
-	ClockOffsetMS   int64    `json:"clockOffsetMs"`
-	Buckets         []Bucket `json:"buckets"`
+	Health          *Health           `json:"health,omitempty"`
+	Providers       *ProviderSnapshot `json:"providers,omitempty"`
+	ProtocolVersion int               `json:"protocolVersion"`
+	Epoch           string            `json:"epoch"`
+	HubID           string            `json:"hubId"`
+	HeartbeatMS     int64             `json:"heartbeatMs,omitempty"`
+	More            bool              `json:"more,omitempty"`
+	DeviceID        string            `json:"deviceId"`
+	DisplayName     string            `json:"displayName"`
+	ClientSentAtMS  int64             `json:"clientSentAtMs"`
+	ClockOffsetMS   int64             `json:"clockOffsetMs"`
+	Buckets         []Bucket          `json:"buckets"`
 }
 
 func (b Batch) Digest() string {
@@ -84,6 +87,7 @@ func (a Ack) Confirms(batch Batch) bool {
 }
 
 type HubTime struct {
+	Metering        bool   `json:"metering"`
 	ProtocolVersion int    `json:"protocolVersion"`
 	ServerTimeMS    int64  `json:"serverTimeMs"`
 	WaitMS          int64  `json:"waitMs"`
@@ -103,6 +107,12 @@ func (b Batch) Validate(local string) error {
 	if _, err := hex.DecodeString(b.Epoch); err != nil {
 		return errors.New("invalid upload epoch")
 	}
+	if b.Health != nil && !b.Health.Valid() {
+		return errors.New("invalid device diagnostics")
+	}
+	if b.Providers != nil && !b.Providers.Valid() {
+		return errors.New("invalid subscription snapshot")
+	}
 	if len(b.Buckets) > BatchSize {
 		return errors.New("upload batch too large")
 	}
@@ -110,6 +120,9 @@ func (b Batch) Validate(local string) error {
 		return errors.New("invalid heartbeat")
 	}
 	for _, row := range b.Buckets {
+		if row.Meter != nil && (!row.ObservedOnly || !row.Meter.Valid()) {
+			return errors.New("invalid meter bucket")
+		}
 		if row.BucketStart <= 0 || row.BucketStart > math.MaxInt64-24*60*minuteMS ||
 			row.BucketEnd != row.BucketStart+minuteMS || row.Upload < 0 || row.Download < 0 || row.Count < 0 ||
 			row.AgentBucketStart <= 0 || row.AgentBucketStart%minuteMS != 0 || row.BucketStart%minuteMS != 0 ||

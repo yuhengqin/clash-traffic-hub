@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch, onUnmounted } from "vue"
-import { NDropdown, NInput, NPopover } from "naive-ui"
+import { NDropdown, NPopover } from "naive-ui"
 import {
   IconArrowLeft, IconArrowNarrowDown, IconChevronRight, IconDevices,
   IconFilter, IconInfoCircle, IconRoute, IconSearch, IconSortAscending, IconSortDescending,
@@ -32,7 +32,7 @@ const list = computed(() => layer.value === "ranking" ? state.lists.primary : st
 const page = computed(() => layer.value === "details" ? state.lists.detail : list.value)
 const rows = computed(() => layer.value === "ranking" ? data.ranking : data.secondary)
 const total = computed(() => rows.value.reduce((sum, row) => sum + row.total, 0))
-const search = ref<InstanceType<typeof NInput>>()
+const search = ref<HTMLInputElement>()
 const searchButton = ref<HTMLButtonElement>()
 const searchOpen = ref(false)
 const direction = ref<"forward" | "backward" | "">("")
@@ -193,14 +193,13 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
         </div>
       </NPopover>
       <template v-if="layer !== 'details' && (rows.length || term || searchOpen || pending)">
-        <NInput ref="search" class="search" :value="list.search" :placeholder="'搜索' + itemLabel"
-          :input-props="{ 'aria-label': '搜索' + itemLabel, id: layer + 'Search' }"
-          @update:value="updateSearch" @keydown.esc="escapeSearch" @focus="searchOpen = true">
-          <template #prefix><IconSearch /></template>
-          <template #suffix v-if="list.search">
-            <button class="plain clear-query" aria-label="清除搜索内容" @mousedown.prevent @click.stop="clearSearch"><IconX /></button>
-          </template>
-        </NInput>
+        <div class="search row">
+          <IconSearch aria-hidden="true" />
+          <input ref="search" :id="layer + 'Search'" :aria-label="'搜索' + itemLabel" :placeholder="'搜索' + itemLabel"
+            :value="list.search" @input="updateSearch(($event.target as HTMLInputElement).value)"
+            @keydown.esc="escapeSearch" @focus="searchOpen = true" />
+          <button v-if="list.search" class="plain clear-query" aria-label="清除搜索内容" @mousedown.prevent @click.stop="clearSearch"><IconX /></button>
+        </div>
         <button ref="searchButton" class="plain mobile search-toggle" :aria-label="list.search ? '清除搜索内容' : searchOpen ? '关闭搜索' : '搜索' + itemLabel"
           :aria-expanded="!!(searchOpen || term)" @click="toggleSearch">
           <IconX v-if="searchOpen || term" class="swap" /><IconSearch v-else class="swap" />

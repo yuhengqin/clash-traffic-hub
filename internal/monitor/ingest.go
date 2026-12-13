@@ -26,6 +26,13 @@ func (s *service) handleIngestBuckets(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("invalid json body"))
 		return
 	}
+	if s.cfg.Access != nil {
+		name, _, _ := r.BasicAuth()
+		if name != "agent."+payload.DeviceID {
+			writeError(w, http.StatusForbidden, errors.New("设备凭据与上报 ID 不匹配"))
+			return
+		}
+	}
 	if err := payload.Validate(localDeviceID(s.deviceID)); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -42,6 +49,10 @@ func (s *service) handleIngestBuckets(w http.ResponseWriter, r *http.Request) {
 	}
 	nowMS := s.currentTime().UnixMilli()
 	expired, err := s.acceptBatch(r.Context(), payload, nowMS)
+	if errors.Is(err, errMeterOrder) {
+		writeError(w, 400, err)
+		return
+	}
 	if err != nil {
 		log.Printf("ingest buckets for %s: %v", payload.DeviceID, err)
 		writeError(w, http.StatusInternalServerError, errors.New("could not save traffic buckets"))
@@ -98,6 +109,13 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 		}
 		earliest = min(earliest, slot.start)
 		if b.ObservedOnly {
+			if b.Meter != nil {
+				if err := storeMeter(tx, payload.DeviceID, slot.start, slot.id, 0, false, *b.Meter); err != nil {
+					return 0, err
+				}
+				// 对账比连接明细保留得久。重建 Hub 时仅有对账不能证明该分钟的排行已同步。
+				continue
+			}
 			if err := w.Observe(payload.DeviceID, slot.start); err != nil {
 				return 0, err
 			}
@@ -111,6 +129,14 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 		if err != nil {
 			return 0, err
 		}
+	}
+	// 采样位图不能证明同一批次的其余路径已经抵达。同代次空心跳不清除待续状态。
+	if payload.More {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO app_settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "partial_batch:"+payload.DeviceID, payload.Epoch); err != nil {
+			return 0, err
+		}
+	} else if _, err = tx.ExecContext(ctx, "DELETE FROM app_settings WHERE key=? AND (value<>? OR ?)", "partial_batch:"+payload.DeviceID, payload.Epoch, len(payload.Buckets) > 0); err != nil {
+		return 0, err
 	}
 	// 新设备即使只有心跳，也会改变全部设备的历史采样覆盖率。
 	var known bool
@@ -133,6 +159,21 @@ func (s *service) acceptBatch(ctx context.Context, payload replication.Batch, no
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	if payload.Health != nil {
+		if s.remoteHealth == nil {
+			s.remoteHealth = map[string]replication.Health{}
+		}
+		s.remoteHealth[payload.DeviceID] = *payload.Health
+	} else {
+		delete(s.remoteHealth, payload.DeviceID)
+	}
+	if payload.Providers != nil {
+		s.mu.Lock()
+		if previous := s.providers[payload.DeviceID]; previous == nil || previous.Fetched <= payload.Providers.Fetched {
+			s.setProvidersLocked(payload.DeviceID, payload.Providers)
+		}
+		s.mu.Unlock()
 	}
 	if earliest != math.MaxInt64 {
 		s.reads.invalidate(earliest)

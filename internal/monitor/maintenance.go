@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"log"
 	"time"
 
@@ -8,9 +9,14 @@ import (
 )
 
 func (s *service) maintainTraffic(now time.Time) {
+	// 备份期间推迟清理与检查点，采集协程不能等慢盘复制完成。
+	if !s.maintenanceMu.TryLock() {
+		return
+	}
+	defer s.maintenanceMu.Unlock()
 	nowMS := now.UnixMilli()
 	if now.Sub(s.lastCleanup) >= time.Hour {
-		if err := s.cleanupOldLogs(nowMS); err != nil {
+		if err := s.cleanupOldLogsLocked(nowMS); err != nil {
 			log.Printf("cleanup old logs: %v", err)
 		} else {
 			s.lastCleanup = now
@@ -18,9 +24,7 @@ func (s *service) maintainTraffic(now time.Time) {
 	}
 
 	if now.Sub(s.lastCheckpoint) >= walCheckpointInterval {
-		s.maintenanceMu.Lock()
 		_, err := s.db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
-		s.maintenanceMu.Unlock()
 		if err != nil {
 			log.Printf("wal checkpoint: %v", err)
 		} else {
@@ -32,6 +36,10 @@ func (s *service) maintainTraffic(now time.Time) {
 func (s *service) cleanupOldLogs(nowMS int64) error {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
+	return s.cleanupOldLogsLocked(nowMS)
+}
+
+func (s *service) cleanupOldLogsLocked(nowMS int64) error {
 	s.trafficMu.Lock()
 	err := s.expireTraffic(nowMS)
 	s.trafficMu.Unlock()
@@ -68,6 +76,13 @@ func (s *service) expireTraffic(nowMS int64) error {
 	m, h, d := s.retentionPolicy()
 	l := old.Advance(nowMS, m, h, d)
 	if err = s.prepareCuts(tx, s.plan, old, nowMS); err != nil {
+		return err
+	}
+	book, err := loadSubscriptions(context.Background(), tx)
+	if err != nil {
+		return err
+	}
+	if err = s.prepareSubscriptionCuts(tx, book, old, nowMS); err != nil {
 		return err
 	}
 	if err = storage.Expire(tx, l, s.uploadURL != ""); err != nil {

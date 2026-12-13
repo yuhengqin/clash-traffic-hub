@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p .codex
 tmp=$(mktemp -d "$PWD/.codex/bench.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-for rev in c46cb2b HEAD; do
+for rev in c46cb2b 378f9d2 HEAD; do
   echo "Testing $rev"
   mkdir "$tmp/$rev"
   git archive "$rev" internal go.mod go.sum > "$tmp/src.tar"

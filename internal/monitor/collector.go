@@ -7,9 +7,12 @@ import (
 	"log"
 	"strings"
 	"time"
+
+	"traffic-monitor/internal/replication"
 )
 
 type trafficLog struct {
+	Providers     []string `json:"providers,omitempty"`
 	Timestamp     int64    `json:"timestamp"`
 	SourceIP      string   `json:"sourceIP"`
 	Host          string   `json:"host"`
@@ -56,7 +59,7 @@ func (s *service) collectOnce(ctx context.Context) {
 	s.mu.Lock()
 	settings, generation := s.mihomoSettings, s.controllerGeneration
 	s.mu.Unlock()
-	if settings.URL == "" {
+	if settings.URL == "" || s.currentTime().UnixMilli() < s.captureFrom {
 		return
 	}
 	resp, err := s.fetchConnections(ctx, settings)
@@ -78,7 +81,7 @@ func (s *service) collectOnce(ctx context.Context) {
 	s.controlMu.Lock()
 	defer s.controlMu.Unlock()
 	s.mu.Lock()
-	if generation != s.controllerGeneration {
+	if generation != s.controllerGeneration || s.currentTime().UnixMilli() < s.captureFrom {
 		s.mu.Unlock()
 		return
 	}
@@ -90,6 +93,7 @@ func (s *service) collectOnce(ctx context.Context) {
 		s.lastUploadTotal = resp.UploadTotal
 		s.lastDownloadTotal = resp.DownloadTotal
 		s.collectorBaselineReady = true
+		s.lastSampleMS = s.currentTime().UnixMilli()
 		s.samplingStatus = "baseline"
 		s.mu.Unlock()
 		return
@@ -123,28 +127,47 @@ func (c connection) baseline() connectionCounters {
 func (s *service) processConnections(ctx context.Context, payload *connectionsResponse) error {
 	now := s.currentTime()
 	nowMS := now.UnixMilli()
+	if nowMS < s.captureFrom {
+		return errors.New("尚未到达恢复后的首个完整分钟")
+	}
+	at := nowMS / minuteMS * minuteMS
+	used, err := s.meterUsage(ctx, at)
+	if err != nil {
+		return err
+	}
 
 	s.mu.Lock()
 	reset := payload.UploadTotal < s.lastUploadTotal || payload.DownloadTotal < s.lastDownloadTotal
+	meter := replication.Meter{Samples: 1}
+	interval := s.cfg.PollInterval
+	if interval <= 0 {
+		interval = defaultPollInterval
+	}
+	if s.lastSampleMS > 0 && (nowMS < s.lastSampleMS || nowMS-s.lastSampleMS > 2*interval.Milliseconds()) {
+		meter.Gaps = 1
+	}
+	if !reset {
+		meter.ControllerUp = payload.UploadTotal - s.lastUploadTotal
+		meter.ControllerDown = payload.DownloadTotal - s.lastDownloadTotal
+	}
 	if reset {
+		meter.Resets = 1
 		log.Printf("detected Mihomo counter reset, clearing in-memory baselines")
 	}
-	if reset || len(s.lastConnections) == 0 {
-		s.lastConnections = make(map[string]connectionCounters, len(payload.Connections))
+	remaining := replication.MaxMinuteBytes - used.LinkedUp - used.LinkedDown
+	if meter.ControllerUp > replication.MaxMinuteBytes-used.ControllerUp-used.ControllerDown-meter.ControllerDown {
+		s.mu.Unlock()
+		return errMeterLimit
 	}
-
-	s.lastUploadTotal = payload.UploadTotal
-	s.lastDownloadTotal = payload.DownloadTotal
 
 	var logs []trafficLog
 	for i, conn := range payload.Connections {
 		prev, hasPrev := s.lastConnections[conn.ID]
-		// 过滤直连也要推进基线，以免关闭过滤后补记已跳过的流量。
-		s.lastConnections[conn.ID] = conn.baseline()
+
 		uploadDelta := conn.Upload
 		downloadDelta := conn.Download
 
-		if hasPrev {
+		if hasPrev && !reset {
 			uploadDelta = conn.Upload - prev.Upload
 			downloadDelta = conn.Download - prev.Download
 		}
@@ -158,11 +181,45 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 		if uploadDelta == 0 && downloadDelta == 0 {
 			continue
 		}
-		if s.filterDirectTraffic && isDirectConnection(conn.Chains) {
+		if uploadDelta > remaining || downloadDelta > remaining-uploadDelta {
+			s.mu.Unlock()
+			return errMeterLimit
+		}
+		remaining -= uploadDelta + downloadDelta
+		explicit, known := false, false
+		for _, hop := range conn.Chains {
+			hop = strings.TrimSpace(hop)
+			explicit = explicit || strings.EqualFold(hop, directOutboundName)
+			known = known || hop != ""
+		}
+		filtered := s.filterDirectTraffic && explicit
+		// 总量回退的这一帧仅沿用原排行语义，不能将重置前后的流量硬凑成差额。
+		if !reset {
+			meter.LinkedUp += uploadDelta
+			meter.LinkedDown += downloadDelta
+
+			if explicit {
+				meter.DirectUp += uploadDelta
+				meter.DirectDown += downloadDelta
+			}
+			if !known {
+				meter.UnknownUp += uploadDelta
+				meter.UnknownDown += downloadDelta
+			}
+			if filtered {
+				meter.FilteredUp += uploadDelta
+				meter.FilteredDown += downloadDelta
+			}
+		}
+		if filtered {
 			continue
 		}
 		if logs == nil {
 			logs = make([]trafficLog, 0, len(payload.Connections)-i)
+		}
+		chains := sanitizeChains(conn.Chains)
+		if !known {
+			chains = []string{"Unknown"}
 		}
 		logs = append(logs, trafficLog{
 			Timestamp:     nowMS,
@@ -170,12 +227,24 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 			Host:          defaultString(firstNonEmpty(conn.Metadata.Host, conn.Metadata.DestinationIP), "Unknown"),
 			DestinationIP: strings.TrimSpace(conn.Metadata.DestinationIP),
 			Process:       defaultString(conn.Metadata.Process, "Unknown"),
-			Outbound:      outboundName(conn.Chains),
-			Chains:        sanitizeChains(conn.Chains),
+			Outbound:      outboundName(chains),
+			Chains:        chains,
+			Providers:     providerNames(conn.ProviderChains),
 			RuleGroup:     ruleGroupLabel(conn.Rule, conn.RulePayload),
 			Upload:        uploadDelta,
 			Download:      downloadDelta,
 		})
+	}
+
+	// 所有计数都通过检查后才推进基线，包括被过滤的连接。
+	s.lastSampleMS = nowMS
+	s.lastUploadTotal = payload.UploadTotal
+	s.lastDownloadTotal = payload.DownloadTotal
+	if reset || len(s.lastConnections) == 0 {
+		s.lastConnections = make(map[string]connectionCounters, len(payload.Connections))
+	}
+	for _, conn := range payload.Connections {
+		s.lastConnections[conn.ID] = conn.baseline()
 	}
 
 	// 已校验连接 ID 唯一。插入所有活跃连接后，只有基线更大时才需要查找已关闭的连接。
@@ -192,16 +261,30 @@ func (s *service) processConnections(ctx context.Context, payload *connectionsRe
 	}
 	s.mu.Unlock()
 
+	s.trafficMu.Lock()
+	if s.meters == nil {
+		s.meters = make(map[int64]replication.Meter)
+	}
+	total := s.meters[at]
+	total.Add(meter)
+	s.meters[at] = total
 	if len(logs) == 0 {
-		s.trafficMu.Lock()
 		if s.observed == nil {
 			s.observed = make(map[int64]bool)
 		}
 		s.observed[nowMS/minuteMS*minuteMS] = true
 		s.reads.invalidate(nowMS / hourMS * hourMS)
+		if meter.ControllerUp > 0 || meter.ControllerDown > 0 {
+			select {
+			case s.sampled <- struct{}{}:
+			default:
+			}
+		}
 		s.trafficMu.Unlock()
 	} else {
-		if err := s.addToAggregateBuffer(logs, nowMS); err != nil {
+		err := s.addToAggregateBufferLocked(logs, nowMS)
+		s.trafficMu.Unlock()
+		if err != nil {
 			return err
 		}
 		select {
@@ -250,15 +333,6 @@ func outboundName(chains []string) string {
 // the connection counts as direct traffic.
 const directOutboundName = "DIRECT"
 
-func isDirectConnection(chains []string) bool {
-	for _, hop := range sanitizeChains(chains) {
-		if strings.EqualFold(hop, directOutboundName) {
-			return true
-		}
-	}
-	return false
-}
-
 func sanitizeChains(chains []string) []string {
 	if len(chains) == 0 {
 		return []string{directOutboundName}
@@ -288,14 +362,34 @@ func sanitizeChains(chains []string) []string {
 	return cleaned
 }
 
-func parseChains(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return []string{"DIRECT"}
-	}
+type trafficRoute struct {
+	Nodes     []string `json:"nodes"`
+	Providers []string `json:"providers"`
+}
 
-	var chains []string
-	if err := json.Unmarshal([]byte(raw), &chains); err != nil {
-		return []string{raw}
+func providerNames(raw []string) []string {
+	var names []string
+	for _, name := range raw {
+		name = strings.TrimSpace(name)
+		if name != "" && !strings.Contains(name, "://") && !containsString(names, name) {
+			names = append(names, name)
+		}
 	}
-	return sanitizeChains(chains)
+	return names
+}
+
+// 无订阅信息时沿用节点数组。存在来源时一起纳入统计路径和去重指纹，
+// 同名节点属于不同订阅时不会合并。无来源的旧记录保持未知。
+func decodeRoute(raw string) trafficRoute {
+	var r trafficRoute
+	if strings.HasPrefix(raw, "{") && json.Unmarshal([]byte(raw), &r) == nil {
+		return r
+	}
+	if json.Unmarshal([]byte(raw), &r.Nodes) != nil && strings.TrimSpace(raw) != "" {
+		r.Nodes = []string{raw}
+	}
+	return r
+}
+func parseChains(raw string) []string {
+	return sanitizeChains(decodeRoute(raw).Nodes)
 }

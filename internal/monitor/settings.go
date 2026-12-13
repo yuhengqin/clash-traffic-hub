@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"traffic-monitor/internal/replication"
 	"traffic-monitor/internal/storage"
 )
 
@@ -72,6 +73,10 @@ func storeInTx(tx *sql.Tx, controller *mihomoSettings, values map[string]string)
 		// 待恢复的节点只属于创建任务的控制器。
 		if _, err := tx.Exec(`DELETE FROM auto_restore_sessions
 			WHERE COALESCE((SELECT value FROM app_settings WHERE key='mihomo_url'),'') <> ?`, settings.URL); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM app_settings WHERE key='auto_switch_guard'
+ AND COALESCE((SELECT value FROM app_settings WHERE key='mihomo_url'),'')<>?`, settings.URL); err != nil {
 			return err
 		}
 		values["mihomo_url"], values["mihomo_secret"] = settings.URL, settings.Secret
@@ -153,11 +158,21 @@ func (s *service) setMihomoSettings(settings mihomoSettings) {
 func (s *service) setMihomoSettingsLocked(settings mihomoSettings) {
 	if settings != s.mihomoSettings {
 		s.controllerGeneration++
+		s.setProvidersLocked(localDeviceID(s.deviceID), &replication.ProviderSnapshot{Fetched: s.currentTime().UnixMilli(), Items: []replication.ProviderUsage{}})
+		s.providerUnavailable = false
+		select {
+		case s.providerChanged <- struct{}{}:
+		default:
+		}
 		clear(s.hostMinuteWindows)
-		s.lastAutoSwitchAt, s.lastAutoSwitchMin = 0, 0
+		if settings.URL != s.mihomoSettings.URL {
+			s.lastAutoSwitchAt = 0
+		}
+		s.lastObservedAt = 0
 		s.lastConnections = make(map[string]connectionCounters)
 		s.collectorBaselineReady = false
 		s.samplingStatus = ""
+		s.lastSampleMS = 0
 		s.lastUploadTotal = 0
 		s.lastDownloadTotal = 0
 	}

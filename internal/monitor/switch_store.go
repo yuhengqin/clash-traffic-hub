@@ -8,6 +8,10 @@ import (
 )
 
 type autoSwitchSettings struct {
+	ObserveOnly             bool                    `json:"observeOnly"`
+	SustainedMinutes        int64                   `json:"sustainedMinutes,omitempty"`
+	Process                 string                  `json:"process"`
+	HostSuffix              string                  `json:"hostSuffix"`
 	Enabled                 bool                    `json:"enabled"`
 	ThresholdBytesPerMinute int64                   `json:"thresholdBytesPerMinute"`
 	CooldownSeconds         int64                   `json:"cooldownSeconds"`
@@ -54,7 +58,7 @@ func loadAutoSwitchSettings(db *sql.DB) (autoSwitchSettings, error) {
 		SELECT key, value
 		FROM app_settings
 		WHERE key IN (
-			'auto_switch_enabled',
+			'auto_switch_enabled', 'auto_switch_observe', 'auto_switch_sustained', 'auto_switch_process', 'auto_switch_suffix',
 			'auto_switch_threshold_bytes_per_minute',
 			'auto_switch_cooldown_seconds',
 			'auto_restore_enabled',
@@ -75,6 +79,17 @@ func loadAutoSwitchSettings(db *sql.DB) (autoSwitchSettings, error) {
 		}
 
 		switch key {
+		case "auto_switch_observe":
+			settings.ObserveOnly = value == "1"
+		case "auto_switch_process":
+			settings.Process = value
+		case "auto_switch_suffix":
+			settings.HostSuffix = value
+		case "auto_switch_sustained":
+			settings.SustainedMinutes, err = strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				return autoSwitchSettings{}, err
+			}
 		case "auto_switch_enabled":
 			settings.Enabled = value == "1"
 		case "auto_switch_threshold_bytes_per_minute":
@@ -133,11 +148,18 @@ func saveAutoSwitchSettings(db *sql.DB, settings autoSwitchSettings) error {
 	}
 
 	values := map[string]string{
+		"auto_switch_observe":                    "0",
+		"auto_switch_process":                    settings.Process,
+		"auto_switch_suffix":                     settings.HostSuffix,
+		"auto_switch_sustained":                  strconv.FormatInt(settings.SustainedMinutes, 10),
 		"auto_switch_enabled":                    "0",
 		"auto_switch_threshold_bytes_per_minute": strconv.FormatInt(settings.ThresholdBytesPerMinute, 10),
 		"auto_switch_cooldown_seconds":           strconv.FormatInt(settings.CooldownSeconds, 10),
 		"auto_restore_enabled":                   "0",
 		"auto_restore_quiet_minutes":             strconv.FormatInt(settings.RestoreQuietMinutes, 10),
+	}
+	if settings.ObserveOnly {
+		values["auto_switch_observe"] = "1"
 	}
 	if settings.Enabled {
 		values["auto_switch_enabled"] = "1"

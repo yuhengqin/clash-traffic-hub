@@ -521,11 +521,16 @@ func TestAgentClearWithPendingAckAndOfflineRestart(t *testing.T) {
 	mustOK(t, a.syncOnce(ctx))
 	cursor, err := a.loadUploadCursor(ctx)
 	mustOK(t, err)
-	if cursor != 3 {
-		t.Fatalf("unexpected cursor %d", cursor)
+	// 三次采样各有一条连接记录和一条对账记录，清除不能重用旧游标。
+	if cursor != 6 || cursor != a.syncVer {
+		t.Fatalf("unexpected cursor %d (latest %d)", cursor, a.syncVer)
 	}
 	for svc, want := range map[*service]int{a: 25, h: 125} {
-		var up, daily int
+		var up, daily, meter int
+		mustOK(t, svc.db.QueryRow("SELECT SUM(controller_up) FROM meter_minutes").Scan(&meter))
+		if meter != want {
+			t.Fatalf("%s: meter %d want %d", svc.deviceID, meter, want)
+		}
 		mustOK(t, svc.db.QueryRow("SELECT SUM(upload) FROM traffic_aggregated").Scan(&up))
 		mustOK(t, svc.db.QueryRow("SELECT SUM(upload) FROM rollups WHERE grain=86400000").Scan(&daily))
 		if up != want || daily != want {
