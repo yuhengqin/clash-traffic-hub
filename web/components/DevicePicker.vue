@@ -1,15 +1,25 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
 import { IconActivity, IconCheck, IconChevronDown, IconDevices } from "@tabler/icons-vue"
 import { deviceMissing, isMultiDeviceMode, setDevice, state } from "../core/store.ts"
 import { deviceName, health } from "../core/labels.ts"
 import { devicePanel, toggleDevices } from "../core/navigation.ts"
+import { usePanel } from "../core/panel.ts"
 
 const { runtime, filters, data } = state
-const Diagnostics = defineAsyncComponent(() => import("../features/Diagnostics.vue"))
+const { panel: Diagnostics, open, close } = usePanel()
 const status = ref<HTMLButtonElement>()
-watch(devicePanel, (value, old) => {
-  if (!value && old) nextTick(() => status.value?.focus({ preventScroll: true }))
+watch(devicePanel, async (value, _, cleanup) => {
+  if (!value) {
+    await nextTick()
+    status.value?.focus({ preventScroll: true })
+    return
+  }
+  let current = true
+  cleanup(() => { current = false; close() })
+  await open(() => import("../features/Diagnostics.vue"))
+  // 打开失败时一并退回手机上的全屏历史条目。
+  if (current && !Diagnostics.value) toggleDevices()
 })
 const picker = ref<HTMLElement>()
 const trigger = ref<HTMLButtonElement>()
@@ -66,7 +76,7 @@ onUnmounted(() => {
     </section>
   </div>
   <Teleport to="body">
-    <Diagnostics v-if="devicePanel" :mobile="devicePanel === 'full'" @close="toggleDevices" />
+    <Diagnostics v-if="devicePanel && Diagnostics" :mobile="devicePanel === 'full'" @close="toggleDevices" />
   </Teleport>
 </template>
 

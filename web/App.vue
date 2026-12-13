@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onUnmounted, ref, shallowRef, watch, watchEffect } from "vue"
+import { computed, onUnmounted, ref, shallowRef, watch, watchEffect } from "vue"
 import {
   NConfigProvider, buttonDark, checkboxDark, commonDark, dropdownDark, popoverDark, zhCN,
 } from "naive-ui"
@@ -14,6 +14,7 @@ import Filters from "./components/Filters.vue"
 import Overview from "./components/Overview.vue"
 import Explorer from "./components/Explorer.vue"
 import { dashboard, page, pageTitle } from "./core/pages.ts"
+import { useLazyView } from "./core/panel.ts"
 import { kinds, type Report } from "./core/explore.ts"
 import { deviceName } from "./core/labels.ts"
 import { formatBytes } from "./core/utils.ts"
@@ -21,8 +22,8 @@ import type { Dimension } from "./core/models.ts"
 import Settings from "./features/Settings.vue"
 import AutoSwitch from "./features/AutoSwitch.vue"
 
-const Analysis = defineAsyncComponent(() => import("./features/Analysis.vue"))
-const Subscriptions = defineAsyncComponent(() => import("./features/Subscriptions.vue"))
+const Analysis = useLazyView(() => import("./features/Analysis.vue"))
+const Subscriptions = useLazyView(() => import("./features/Subscriptions.vue"))
 const { runtime, filters, analysis, settings, autoSwitch } = state
 const active = computed(() => dashboard.value ? analysis.overview ? "overview" : analysis.dimension
   : page.value.name === "editor" ? "plans" : page.value.name === "calendar" ? page.value.calendarParent : page.value.name)

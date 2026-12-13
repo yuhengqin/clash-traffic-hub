@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue"
+import { computed, nextTick, ref, watch } from "vue"
 import { NPopover } from "naive-ui"
 import { IconArrowDownLeft, IconArrowUpRight, IconChevronDown, IconInfoCircle } from "@tabler/icons-vue"
 import {
@@ -10,6 +10,7 @@ import type { Dimension } from "../core/models.ts"
 import { primaryName } from "../core/labels.ts"
 import { plottable } from "../core/trend.ts"
 import { changeWithUndo, undoView } from "../core/navigation.ts"
+import { useLazyView } from "../core/panel.ts"
 import { formatBytes, formatPercent } from "../core/utils.ts"
 import Plan from "./Plan.vue"
 import Trend from "./Trend.vue"
@@ -32,7 +33,7 @@ const sampling = computed(() => {
 const waiting = computed(() => runtime.samplingStatus === "waiting" || runtime.samplingStatus === "baseline")
 const gapInfo = ref(false)
 watch(() => runtime.revision, () => { gapInfo.value = false })
-const Meter = defineAsyncComponent(() => import("../features/Meter.vue"))
+const Meter = useLazyView(() => import("../features/Meter.vue"))
 const meterButton = ref<HTMLButtonElement>()
 const expanded = ref(false)
 const meterIssue = ref("")

@@ -1303,6 +1303,38 @@ async function checkExplore(browser, origin, width) {
   await done()
 }
 
+async function checkFeatureRecovery(browser, origin) {
+  const { page, done } = await openPage(browser, origin, 390, 844)
+  await ready(page)
+  // 首次进入时让按需脚本加载失败，恢复连接后应在当前看板完成重试。
+  for (const [asset, trigger, content] of [
+    ["Analysis", "#exploreBtn", "#exploreTotal"],
+    ["Subscriptions", "#subscriptionsBtn", "#newSubscription:enabled"],
+    ["Meter", "#meterBtn", "#meterContent table"],
+    ["Diagnostics", "#deviceStatusBtn", "#devicePanel"],
+  ]) {
+    const pattern = "**/assets/" + asset + "-*.js"
+    await page.route(pattern, route => route.abort())
+    await page.click(trigger)
+    if (asset === "Diagnostics") {
+      await page.locator(".toast").getByText(/无法打开/).waitFor()
+      await page.locator('#deviceStatusBtn[aria-expanded="false"]').waitFor()
+      await page.unroute(pattern)
+      await page.click(trigger)
+    } else {
+      const retry = page.getByRole("alert").getByRole("button", { name: "重试" })
+      await retry.waitFor()
+      await page.unroute(pattern)
+      await retry.click()
+    }
+    await page.locator(content).waitFor()
+    if (asset === "Analysis" || asset === "Subscriptions") await page.click("#pageBack")
+    else await page.click(asset === "Diagnostics" ? "#devicePanel header button:first-child" : trigger)
+    await page.locator(content).waitFor({ state: "hidden" })
+  }
+  await done()
+}
+
 async function checkSubscriptions(browser, origin, lan) {
   const { page, done } = await openPage(browser, origin, 1366, 768)
   await ready(page)
@@ -1467,6 +1499,7 @@ async function main() {
     await checkAnalysis(browser, origin, 1366, 768)
     await checkAnalysis(browser, lan, 390, 844)
     await checkAnalysis(browser, origin, 390, 844)
+    await checkFeatureRecovery(browser, origin)
     await checkDeviceStatus(browser, origin)
     await checkMeter(browser, origin, 1366)
     await checkMeter(browser, lan, 320)
