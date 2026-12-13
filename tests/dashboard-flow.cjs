@@ -1290,6 +1290,15 @@ async function checkExplore(browser, origin, width) {
   assert.equal(await page.evaluate(() => document.activeElement.id), "exploreBtn")
   await page.locator("#allFindings").waitFor()
   assert.equal(await page.locator(".finding-count").innerText(), "1")
+  if (width > 990) {
+    const viewport = page.viewportSize()
+    for (const w of [1000, 1181]) {
+      await page.setViewportSize({ width: w, height: viewport.height })
+      const heights = await page.locator(".workspace-tools button").evaluateAll(buttons => buttons.map(b => b.clientHeight))
+      assert.equal(heights[1], heights[0], "洞察角标不应把导航文字挤成两行")
+    }
+    await page.setViewportSize(viewport)
+  }
   await page.click("#firstFinding")
   await total.waitFor()
   assert.equal(last().get("device"), "mac")

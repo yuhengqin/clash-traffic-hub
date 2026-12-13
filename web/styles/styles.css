@@ -522,8 +522,9 @@ button.other span:first-child { margin-right: auto; }
   .workspace-tools { display: flex; flex: 1 0 100%; border-top: 1px solid var(--line); padding-top: 3px; margin-top: 3px; justify-content: space-around; }
   .workspace-tools button { flex: 1; }
 }
-@media (min-width: 991px) and (max-width: 1180px) {
-  .workspace-tools button { padding-inline: 6px; gap: 6px; }
+@media (min-width: 991px) and (max-width: 1320px) {
+  .workspace-tools button { padding-inline: 6px 0; gap: 4px; white-space: nowrap; }
+  .workspace-tools .finding-count { padding-inline: 3px; }
 }
 .finding-count { border-radius: var(--radius); padding: 1px 6px; color: var(--warn); background: var(--warn-bg); font-size: 12px; }
 @media (max-width: 399px) {
