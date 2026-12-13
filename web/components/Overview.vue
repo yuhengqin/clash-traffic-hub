@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue"
 import { NPopover } from "naive-ui"
 import { IconArrowDownLeft, IconArrowUpRight, IconChevronDown, IconInfoCircle } from "@tabler/icons-vue"
 import {
@@ -8,7 +8,6 @@ import {
 } from "../core/store.ts"
 import type { Dimension } from "../core/models.ts"
 import { primaryName } from "../core/labels.ts"
-import { usePanel } from "../core/panel.ts"
 import { plottable } from "../core/trend.ts"
 import { changeWithUndo, undoView } from "../core/navigation.ts"
 import { formatBytes, formatPercent } from "../core/utils.ts"
@@ -33,14 +32,23 @@ const sampling = computed(() => {
 const waiting = computed(() => runtime.samplingStatus === "waiting" || runtime.samplingStatus === "baseline")
 const gapInfo = ref(false)
 watch(() => runtime.revision, () => { gapInfo.value = false })
-const { panel, open, close } = usePanel()
+const Meter = defineAsyncComponent(() => import("../features/Meter.vue"))
+const meterButton = ref<HTMLButtonElement>()
+const expanded = ref(false)
+const meterIssue = ref("")
+watch([() => filters.device, () => filters.start, () => filters.endExclusive], () => { meterIssue.value = "" })
+const warning = computed(() => meterIssue.value || (metrics.value.expired ? "有时段已过保留期"
+  : metrics.value.partial ? "趋势采样不完整" : ""))
 function closeInfo() {
   gapInfo.value = false
   document.getElementById("gapButton")?.focus({ preventScroll: true })
 }
-function openMeter() {
-  closeInfo()
-  open(() => import("../features/Meter.vue"))
+async function openMeter() {
+  gapInfo.value = false
+  expanded.value = true
+  await nextTick()
+  meterButton.value?.focus({ preventScroll: true })
+  meterButton.value?.scrollIntoView({ block: "start" })
 }
 const observedWindow = computed(() => {
   const past = metrics.value.plotPoints.filter(p => !p.future)
@@ -108,7 +116,7 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
             <p>图中灰色表示没有可绘制的数据，斜纹表示统计不完整。</p>
             <div class="row spread">
               <button v-if="observedWindow" class="link" @click="zoomObserved">查看有数据的时段</button>
-              <button class="link" aria-haspopup="dialog" @click="openMeter">查看流量对账</button>
+              <button class="link" aria-controls="meterContent" @click="openMeter">查看流量对账</button>
             </div>
           </div>
         </NPopover>
@@ -151,12 +159,24 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
       </label>
     </template>
   </Trend>
-  <button id="meterBtn" class="link" aria-haspopup="dialog" @click="open(() => import('../features/Meter.vue'))">查看流量对账</button>
+  <section id="meterPanel" aria-label="流量对账">
+    <button id="meterBtn" ref="meterButton" class="plain" :aria-expanded="expanded" aria-controls="meterContent" @click="expanded = !expanded">
+      <IconChevronDown />流量对账<span v-if="warning">{{ warning }}</span>
+    </button>
+    <div id="meterContent" :hidden="!expanded">
+      <Meter v-if="expanded" @issue="meterIssue = $event" />
+    </div>
+  </section>
   <!-- 原生对话框打开时，撤销按钮也要在可交互的顶层。 -->
   <Teleport :to="trend?.large ?? 'body'">
     <div role="status" aria-live="polite">
       <Transition name="reveal"><UndoNotice v-if="undoView" :notice="undoView" /></Transition>
     </div>
   </Teleport>
-  <component :is="panel" v-if="panel" @close="close" />
 </template>
+<style scoped>
+#meterPanel { border-bottom: 1px solid var(--line); }
+#meterBtn { width: 100%; justify-content: flex-start; padding-inline: 0; font-weight: 580; scroll-margin-top: 10px; }
+#meterBtn[aria-expanded=false] svg { transform: rotate(-90deg); }
+#meterBtn span { color: var(--warn); font-weight: 450; font-size: 12px; }
+</style>

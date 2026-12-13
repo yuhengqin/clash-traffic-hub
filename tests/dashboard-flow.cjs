@@ -168,13 +168,19 @@ async function checkAnalysis(browser, origin, width, height) {
   else await page.keyboard.press("Escape")
   await panel.waitFor({ state: "hidden" })
   assert.equal(await page.evaluate(() => document.activeElement.id), "deviceStatusBtn")
+  assert.equal(await page.locator("#meterBtn").getAttribute("aria-expanded"), "false")
+  assert.ok(!queries.some(url => url.pathname.endsWith("/meter")))
   await page.click("#meterBtn")
-  await page.getByText("−4.50 KB", { exact: true }).waitFor()
-  await page.getByText("这段时间没有对账记录。").first().waitFor()
-  assert.equal(await page.locator("dialog").evaluate(el => el.scrollWidth > el.clientWidth), false)
+  const meter = page.locator("#meterPanel")
+  await meter.getByText("−4.50 KB", { exact: true }).waitFor()
+  await meter.getByText("无对账记录").first().waitFor()
+  assert.equal(await page.locator("dialog").count(), 0)
+  await meter.locator('[data-meter-device="mac"] button').click()
+  assert.match(await meter.innerText(), /最后采样分钟.*3 次采样/)
+  assert.equal(await meter.evaluate(el => el.scrollWidth > el.clientWidth), false)
   if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: ".codex/meter-" + width + ".png" })
-  await page.keyboard.press("Escape")
-  await page.locator("dialog").waitFor({ state: "hidden" })
+  await page.click("#meterBtn")
+  assert.match(await page.locator("#meterBtn").innerText(), /对账数据不完整/)
   await page.locator('[data-label="mac"]').click()
   await ready(page, "secondary")
   assert.equal(await page.locator("#totalValue").innerText(), "21.84 GB")
@@ -278,6 +284,88 @@ async function checkDeviceStatus(browser, origin) {
   await status.getByText("关闭").click()
   assert.equal(await page.locator("#dataSource").getAttribute("value"), "mac")
   assert.equal(await page.locator('[data-range="7d"]').getAttribute("aria-pressed"), "true")
+  await done()
+}
+
+async function checkMeter(browser, origin, width) {
+  const phone = width < 768
+  const { page, queries, done } = await openPage(browser, origin, width, 844)
+  await ready(page)
+  const panel = page.locator("#meterPanel")
+  const toggle = page.locator("#meterBtn")
+  const row = device => panel.locator('[data-meter-device="' + device + '"]')
+  const last = () => queries.filter(url => url.pathname.endsWith("/meter")).at(-1).searchParams
+  const data = { devices: [], expired: false }
+  const base = { samples: 4, minutes: 1, expected: 1, lastMinute: start, resets: 0, gaps: 0,
+    controllerUp: 0, controllerDown: 0, linkedUp: 0, linkedDown: 0, directUp: 0, directDown: 0,
+    residualUp: 0, residualDown: 0, unknownUp: 0, unknownDown: 0, filteredUp: 0, filteredDown: 0 }
+  data.devices.push({ ...base, deviceId: "mac", expected: 3, gaps: 1, controllerDown: 4096, linkedUp: 1024,
+    residualUp: -1024, residualDown: 4096, directUp: 512, filteredUp: 512, unknownUp: 150 })
+  data.devices.push({ ...base, deviceId: "windows", samples: 1, resets: 1 })
+  data.devices.push({ ...base, deviceId: "nas" })
+  data.devices.push({ ...base, deviceId: "linux", samples: 0, minutes: 0, lastMinute: 0 })
+  await page.route("**/api/traffic/meter?*", route => {
+    const id = new URL(route.request().url()).searchParams.get("device")
+    return route.fulfill({ json: { ...data, devices: data.devices.filter(d => id === "all" || d.deviceId === id) } })
+  })
+  if (phone) await page.click(".theme")
+  await page.locator("#gapButton").focus()
+  await page.keyboard.press("Enter")
+  await page.getByRole("button", { name: "查看流量对账", exact: true }).click()
+  await row("mac").waitFor()
+  assert.equal(await page.evaluate(() => document.activeElement.id), "meterBtn")
+  assert.ok(await toggle.evaluate(el => el.getBoundingClientRect().top >= 0 && el.getBoundingClientRect().bottom <= innerHeight))
+  assert.equal(await panel.count(), 1)
+  assert.equal(await page.locator("dialog").count(), 0)
+  assert.equal(last().get("device"), "all")
+  assert.equal(+last().get("start"), start)
+  assert.match(await row("mac").innerText(), /覆盖不完整.*间隔异常/)
+  assert.equal(await row("mac").locator(".difference").innerText(), "+3.00 KB")
+  assert.equal(await row("nas").locator(".difference").innerText(), "0 B")
+  assert.match(await row("linux").innerText(), /无对账记录/)
+  assert.equal(await row("windows").locator(".difference").innerText(), "—")
+  assert.equal(await row("mac").locator("td.extra").first().isVisible(), !phone)
+  const mac = row("mac").locator("button")
+  if (phone) await mac.tap()
+  else { await mac.focus(); await page.keyboard.press("Space") }
+  if (phone) {
+    // 隐藏三列后，明细的跨列单元格不能再挤占差额和覆盖的宽度。
+    const widths = await panel.locator("thead th:visible").evaluateAll(cells => cells.map(c => c.offsetWidth))
+    assert.equal(widths.length, 3)
+    assert.ok(widths[1] >= 80 && widths[2] >= 90, widths.join(","))
+  }
+  const details = await row("mac").innerText()
+  for (const text of ["−1.00 KB", "+4.00 KB", "512 B", "150 B", "间隔异常 1 次"]) assert.ok(details.includes(text), text)
+  await row("windows").locator("button").click()
+  assert.match(await row("windows").innerText(), /计数器重置 1 次/)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  await page.locator('[data-label="mac"]').click()
+  await ready(page, "secondary")
+  assert.equal(last().get("device"), "all")
+  assert.equal(await panel.locator("tbody").count(), 4)
+  await page.click(".back")
+  await ready(page)
+  await chooseDevice(page, "mac")
+  await ready(page)
+  await row("mac").waitFor()
+  assert.equal(await panel.locator("tbody").count(), 1)
+  assert.equal(last().get("device"), "mac")
+  assert.equal(await mac.getAttribute("aria-expanded"), "false")
+  data.expired = true
+  if (phone) {
+    await page.click("#rangeMenuBtn")
+    await page.getByRole("dialog").getByText("7 天", { exact: true }).click()
+  } else await page.click('[data-range="7d"]')
+  await panel.getByText(/有时段已超出保留期/).waitFor()
+  assert.equal(+last().get("start"), start - 6 * 86400000)
+  await toggle.click()
+  assert.match(await toggle.innerText(), /保留期/)
+  data.devices = []
+  data.expired = false
+  await page.route("**/api/traffic/meter?*", r => r.fulfill({ status: 503, json: {} }), { times: 1 })
+  await toggle.click()
+  await panel.getByRole("button", { name: "重试" }).click()
+  await panel.getByText("这段时间没有可对账的设备。").waitFor()
   await done()
 }
 
@@ -1380,6 +1468,9 @@ async function main() {
     await checkAnalysis(browser, lan, 390, 844)
     await checkAnalysis(browser, origin, 390, 844)
     await checkDeviceStatus(browser, origin)
+    await checkMeter(browser, origin, 1366)
+    await checkMeter(browser, lan, 320)
+    console.log("设备状态、同步权限、看板内对账及正负差额与过期提示通过")
     await checkBreakdown(browser, origin, 1366, 768)
     await checkBreakdown(browser, lan, 390, 844)
     await checkBreakdown(browser, lan, 320, 680)
