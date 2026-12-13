@@ -151,6 +151,7 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
       </label>
     </template>
   </Trend>
+  <button id="meterBtn" class="link" aria-haspopup="dialog" @click="open(() => import('../features/Meter.vue'))">查看流量对账</button>
   <!-- 原生对话框打开时，撤销按钮也要在可交互的顶层。 -->
   <Teleport :to="trend?.large ?? 'body'">
     <div role="status" aria-live="polite">

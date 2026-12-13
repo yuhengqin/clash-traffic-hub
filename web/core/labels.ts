@@ -21,7 +21,8 @@ export const samplingLabels = {
 
 export function health(device: Device) {
   if (device.isLocal) return state.runtime.hubMode ? "中心在线" : "服务在线"
-  return device.status === "online" ? "在线" : device.status === "waiting" ? "等待上报" : "离线或休眠"
+  return device.status === "online" ? "在线" : device.status === "waiting" ? "等待上报"
+    : device.status === "offline" ? "离线或休眠" : "状态未知"
 }
 
 export function primaryName(label: string) {

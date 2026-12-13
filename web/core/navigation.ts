@@ -9,6 +9,21 @@ const session = performance.timeOrigin
 let pending: Navigation | "enter" | null = null
 let depth = 0
 
+export const devicePanel = shallowRef<"side" | "full">()
+export function toggleDevices() {
+  if (devicePanel.value === "full") {
+    history.back()
+    return
+  }
+  if (devicePanel.value) devicePanel.value = undefined
+  else if (matchMedia("(max-width: 899px)").matches) {
+    // 全屏状态占用一个历史条目，返回时无需重新查询排行或切换栏目。
+    save()
+    history.pushState({ ...history.state, devices: true }, "")
+    devicePanel.value = "full"
+  } else devicePanel.value = "side"
+}
+
 // 只保存筛选和列表位置。历史条目不能携带密钥、接口响应或跨重载恢复旧数据。
 function snapshot(focus: string | null = null): Navigation {
   return {
@@ -34,6 +49,7 @@ export function visit(name: Page["name"], control: string, item?: Finding | numb
   undoView.value = undefined
   cancelLocation()
   if (name === "dashboard") depth = 0
+  devicePanel.value = undefined
   page.value = next
   history.pushState(entry(), "")
   window.scrollTo(0, 0)
@@ -118,6 +134,14 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
       returning = collapsing = false
       return
     }
+    if (event.state.devices) {
+      devicePanel.value = "full"
+      return
+    }
+    if (devicePanel.value === "full") {
+      devicePanel.value = undefined
+      return
+    }
     if (collapsing) {
       collapsing = false
       depth = event.state.depth
@@ -133,6 +157,7 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
       undoView.value = undefined
       depth = event.state.depth
       locate(view.scrollY, view.control)
+      devicePanel.value = undefined
       page.value = destination
       if (!view.control) pageReady()
       return
@@ -190,7 +215,7 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
   }, { deep: true })
   watch(() => runtime.revision, () => {
     undoView.value = undefined
-    if (pending || !dashboard.value) return
+    if (pending || !dashboard.value || devicePanel.value === "full") return
     page.value.query = undefined
     // 从连接明细改查汇总时，当前已是关联分布。复用它的历史位置，避免再后退一次仍停在这一层。
     if (layer.value === "secondary" && depth > 1) {
