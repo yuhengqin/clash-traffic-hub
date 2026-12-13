@@ -1,21 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue"
-import { IconCalendarEvent, IconChevronDown, IconDevices, IconRestore, IconX } from "@tabler/icons-vue"
+import { IconCalendarEvent, IconChevronDown, IconRestore, IconX } from "@tabler/icons-vue"
 import {
   clearFilters, deviceMissing, isMultiDeviceMode, restoreOriginalRange, setDevice, setFocus,
   setMode, setRange, state,
 } from "../core/store.ts"
 import type { Preset } from "../core/models.ts"
-import { deviceName, presetLabel, primaryName, rangeLabel, scopeDates } from "../core/labels.ts"
+import { presetLabel, primaryName, rangeLabel, scopeDates } from "../core/labels.ts"
+import DevicePicker from "./DevicePicker.vue"
 import { usePanel } from "../core/panel.ts"
 import { changeWithUndo } from "../core/navigation.ts"
 import { vSelection } from "../core/selection.ts"
 
-const { filters, runtime, analysis, data } = state
-const sources = computed(() => {
-  const ids = isMultiDeviceMode() ? ["all", ...data.devices.map(d => d.deviceId)] : [runtime.localDeviceId]
-  return ids.map(id => ({ value: id, label: deviceName(id) }))
-})
+const { filters, runtime, analysis } = state
 const quick = computed<Preset[]>(() => runtime.cycles ? ["current", "previous", "today", "7d", "30d"] : ["1h", "today", "yesterday", "7d", "30d"])
 const custom = computed(() => filters.range === "custom" || !quick.value.includes(filters.range))
 const { panel: menu, open: openMenu, close: closeMenu } = usePanel()
@@ -29,16 +26,7 @@ async function clearScope(action: () => void, message: string) {
 </script>
 <template>
   <div class="controls row">
-    <div class="source-wrap row" v-if="sources.length > 1">
-      <IconDevices aria-hidden="true" />
-      <select id="dataSource" class="source" :value="filters.device" aria-label="数据来源" :title="deviceName(filters.device)"
-        @change="setDevice(($event.target as HTMLSelectElement).value)">
-        <option v-if="deviceMissing" :value="filters.device" disabled>{{ deviceName(filters.device) }}（暂不可用）</option>
-        <option v-for="source in sources" :key="source.value" :value="source.value">{{ source.label }}</option>
-      </select>
-      <IconChevronDown aria-hidden="true" />
-    </div>
-    <span v-else class="source-name row"><IconDevices aria-hidden="true" />{{ deviceName(filters.device) }}</span>
+    <DevicePicker />
     <div class="ranges row" role="group" aria-label="时间范围" v-selection="filters.range">
       <button v-for="preset in quick" :key="preset" :data-range="preset" :aria-pressed="filters.range === preset"
         class="plain preset" @click="setRange(preset)">{{ presetLabel(preset) }}</button>

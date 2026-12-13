@@ -9,6 +9,7 @@ import type {
 const MINUTE = 60000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
+const WEEK = 7 * DAY
 export const dimensions = { device: "设备", process: "应用", host: "主机", outbound: "代理", rule: "规则" }
 const days: Record<string, number> = { "3d": 3, "7d": 7, "15d": 15, "30d": 30 }
 const keys = {
@@ -79,12 +80,14 @@ export function toApiRange({ start, endExclusive }: Bounds) {
   return { start, end: endExclusive - 1 }
 }
 
-/** 根据选区的精确跨度选择分钟、五分钟、小时或日桶。 */
+/** 短窗口用于定位尖峰。跨日概览按日历跨度分档，避免夏令时让同样的预设得到不同粒度。 */
 export function bucketSize(start: number, endExclusive: number) {
   const span = endExclusive - start
   if (span <= HOUR) return MINUTE
-  if (span <= DAY) return 5 * MINUTE
-  return span <= 7 * DAY ? HOUR : DAY
+  if (span <= 6 * HOUR) return 5 * MINUTE
+  const calendarSpan = span + (new Date(start).getTimezoneOffset() - new Date(endExclusive).getTimezoneOffset()) * MINUTE
+  if (calendarSpan <= 3 * DAY) return HOUR
+  return calendarSpan < 8 * WEEK ? DAY : WEEK
 }
 
 /** 向外扩展到完整 UTC 日，已对齐的右边界保持不变。 */
@@ -109,12 +112,13 @@ function freshLists(): Lists {
 export const state = reactive({
   filters: { device: "all", range: initialRange, ...presetRange(initialRange), mode: initialMode, trendBucket: undefined } as Filters,
   analysis: {
+    overview: !Object.hasOwn(dimensions, savedDimension), groupBy: undefined,
     dimension: Object.hasOwn(dimensions, savedDimension) ? savedDimension : "device",
     focus: null, secondary: null,
   } as Analysis,
   lists: freshLists(),
   data: shallowReactive<Snapshot & { devices: Device[] }>({
-    devices: [], trend: [], ranking: [], secondary: [], details: [],
+    devices: [], trend: [], groups: [], ranking: [], secondary: [], details: [],
   }),
   runtime: {
     minuteStart: 0, hourStart: 0,
@@ -322,8 +326,8 @@ function focusLabel({ dimension, focus }: Analysis) {
   return dimension === "process" && (!focus || focus === "Unknown") ? "未知" : focus
 }
 
-function resetAnalysis(dimension: Dimension, notice = "") {
-  Object.assign(state.analysis, { dimension, focus: null, secondary: null })
+function resetAnalysis(dimension: Dimension, notice = "", groupBy?: Dimension) {
+  Object.assign(state.analysis, { dimension, groupBy, focus: null, secondary: null })
   state.lists = freshLists()
   queryChanged(notice)
 }
@@ -332,7 +336,7 @@ function resetAnalysis(dimension: Dimension, notice = "") {
 export function setDevice(device: string) {
   if (device === state.filters.device) return
   updateSource(device)
-  resetAnalysis(allowedDimension(state.analysis.dimension))
+  resetAnalysis(allowedDimension(state.analysis.overview ? "device" : state.analysis.dimension))
 }
 
 /** 切换模式保留排行和聚焦，只退出连接明细。 */
@@ -349,20 +353,51 @@ export function setMode(mode: Mode) {
 }
 
 /** 仅设备聚焦可以跨维度继承。一次变更只发出一次 query 通知。 */
-export function setDimension(dimension: Dimension) {
+export function setDimension(dimension: Dimension | "overview") {
   const { analysis } = state
-  if (!Object.hasOwn(dimensions, dimension) || dimension === analysis.dimension) return
+  if (dimension === "overview") {
+    if (analysis.overview) return
+    analysis.overview = true
+    preference("dimension", dimension)
+    return resetAnalysis(allowedDimension("device"))
+  }
+  if (!Object.hasOwn(dimensions, dimension) || (!analysis.overview && dimension === analysis.dimension)) return
   if (dimension === "device" && allowedDimension(dimension) !== "device") return
   let notice = ""
   if (analysis.focus !== null) {
-    if (analysis.dimension === "device") {
+    if (analysis.dimension === "device" && dimension !== "device") {
       updateSource(analysis.focus)
     } else {
       notice = `查看${dimensions[dimension]}时已移除${dimensions[analysis.dimension]}筛选「${focusLabel(analysis)}」。`
     }
   }
+  analysis.overview = false
   preference("dimension", dimension)
   resetAnalysis(dimension, notice)
+}
+
+export const visibleDimensions = computed(() => (Object.keys(dimensions) as Dimension[]).filter(
+  key => allowedDimension(key) === key,
+))
+
+/** 概览的图和排行同步分组。维度页只展开本维度的对比，保留搜索、勾选和位置。 */
+export function groupTrend(groupBy?: Dimension) {
+  const { analysis } = state
+  if (analysis.focus || groupBy === analysis.groupBy || (groupBy && !visibleDimensions.value.includes(groupBy))) return
+  if (analysis.overview) return resetAnalysis(groupBy ?? allowedDimension("device"), "", groupBy)
+  if (groupBy && groupBy !== analysis.dimension) return
+  analysis.groupBy = groupBy
+  queryChanged()
+}
+
+export const maxCompare = 5
+export function compareLabel(label?: string) {
+  if (state.analysis.overview || state.analysis.focus) return
+  const list = state.lists.primary
+  const selected = list.selected ?? []
+  if (label && selected.length >= maxCompare && !selected.includes(label)) return
+  list.selected = !label ? [] : selected.includes(label) ? selected.filter(x => x !== label) : [...selected, label]
+  if (state.analysis.groupBy) queryChanged()
 }
 
 /** 主动聚焦或传 null 清除。保留一级排行的搜索、排序和分页。 */
@@ -381,7 +416,8 @@ export function clearFilters() {
   Object.assign(state.filters, { range, ...presetRange(range), trendBucket: undefined })
   state.runtime.originalRangeSnapshot = null
   preference("range", range)
-  preference("dimension", "device")
+  preference("dimension", "overview")
+  state.analysis.overview = true
   resetAnalysis(allowedDimension("device"))
 }
 
@@ -393,7 +429,7 @@ export function restoreNavigation(snapshot: Navigation) {
   Object.assign(state.analysis, analysis)
   state.lists = lists
   state.runtime.originalRangeSnapshot = originalRangeSnapshot
-  preference("dimension", analysis.dimension)
+  preference("dimension", analysis.overview ? "overview" : analysis.dimension)
   preference("mode", filters.mode)
   if (filters.range !== "custom") preference("range", filters.range)
   queryChanged()
@@ -407,8 +443,8 @@ export function chartScale({ filters, runtime }: typeof state) {
   const auto = Math.max(bucketSize(start, endExclusive), floor)
   const span = endExclusive - start
   // 手选粒度最多展开到一天的分钟数，原有自动粒度和长历史查询不受影响。
-  const options = [MINUTE, 5 * MINUTE, HOUR, DAY].filter(size =>
-    size === auto || (size >= floor && size < span && span <= size * (DAY / MINUTE)))
+  const options = [MINUTE, 5 * MINUTE, HOUR, DAY, WEEK].filter(size =>
+    size === auto || (size >= floor && size < span && span <= size * (DAY / MINUTE) && (size !== WEEK || span >= 2 * WEEK)))
   const manual = filters.trendBucket && options.includes(filters.trendBucket) ? filters.trendBucket : 0
   const bucket = manual || auto
   const offset = -new Date(start).getTimezoneOffset()
@@ -426,6 +462,8 @@ export function setTrendBucket(value: number) {
 export function queryParams(current = state) {
   const { filters, analysis, settings } = current
   const { dimension, focus, secondary } = analysis
+  const groupBy = focus ? undefined : analysis.groupBy
+  const selected = current.lists.primary.selected
   const primary = focus
   const { bucket, utcOffset } = chartScale(current)
   const range = { ...toApiRange(filters), summary: filters.mode === "summary" ? 1 : undefined }
@@ -433,7 +471,8 @@ export function queryParams(current = state) {
   return {
     aggregate: { ...range, dimension },
     trend: {
-      ...range, bucket, utcOffset,
+      ...range, bucket, utcOffset, weekStart: bucket === WEEK ? 1 : undefined,
+      groupBy, labels: groupBy && selected?.length ? JSON.stringify(selected) : undefined,
       ...(focus ? { dimension, label: focus } : {}),
     },
     secondary: !primary ? null : byDevice ? { ...range, host: primary, group: "device" }
@@ -460,13 +499,13 @@ function itemCount({ data, analysis, settings }: typeof state) {
 }
 
 /** 趋势图只依赖时间范围和趋势数据。保留未来与归档缺口的位置，但不画成零流量。 */
-export function computeTrend(current = state, now = Date.now()) {
-  const { data, filters } = current
+export function computeTrend(current = state, now = Date.now(), trend = current.data.trend) {
+  const { filters } = current
   const { bucket: bucketMs, utc } = chartScale(current)
   let upload = 0, download = 0, archivedBytes = 0, samples = 0
   let hasArchived = false, hasInProgress = false
   const plotPoints: PlotPoint[] = []
-  for (const [index, point] of data.trend.entries()) {
+  for (const [index, point] of trend.entries()) {
     upload += point.upload
     download += point.download
     hasArchived ||= Boolean(point.archived)
@@ -475,7 +514,7 @@ export function computeTrend(current = state, now = Date.now()) {
     const total = up + down
     archivedBytes += point.upload + point.download - total
     const future = point.timestamp > now || point.coverage === "future"
-    const endExclusive = Math.min(data.trend[index + 1]?.timestamp ?? filters.endExclusive, point.timestamp + bucketMs)
+    const endExclusive = Math.min(trend[index + 1]?.timestamp ?? filters.endExclusive, point.timestamp + bucketMs)
     const inProgress = !future && now < endExclusive
     const archivedOnly = !future && total === 0 && (Boolean(point.archived) ||
       point.coverage === "expired" || point.coverage === "unobserved")
@@ -488,10 +527,10 @@ export function computeTrend(current = state, now = Date.now()) {
   return {
     total, upload, download, bucketMs, utc, plotPoints, hasArchived, hasInProgress, archivedBytes,
     archivedOnly: hasArchived && samples === 0,
-    noDetails: data.trend.some(p => p.noDetails),
-    inexact: data.trend.some(p => p.inexact),
-    expired: data.trend.some(p => p.coverage === "expired"),
-    partial: data.trend.some(p => p.coverage === "partial" || p.coverage === "unobserved"),
+    noDetails: trend.some(p => p.noDetails),
+    inexact: trend.some(p => p.inexact),
+    expired: trend.some(p => p.coverage === "expired"),
+    partial: trend.some(p => p.coverage === "partial" || p.coverage === "unobserved"),
     unavailable: !samples && !total,
     ...trendStats(plotPoints, "total", bucketMs),
   }
@@ -523,10 +562,15 @@ export const layer = computed(() => state.analysis.secondary !== null ? "details
 /** 交互中的区域暂存本轮结果，其他区域（包括指标）可立即更新。 */
 export function applySnapshot(snapshot: Partial<Snapshot>, immediate = false) {
   const { runtime, data } = state
-  for (const key of Object.keys(snapshot) as Region[]) {
+  for (const key of Object.keys(snapshot) as (keyof Snapshot)[]) {
+    if (key === "groups") continue
     const target = !immediate && runtime.interactiveRegions.has(key) ? runtime.deferred : data
     Object.assign(target, { [key]: snapshot[key] })
     if (target === data) delete runtime.deferred[key]
+    if (key === "trend") {
+      target.groups = snapshot.groups ?? []
+      if (target === data) delete runtime.deferred.groups
+    }
   }
 }
 
@@ -534,6 +578,6 @@ export function setInteractiveRegion(name: Region, active: boolean) {
   const { runtime } = state
   if (active) runtime.interactiveRegions.add(name)
   else if (runtime.interactiveRegions.delete(name) && runtime.deferred[name]) {
-    applySnapshot({ [name]: runtime.deferred[name] })
+    applySnapshot({ [name]: runtime.deferred[name], groups: runtime.deferred.groups })
   }
 }

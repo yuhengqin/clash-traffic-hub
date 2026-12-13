@@ -2,11 +2,11 @@
 import { computed, nextTick, ref, watch, onUnmounted } from "vue"
 import { NDropdown, NPopover } from "naive-ui"
 import {
-  IconArrowLeft, IconArrowNarrowDown, IconChevronRight, IconDevices,
+  IconArrowLeft, IconArrowNarrowDown, IconChartLine, IconChevronRight, IconDevices,
   IconFilter, IconInfoCircle, IconRoute, IconSearch, IconSortAscending, IconSortDescending,
   IconTerminal2, IconWorld, IconX,
 } from "@tabler/icons-vue"
-import { dimensions, getDirectPolicySummary, layer, metrics, setInteractiveRegion, state } from "../core/store.ts"
+import { compareLabel, dimensions, getDirectPolicySummary, groupTrend, layer, maxCompare, metrics, setInteractiveRegion, state } from "../core/store.ts"
 import { refresh } from "../core/dashboard.ts"
 import { useNavigation } from "../core/navigation.ts"
 import { formatBytes, formatPercent } from "../core/utils.ts"
@@ -31,6 +31,18 @@ const copyable = computed(() => layer.value === "ranking" ? ["process", "host"].
 const list = computed(() => layer.value === "ranking" ? state.lists.primary : state.lists.secondary)
 const page = computed(() => layer.value === "details" ? state.lists.detail : list.value)
 const rows = computed(() => layer.value === "ranking" ? data.ranking : data.secondary)
+const canCompare = computed(() => !analysis.overview && layer.value === "ranking")
+const selected = computed(() => state.lists.primary.selected ?? [])
+async function toggleTrend() {
+  const show = !analysis.groupBy
+  groupTrend(show ? analysis.dimension : undefined)
+  if (show) {
+    await nextTick()
+    const plot = document.getElementById("trendPanel")
+    plot?.scrollIntoView({ block: "nearest" })
+    plot?.querySelector("select")?.focus({ preventScroll: true })
+  }
+}
 const total = computed(() => rows.value.reduce((sum, row) => sum + row.total, 0))
 const search = ref<HTMLInputElement>()
 const searchButton = ref<HTMLButtonElement>()
@@ -192,6 +204,9 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
           <p>{{ metrics.countCard.note }}</p>
         </div>
       </NPopover>
+      <button v-if="canCompare" class="plain compare-button" :aria-expanded="!!analysis.groupBy" @click="toggleTrend">
+        <IconChartLine />{{ analysis.groupBy ? '收起趋势' : '对比趋势' }}{{ selected.length ? ' (' + selected.length + ')' : '' }}
+      </button>
       <template v-if="layer !== 'details' && (rows.length || term || searchOpen || pending)">
         <div class="search row">
           <IconSearch aria-hidden="true" />
@@ -211,6 +226,13 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
         </NDropdown>
       </template>
     </div>
+    <div v-if="canCompare && selected.length" class="chosen row">
+      <span class="muted">已选 {{ selected.length }}/{{ maxCompare }}</span>
+      <button v-for="label in selected" :key="label" class="plain" :aria-label="'移除 ' + name(label)" @click="compareLabel(label)">
+        <span>{{ name(label) }}</span><IconX />
+      </button>
+      <button class="link" @click="compareLabel()">清空选择</button>
+    </div>
     <p v-if="analysis.dimension === 'rule' && layer === 'ranking'" class="rule-note muted">
       占比按已识别规则流量计算。未提供规则的流量仍计入顶部指标。
     </p>
@@ -226,11 +248,12 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
     </div>
     <Connections v-else-if="layer === 'details'" :rows="data.details.slice(start, start + pageSize)"
       @pointerover="($event: PointerEvent) => { if ($event.pointerType === 'mouse') lock(true) }" />
-    <table v-else class="traffic-table" :aria-label="title" :class="{ drillable }"
+    <table v-else class="traffic-table" :aria-label="title" :class="{ drillable, comparable: canCompare }"
       @pointerenter="$event.pointerType === 'mouse' && lock(true)" @pointerleave="lock(false)">
       <thead>
         <tr>
-          <th scope="col">{{ itemLabel }}</th>
+          <th scope="col" v-if="canCompare" class="choose">对比</th>
+          <th scope="col" class="item">{{ itemLabel }}</th>
           <th v-for="(label,key) in columns" :key :class="key" scope="col"
             :aria-sort="list.sort === key ? (list.order === 'asc' ? 'ascending' : 'descending') : undefined">
             <button class="plain" :data-sort="key" @click="sortBy(key)">
@@ -242,9 +265,13 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
       </thead>
       <tbody :key="layer + analysis.dimension">
         <tr v-for="row in records" :key="row.label"
-          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel]"
+          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel, canCompare, selected]"
           @click="drillable && enter(row.label)">
-          <th scope="row">
+          <td v-if="canCompare" class="choose" @click.stop>
+            <label><input type="checkbox" :checked="selected.includes(row.label)" :aria-label="'对比 ' + row.labelText"
+              :disabled="selected.length >= maxCompare && !selected.includes(row.label)" @change="compareLabel(row.label)" /></label>
+          </td>
+          <th scope="row" class="item">
             <CopyText :text="row.labelText" :label="itemLabel" :disabled="!copyable || row.label === 'Unknown'">
               <component :is="drillable ? 'button' : 'span'" class="plain name" :data-label="row.label" :title="row.labelText">
                 <component :is="rowIcon" aria-hidden="true" />

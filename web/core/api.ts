@@ -1,4 +1,4 @@
-import type { Usage, Catalog, Detail, Group, Point, Ranking, Settings, SwitchEvent, SwitchReplay, SwitchSettings } from "./models.ts"
+import type { Usage, Catalog, Detail, Group, GroupedTrend, Point, Ranking, Settings, SwitchEvent, SwitchReplay, SwitchSettings } from "./models.ts"
 
 type Params = Record<string, number | string | undefined>
 interface Options {
@@ -94,7 +94,7 @@ export function createApiClient(getDeviceSource: () => string) {
     fetchCatalog: (live = false) => read<Catalog>("catalog", "devices", { live: live ? 1 : undefined }),
     fetchUsage: (period: string) => read<Usage | null>("usage", "traffic/plan", { period }),
     fetchAggregate: (params: Params) => read<Ranking[]>("ranking", "traffic/aggregate", params),
-    fetchTrend: (params: Params) => read<Point[]>("trend", "traffic/trend", params),
+    fetchTrend: (params: Params) => read<Point[] | GroupedTrend>("trend", "traffic/trend", params),
     fetchSecondary: (params: Params) => read<Ranking[]>("secondary", params.group === "device"
       ? "traffic/devices-by-host" : "traffic/substats", params),
     fetchDetails: (params: Params) => read<Detail[]>("details", "traffic/details", params),

@@ -6,6 +6,7 @@ import {
 } from "./store.ts"
 import type { Region, Snapshot, SwitchSettings } from "./models.ts"
 import { formatDateTime } from "./utils.ts"
+import { readTrend } from "./trend.ts"
 
 const { runtime, settings, filters, analysis, autoSwitch } = state
 export const api = createApiClient(() => filters.device)
@@ -78,19 +79,27 @@ async function loadTraffic(changed = false) {
     }
   }
 
-  async function collect<K extends Region>(key: K, request: Promise<Snapshot[K]>) {
+  async function collect<K extends Exclude<Region, "trend">>(key: K, request: Promise<Snapshot[K]>) {
     try {
       const rows = await request
-      if (!Array.isArray(rows) || (key === "trend" && rows.length === 0) ||
+      if (!Array.isArray(rows) ||
           rows.some(row => !row || !Number.isFinite(row.upload) || !Number.isFinite(row.download) ||
-            (key === "trend" ? !("timestamp" in row) || !Number.isFinite(row.timestamp)
-              : !("total" in row) || !Number.isFinite(row.total) ||
-                (key !== "details" && (!("label" in row) || typeof row.label !== "string"))))) {
+            !Number.isFinite(row.total) || (key !== "details" && (!("label" in row) || typeof row.label !== "string")))) {
         throw new Error("流量数据格式有误")
       }
       snapshot[key] = rows
     } catch (error) {
       if (!isAbortError(error)) errors[key] = error instanceof Error ? error : new Error("读取失败")
+    }
+  }
+
+  async function loadTrend() {
+    try {
+      const result = readTrend(await api.fetchTrend(params.trend), !!params.trend.groupBy)
+      snapshot.trend = result.points
+      snapshot.groups = result.series
+    } catch (error) {
+      if (!isAbortError(error)) errors.trend = error instanceof Error ? error : new Error("趋势读取失败")
     }
   }
 
@@ -116,7 +125,7 @@ async function loadTraffic(changed = false) {
   await Promise.all([
     loadUsage(),
     collect("ranking", api.fetchAggregate(params.aggregate)),
-    collect("trend", api.fetchTrend(params.trend)),
+    loadTrend(),
     params.secondary && collect("secondary", api.fetchSecondary(params.secondary)),
     params.details && collect("details", api.fetchDetails(params.details)),
   ])

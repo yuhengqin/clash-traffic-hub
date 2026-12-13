@@ -5,8 +5,11 @@ export type Range = Preset | "custom"
 export type Series = "total" | "upload" | "download"
 export interface Bounds { start: number; endExclusive: number }
 export interface Filters extends Bounds { device: string; range: Range; mode: Mode; trendBucket?: number }
-export interface Analysis { dimension: Dimension; focus: string | null; secondary: string | null }
-export interface ListState { expanded?: boolean; search: string; sort: Series; order: "asc" | "desc"; page: number }
+export interface Analysis {
+  dimension: Dimension; focus: string | null; secondary: string | null
+  overview: boolean; groupBy?: Dimension
+}
+export interface ListState { expanded?: boolean; search: string; sort: Series; order: "asc" | "desc"; page: number; selected?: string[] }
 export interface Lists { primary: ListState; secondary: ListState; detail: { page: number } }
 export type OriginalRange = Pick<Filters, "range" | "start" | "endExclusive" | "trendBucket"> | null
 export interface Navigation {
@@ -85,13 +88,16 @@ export interface Detail extends Traffic {
   outbound: string
   chains: string[] | null
 }
+export interface TrendGroup { label: string; points: Point[]; other?: boolean }
+export interface GroupedTrend { points: Point[]; series: TrendGroup[] }
 export interface Snapshot {
   trend: Point[]
+  groups: TrendGroup[]
   ranking: Ranking[]
   secondary: Ranking[]
   details: Detail[]
 }
-export type Region = keyof Snapshot
+export type Region = Exclude<keyof Snapshot, "groups">
 export interface Target { groupName: string; targetProxy: string; enabled: boolean }
 export interface SwitchReplay {
   start: number; end: number; observedMinutes: number; expiredMinutes: number

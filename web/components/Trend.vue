@@ -58,6 +58,15 @@ const cursor = ref(0), startX = ref(0), width = ref(0), divisions = ref(3)
 const future = computed(() => !!data.trend.length && !timeline.value.length)
 const zoomable = computed(() => filters.endExclusive - filters.start > 60000)
 const marker = shallowRef<{ left: number; top: number }>()
+// 分组峰值还要显示对象名。只在接近图表边缘时移动文字，圆点仍标在真实峰值处。
+const peakStyle = computed(() => {
+  if (!marker.value) return
+  const half = Math.min(grouped.value ? 174 : 118, width.value / 2)
+  return {
+    left: Math.max(half, Math.min(marker.value.left, width.value - half)) + "px",
+    top: marker.value.top + "px", maxWidth: 2 * half + "px",
+  }
+})
 const pinned = ref(false)
 const peakLabel = computed(() => {
   const point = peak.value
@@ -429,7 +438,7 @@ onBeforeUnmount(() => {
               <span class="peak-dot" :style="{ left: marker.left + 'px', top: marker.top + 'px' }"></span>
               <button class="peak plain" :disabled="!zoomable" :title="'查看' + peakName + series[measure] + '峰值时段排行'"
                 :aria-label="'查看' + peakName + series[measure] + '峰值时段 ' + bucketLabel(peak, metrics.utc)"
-                :style="{ left: Math.max(118, Math.min(marker.left, width - 118)) + 'px', top: marker.top + 'px' }"
+                :style="peakStyle"
                 @pointerdown.stop @pointermove.stop @click.stop="zoom(peak)" @keydown.stop>
                 <span v-if="grouped" class="group-name">{{ peakName }}</span>
                 <span class="peak-text">{{ peakLabel }}　{{ formatBytes(peak[measure]) }}</span>
@@ -440,7 +449,7 @@ onBeforeUnmount(() => {
               <div class="cursor" :style="{ left: cursor + 'px' }"></div>
               <div class="band" v-if="anchor >= 0" :style="{ left: Math.min(cursor, startX) - slotWidth / 2 + 'px', width: Math.abs(cursor - startX) + slotWidth + 'px' }"></div>
               <div role="tooltip" id="trendTooltip" aria-live="polite" :style="{ left: tipLeft + 'px', width: tipWidth + 'px' }"
-                :class="{ scrollable: grouped && pinned && visible.length > 7 }" @pointerdown.stop @pointermove.stop>
+                :class="{ scrollable: grouped && pinned }" @pointerdown.stop @pointermove.stop>
                 <time>{{ bucketLabel(selected, metrics.utc) }}</time>
                 <template v-if="grouped">
                   <div class="row spread">
@@ -522,7 +531,6 @@ onBeforeUnmount(() => {
 .group-measure .plain { font-weight: 520; color: var(--muted); }
 .group-measure [aria-pressed="true"] { font-weight: 630; background: var(--tint); color: var(--accent); }
 .group-bar { flex-direction: column-reverse; background: transparent; }
-.grouped .peak { max-width: 236px; }
 .group-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .swatch { flex: none; width: 12px; height: 4px; border-radius: 2px; }
 .group-legend { flex-wrap: wrap; max-width: 100%; }
@@ -552,5 +560,8 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 379px) {
   .selectable h2 { display: none; }
+  .grouped .trend-options { gap: 2px; }
+  .trend-options :deep(.trend-grain select) { padding-inline: 2px 14px; }
+  .trend-options :deep(.trend-grain svg) { right: 0; }
 }
 </style>

@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import { computed } from "vue"
-import { IconArrowDownLeft, IconArrowUpRight } from "@tabler/icons-vue"
+import { computed, ref, watch } from "vue"
+import { NPopover } from "naive-ui"
+import { IconArrowDownLeft, IconArrowUpRight, IconChevronDown, IconInfoCircle } from "@tabler/icons-vue"
 import {
   state, metrics, expandToFullUTCDays, setFocus, setMode, zoomToWindow, canUseLocalControls, openSettings,
+  computeTrend, dimensions, groupTrend, visibleDimensions,
 } from "../core/store.ts"
+import type { Dimension } from "../core/models.ts"
+import { primaryName } from "../core/labels.ts"
+import { usePanel } from "../core/panel.ts"
+import { plottable } from "../core/trend.ts"
 import { changeWithUndo } from "../core/navigation.ts"
 import { formatBytes, formatPercent } from "../core/utils.ts"
 import Plan from "./Plan.vue"
@@ -23,8 +29,44 @@ const sampling = computed(() => {
   }
 })
 const waiting = computed(() => runtime.samplingStatus === "waiting" || runtime.samplingStatus === "baseline")
-const showGaps = computed(() => metrics.value.partial && !(runtime.usage?.coverage === "partial" &&
-  runtime.usage.start === filters.start && runtime.usage.end === filters.endExclusive && !analysis.focus && filters.device === "all"))
+const gapInfo = ref(false)
+watch(() => runtime.revision, () => { gapInfo.value = false })
+const { panel, open, close } = usePanel()
+function closeInfo() {
+  gapInfo.value = false
+  document.getElementById("gapButton")?.focus({ preventScroll: true })
+}
+function openMeter() {
+  closeInfo()
+  open(() => import("../features/Meter.vue"))
+}
+const observedWindow = computed(() => {
+  const past = metrics.value.plotPoints.filter(p => !p.future)
+  const shown = past.filter(plottable)
+  const first = shown[0], last = shown.at(-1)
+  if (!first || !last || (first === past[0] && last === past.at(-1))) return null
+  return { start: first.timestamp, endExclusive: last.endExclusive }
+})
+function zoomObserved() {
+  closeInfo()
+  const range = observedWindow.value
+  if (range) zoomToWindow(range.start, range.endExclusive)
+}
+const group = computed(() => analysis.focus ? undefined : analysis.groupBy)
+const groupTitle = computed(() => {
+  if (!group.value) return
+  const name = dimensions[group.value]
+  if (state.lists.primary.selected?.length) return "已选" + name
+  return name + "对比" + (data.groups.some(item => item.other) ? " · 前 5 项及其他" : "")
+})
+const series = computed(() => {
+  if (!group.value) return
+  const now = Date.now()
+  return data.groups.map(g => ({
+    ...g, name: g.other ? "其他" : primaryName(g.label),
+    points: computeTrend(state, now, g.points).plotPoints,
+  }))
+})
 const detailArchive = computed(() => filters.mode === "detail" && metrics.value.noDetails)
 const unavailable = computed(() => metrics.value.unavailable)
 const count = computed(() => {
@@ -48,10 +90,27 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
     <span>{{ sampling }}</span>
     <button v-if="!waiting" class="link" @click="openSettings(!settings.mihomo?.url)">{{ settings.mihomo?.url ? "检查设置" : "连接 Mihomo" }}</button>
   </div>
-  <Plan v-if="runtime.cycles" />
+  <Plan v-if="runtime.cycles && analysis.overview" />
   <section class="kpis" aria-label="流量概览" :aria-busy="runtime.pending.size > 0">
     <div v-for="kpi in kpis" :key="kpi.key" :class="kpi.key">
-      <span v-if="kpi.key === 'total'">总流量</span>
+      <span v-if="kpi.key === 'total'">总流量
+        <NPopover v-if="metrics.partial && !unavailable" trigger="click" placement="bottom-start" v-model:show="gapInfo"
+          :to="false" :show-arrow="false">
+          <template #trigger>
+            <button id="gapButton" class="plain gap-info" :aria-expanded="gapInfo" @keydown.esc="closeInfo">
+              采样不完整<IconInfoCircle />
+            </button>
+          </template>
+          <div class="policy-body" @keydown.esc="closeInfo">
+            <p>部分时段缺少采样，实际流量可能更高。设备当前在线也可能缺少历史记录。</p>
+            <p>图中灰色表示没有可绘制的数据，斜纹表示统计不完整。</p>
+            <div class="row spread">
+              <button v-if="observedWindow" class="link" @click="zoomObserved">查看有数据的时段</button>
+              <button class="link" aria-haspopup="dialog" @click="openMeter">查看流量对账</button>
+            </div>
+          </div>
+        </NPopover>
+      </span>
       <span v-if="kpi.key === 'upload'"><IconArrowUpRight />上传</span>
       <span v-if="kpi.key === 'download'"><IconArrowDownLeft />下载</span>
       <div class="row">
@@ -65,13 +124,12 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
       <strong id="countValue" class="value" :key="count" :class="{ placeholder: runtime.pending.has(analysis.focus ? 'secondary' : 'ranking') }">{{ count.split(" / ")[0] }} <small v-if="count.includes(' / ')">/ {{ count.split(" / ")[1] }} 台</small></strong>
     </div>
   </section>
-  <div v-if="metrics.inexact || metrics.expired || metrics.archivedBytes || detailArchive || showGaps" class="notice warning" role="status">
+  <div v-if="metrics.inexact || metrics.expired || metrics.archivedBytes || detailArchive" class="notice warning" role="status">
     <span>
       <template v-if="metrics.expired">有时段已超出保留期。</template>
       <template v-if="metrics.inexact">边界处的历史汇总无法精确拆分，已排除对应时段。</template>
       <template v-if="metrics.archivedBytes">{{ formatBytes(metrics.archivedBytes) }} 已计入合计，无法按图表刻度拆分。</template>
       <template v-if="detailArchive">部分连接明细已过期，仍可查看排行和关联分布。</template>
-      <template v-if="showGaps && !metrics.expired">{{ unavailable ? '所选时段暂无可用采样。' : '仅统计已采样时段。' }}</template>
     </span>
     <button v-if="metrics.inexact" class="link" @click="zoomToWindow(fullDays.start, fullDays.endExclusive)">按完整 UTC 日查看</button>
     <button v-if="detailArchive" class="link" @click="setMode('summary')">切换到汇总</button>
@@ -80,5 +138,16 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
     所选时段没有当前聚焦项的记录。
     <button class="link" @click="changeWithUndo(() => setFocus(null), '已清除聚焦，恢复当前排行。')">清除聚焦</button>
   </div>
-  <Trend :dark />
+  <Trend v-if="analysis.overview || analysis.focus || group" :dark :groups="series" :group-title="groupTitle">
+    <template v-if="analysis.overview && !analysis.focus" #group>
+      <label class="trend-grain row">
+        <select aria-label="趋势分组" :value="group || ''"
+          @change="groupTrend((($event.target as HTMLSelectElement).value || undefined) as Dimension | undefined)">
+          <option value="">合计</option>
+          <option v-for="key in visibleDimensions" :key :value="key">按{{ dimensions[key] }}</option>
+        </select><IconChevronDown aria-hidden="true" />
+      </label>
+    </template>
+  </Trend>
+  <component :is="panel" v-if="panel" @close="close" />
 </template>

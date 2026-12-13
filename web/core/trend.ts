@@ -1,8 +1,21 @@
-import type { Bounds, PlotPoint, Series } from "./models.ts"
+import type { Bounds, GroupedTrend, PlotPoint, Point, Series } from "./models.ts"
 import { formatDateTime, formatShortTime } from "./utils.ts"
 
-export const intervals: Record<number, string> = { 60000: "1 分钟", 300000: "5 分钟", 3600000: "1 小时", 86400000: "1 天" }
+export const intervals: Record<number, string> = { 60000: "1 分钟", 300000: "5 分钟", 3600000: "1 小时", 86400000: "1 天", 604800000: "1 周" }
 export const plottable = (point?: PlotPoint) => !!point && !point.future && !point.archivedOnly
+
+/** 总量和各组必须来自同一响应、同一组刻度。缺失的组不能当作零。 */
+export function readTrend(result: Point[] | GroupedTrend, grouped: boolean): GroupedTrend {
+  const valid = (points: Point[]) => Array.isArray(points) && points.length && points.every(p =>
+    p && Number.isFinite(p.timestamp) && Number.isFinite(p.upload) && Number.isFinite(p.download))
+  if (Array.isArray(result)) {
+    if (!grouped && valid(result)) return { points: result, series: [] }
+  } else if (grouped && result && valid(result.points) && Array.isArray(result.series) &&
+    result.series.every(g => g && typeof g.label === "string" && (g.label || g.other === true) &&
+      valid(g.points) && g.points.length === result.points.length &&
+      g.points.every((p, i) => p.timestamp === result.points[i].timestamp))) return result
+  throw new Error("趋势数据格式有误")
+}
 
 /** 峰值保留已记录的流量，均值只在所有已结束的完整时段均可比较时提供。 */
 export function trendStats(points: PlotPoint[], key: Series, bucket: number) {
@@ -24,9 +37,13 @@ export function trendStats(points: PlotPoint[], key: Series, bucket: number) {
 export function bucketLabel({ timestamp, endExclusive }: Pick<PlotPoint, "timestamp" | "endExclusive">, utc: boolean) {
   const date = (t: number) => utc ? new Date(t).toISOString().slice(0, 16).replace("T", " ") : formatDateTime(t)
   const from = date(timestamp), to = date(endExclusive)
-  const singleDay = from.endsWith("00:00") && to.endsWith("00:00") && endExclusive - timestamp === 86400000
+  if (from.endsWith("00:00") && to.endsWith("00:00")) {
+    const last = date(endExclusive - 1).slice(0, 10)
+    const first = from.slice(0, 10)
+    return (first === last ? first : first + " 至 " + last) + (utc ? " UTC" : "")
+  }
   const end = from.slice(0, 10) === to.slice(0, 10) ? to.slice(11) : to
-  return (singleDay ? from.slice(0, 10) : from + "–" + end) + (utc ? " UTC" : "")
+  return from + "–" + end + (utc ? " UTC" : "")
 }
 
 /** 标签优先落在整点、半点或自然日，刻度密度与实际统计粒度分开。 */

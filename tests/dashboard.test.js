@@ -5,9 +5,9 @@ import {
   state, applyDeviceCatalog, applySnapshot, bucketSize, canUseLocalControls, clearFilters,
   computeDerivedMetrics, expandToFullUTCDays, inputRange, layer, presetRange, queryParams, restoreOriginalRange,
   setDevice, setDimension, setFocus, setInteractiveRegion, setMode, setRange, setSecondary, shouldRequestLive,
-  zoomToWindow, chartScale, setTrendBucket,
+  zoomToWindow, chartScale, setTrendBucket, compareLabel, groupTrend, visibleDimensions,
 } from "../web/core/store.ts"
-import { around, plottable, verticalScale, trendStats, tickInterval, bucketLabel } from "../web/core/trend.ts"
+import { around, plottable, verticalScale, trendStats, tickInterval, bucketLabel, readTrend } from "../web/core/trend.ts"
 import { controllerAddress, formatPercent, bytesToMegabytes, megabytesToBytes, secondsToMinutes } from "../web/core/utils.ts"
 import { createApiClient, UnconfirmedWrite } from "../web/core/api.ts"
 
@@ -147,7 +147,7 @@ test("趋势聚焦按所选方向统计，进行中时段不参与峰值和均�
   const points = [[80, 0], [5, 150], [500, 300]].map(([upload, download], i) =>
     ({ timestamp: start + i * 5 * minute, upload, download, coverage: "observed" }))
   const { plotPoints, peakPoint, averageBytesPerBucket } = computeDerivedMetrics({
-    ...state, filters: { start, endExclusive: start + day }, data: { ...state.data, trend: points },
+    ...state, filters: { start, endExclusive: start + day, trendBucket: 5 * minute }, data: { ...state.data, trend: points },
   }, start + 11 * minute)
   assert.equal(peakPoint, plotPoints[1])
   assert.equal(averageBytesPerBucket, 117.5)
@@ -164,13 +164,13 @@ test("趋势聚焦按所选方向统计，进行中时段不参与峰值和均�
 test("手选粒度受归档和跨度限制，缩放恢复时保留原设置", t => {
   setup(t)
   setRange("today", undefined, now)
-  assert.equal(chartScale(state).bucket, 5 * minute)
-  setTrendBucket(hour)
-  assert.equal(queryParams().trend.bucket, hour)
+  assert.equal(chartScale(state).bucket, hour)
+  setTrendBucket(5 * minute)
+  assert.equal(queryParams().trend.bucket, 5 * minute)
   zoomToWindow(now - hour, now)
   assert.equal(queryParams().trend.bucket, minute)
   restoreOriginalRange()
-  assert.equal(queryParams().trend.bucket, hour)
+  assert.equal(queryParams().trend.bucket, 5 * minute)
   setTrendBucket(minute)
   assert.equal(queryParams().trend.bucket, minute)
   applyDeviceCatalog({ ...catalog, minuteStart: now - minute, hourStart: now - day }, now)
@@ -178,7 +178,7 @@ test("手选粒度受归档和跨度限制，缩放恢复时保留原设置", t 
   assert.ok(!chartScale(state).options.includes(minute))
   setRange("30d", undefined, now)
   assert.equal(queryParams().trend.bucket, day)
-  assert.deepEqual(chartScale(state).options, [day])
+  assert.deepEqual(chartScale(state).options, [day, 7 * day])
 })
 
 test("放大峰值时不超出原始区间，日桶保留实际边界", () => {
@@ -312,4 +312,88 @@ test("从连接明细切换到归档范围时返回关联分布并保留应用",
   assert.equal(layer.value, "secondary")
   assert.equal(queryParams().secondary.label, "Browser")
   assert.equal(queryParams().details, null)
+})
+
+test("日历范围自动分档，周按周一对齐，日归档采用 UTC，逐次放大可恢复", t => {
+  setup(t)
+  for (const [span, bucket] of [[hour, minute], [6 * hour, 5 * minute], [6 * hour + minute, hour],
+    [day, hour], [3 * day, hour], [4 * day, day], [7 * day, day], [30 * day, day], [55 * day, day], [56 * day, 7 * day]]) {
+    assert.equal(bucketSize(now - span, now), bucket)
+  }
+  setRange("7d", undefined, now)
+  assert.equal(queryParams().trend.bucket, day)
+  assert.equal(queryParams().trend.weekStart, undefined)
+  setRange("summaryMax", undefined, now)
+  applyDeviceCatalog({ ...catalog, hourStart: now - 31 * day, minuteStart: now - 7 * day }, now)
+  const q = queryParams().trend
+  assert.equal(q.bucket, 7 * day)
+  assert.equal(q.weekStart, 1)
+  assert.equal(q.utcOffset, 0)
+  assert.equal(bucketLabel({ timestamp: Date.UTC(2026, 11, 7), endExclusive: Date.UTC(2026, 11, 14) }, true), "2026-12-07 至 2026-12-13 UTC")
+  zoomToWindow(now - 7 * day, now)
+  assert.equal(queryParams().trend.bucket, day)
+  zoomToWindow(now - day, now)
+  assert.equal(queryParams().trend.bucket, hour)
+  zoomToWindow(now - hour, now)
+  assert.equal(queryParams().trend.bucket, minute)
+  restoreOriginalRange()
+  assert.deepEqual(queryParams().trend, q)
+})
+
+test("概览与维度排行独立，最多五项对比，聚焦和切换时不串用分组", t => {
+  setup(t)
+  assert.equal(state.analysis.overview, true)
+  groupTrend("host")
+  assert.equal(queryParams().aggregate.dimension, "host")
+  assert.equal(queryParams().trend.groupBy, "host")
+  setDimension("host")
+  assert.equal(state.analysis.overview, false)
+  assert.equal(queryParams().trend.groupBy, undefined)
+  const items = ["a,b", "d", "e", "f", "g"]
+  for (const label of [...items, "h"]) compareLabel(label)
+  assert.equal(queryParams().trend.labels, undefined)
+  groupTrend("host")
+  assert.deepEqual(JSON.parse(queryParams().trend.labels), items)
+  setFocus("d")
+  assert.equal(queryParams().trend.groupBy, undefined)
+  assert.equal(queryParams().trend.label, "d")
+  assert.equal(queryParams().trend.labels, undefined)
+  setFocus(null)
+  compareLabel("a,b")
+  assert.deepEqual(JSON.parse(queryParams().trend.labels), items.slice(1))
+  compareLabel()
+  assert.equal(queryParams().trend.labels, undefined)
+  assert.equal(queryParams().trend.groupBy, "host")
+  setDimension("device")
+  setFocus("mac")
+  setDimension("process")
+  assert.equal(state.filters.device, "mac")
+  assert.ok(!visibleDimensions.value.includes("device"))
+  setDimension("overview")
+  groupTrend("device")
+  assert.equal(queryParams().trend.groupBy, undefined)
+  setDevice("all")
+  assert.equal(state.analysis.dimension, "device")
+})
+
+test("分组数据与总量逐点校验、同步延迟和恢复，普通趋势清空分组", t => {
+  setup(t)
+  const points = [{ timestamp: now, upload: 1, download: 10 }]
+  const group = { label: "mac", points }
+  const result = { points, series: [group] }
+  assert.deepEqual(readTrend(result, true), result)
+  assert.deepEqual(readTrend(points, false), { points, series: [] })
+  for (const invalid of [points, {}, { points, series: [{ ...group, points: [] }] },
+    { points, series: [{ ...group, points: [{ ...points[0], timestamp: now - minute }] }] }]) {
+    assert.throws(() => readTrend(invalid, true), /格式/)
+  }
+  applySnapshot({ trend: [] }, true)
+  setInteractiveRegion("trend", true)
+  applySnapshot({ trend: points, groups: [group] })
+  assert.deepEqual(state.data.groups, [])
+  setInteractiveRegion("trend", false)
+  assert.deepEqual(state.data.groups, [group])
+  assert.deepEqual(state.data.trend, points)
+  applySnapshot({ trend: [] }, true)
+  assert.deepEqual(state.data.groups, [])
 })

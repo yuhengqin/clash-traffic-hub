@@ -3,13 +3,12 @@ import { computed, onUnmounted, ref, watch, watchEffect } from "vue"
 import {
   NConfigProvider, buttonDark, checkboxDark, commonDark, dropdownDark, popoverDark, zhCN,
 } from "naive-ui"
-import { IconActivity, IconAdjustmentsHorizontal, IconApps, IconDevices, IconFilter, IconRoute, IconWallet, IconWorld, IconX } from "@tabler/icons-vue"
-import { analysisDevice, canUseLocalControls, deviceMissing, dimensions, isMultiDeviceMode, setDimension, state } from "./core/store.ts"
+import { IconActivity, IconAdjustmentsHorizontal, IconApps, IconDevices, IconFilter, IconLayoutDashboard, IconRoute, IconWallet, IconWorld, IconX } from "@tabler/icons-vue"
+import { analysisDevice, canUseLocalControls, deviceMissing, dimensions, setDimension, state, visibleDimensions } from "./core/store.ts"
 import { createApiClient } from "./core/api.ts"
 import { message, refresh, status, useDashboard } from "./core/dashboard.ts"
 import { changeWithUndo, undoChange, undoView } from "./core/navigation.ts"
 import { vSelection } from "./core/selection.ts"
-import type { Dimension } from "./core/models.ts"
 import TopBar from "./components/TopBar.vue"
 import Filters from "./components/Filters.vue"
 import Overview from "./components/Overview.vue"
@@ -37,9 +36,6 @@ watch([() => analysisDevice(), () => Math.floor(runtime.lastUpdated / 60000), ()
     } catch { /* 角标不阻塞排行，窗口内独立读取并提示失败。 */ }
   })
 const icons = { device: IconDevices, process: IconApps, host: IconWorld, outbound: IconRoute, rule: IconFilter }
-const visibleDimensions = computed(() => (Object.keys(dimensions) as Dimension[]).filter(
-  key => key !== "device" || (isMultiDeviceMode() && filters.device === "all"),
-))
 const system = matchMedia("(prefers-color-scheme: dark)")
 const dark = ref(document.documentElement.dataset.theme === "dark")
 const themeKey = "traffic-monitor:theme"
@@ -75,11 +71,14 @@ useDashboard()
 <template>
   <NConfigProvider :locale="zhCN" :theme="dark ? darkTheme : null" :theme-overrides="themeOverrides">
     <TopBar :dark @toggle-theme="toggleTheme" />
-    <main class="container workspace">
-      <nav aria-label="分析维度" class="dimensions" v-selection="analysis.dimension + visibleDimensions.length" :inert="!runtime.ready">
+    <main class="container workspace" :class="{ breakdown: !analysis.overview }">
+      <nav aria-label="分析维度" class="dimensions" v-selection="(analysis.overview ? 'overview' : analysis.dimension) + visibleDimensions.length" :inert="!runtime.ready">
+        <button data-dimension="overview" :aria-pressed="analysis.overview" @click="changeWithUndo(() => setDimension('overview'))">
+          <IconLayoutDashboard aria-hidden="true" />概览
+        </button>
         <h2>分析维度</h2>
         <button v-for="key in visibleDimensions" :key :data-dimension="key"
-          :aria-pressed="analysis.dimension === key" @click="changeWithUndo(() => setDimension(key))">
+          :aria-pressed="!analysis.overview && analysis.dimension === key" @click="changeWithUndo(() => setDimension(key))">
           <component :is="icons[key]" aria-hidden="true" />{{ dimensions[key] }}
         </button>
         <div class="workspace-tools">

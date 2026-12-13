@@ -1,7 +1,7 @@
 /* 高频选择可中途反向。光标、框选、窗口调整直接跟随输入，不套用过渡。 */
 @media (prefers-reduced-motion: no-preference) {
   .plain, .link, .dimensions button, .source, .traffic-table tbody tr, .legend button::before,
-  dialog input, dialog select, .status-dot {
+  dialog input, dialog select {
     transition-property: background-color, border-color, color, opacity, scale;
     transition-duration: var(--quick);
     transition-timing-function: var(--settle);
@@ -11,7 +11,7 @@
     transition-duration: var(--press);
   }
   .dimensions button:active { background: var(--tint); }
-  .moving[data-highlight]::before, .segmented::before, .online .tabler-icon-chevron-down, .traffic-table thead svg, .track i {
+  .moving[data-highlight]::before, .segmented::before, .source .tabler-icon-chevron-down, .traffic-table thead svg, .track i {
     transition: transform var(--move) var(--settle);
   }
   .n-button, .n-button__border, .n-button__state-border, .n-checkbox .n-checkbox-box,
