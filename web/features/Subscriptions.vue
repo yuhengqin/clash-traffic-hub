@@ -162,7 +162,7 @@ async function save() {
       : err instanceof Error ? err.message : "未能保存套餐，请重试。"
   } finally { saving.value = false }
 }
-watch([page, current, editable], () => {
+watch([page, current, editable], (_, [previous]) => {
   if (editing.value) {
     if (!editable.value || page.value.editor !== editor.value || !baseline.value) {
       page.value.name = "plans"
@@ -173,6 +173,11 @@ watch([page, current, editable], () => {
     }
   }
   if (page.value.name !== "plans") return
+  // 上周期也能继续编辑草稿。保存后回本周期展示结果，取消时仍回原列表。
+  if (!current.value && previous?.name === "editor" && notice.value) {
+    current.value = true
+    return
+  }
   if (!current.value) notice.value = ""
   usage.value = undefined
   load()
