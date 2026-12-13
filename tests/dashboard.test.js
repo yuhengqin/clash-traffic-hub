@@ -5,9 +5,9 @@ import {
   state, applyDeviceCatalog, applySnapshot, bucketSize, canUseLocalControls, clearFilters,
   computeDerivedMetrics, expandToFullUTCDays, inputRange, layer, presetRange, queryParams, restoreOriginalRange,
   setDevice, setDimension, setFocus, setInteractiveRegion, setMode, setRange, setSecondary, shouldRequestLive,
-  zoomToWindow,
+  zoomToWindow, chartScale, setTrendBucket,
 } from "../web/core/store.ts"
-import { around, plottable, verticalScale } from "../web/core/trend.ts"
+import { around, plottable, verticalScale, trendStats, tickInterval, bucketLabel } from "../web/core/trend.ts"
 import { controllerAddress, formatPercent, bytesToMegabytes, megabytesToBytes, secondsToMinutes } from "../web/core/utils.ts"
 import { createApiClient, UnconfirmedWrite } from "../web/core/api.ts"
 
@@ -135,11 +135,50 @@ test("未来、历史缺口和零流量分别处理，整日余量只计入合�
   assert.deepEqual(m.plotPoints.map(plottable), [true, false, true, false])
   assert.deepEqual(expandToFullUTCDays(start + minute, start + day), { start, endExclusive: start + day })
   const normal = computeDerivedMetrics({
-    ...current, data: { ...current.data, trend: current.data.trend.slice(1).map(p => ({ ...p, archived: false })) },
+    ...current, data: { ...current.data, trend: current.data.trend.slice(1).map(p => ({ ...p, archived: false, coverage: "observed" })) },
   }, start + 2 * minute)
-  assert.equal(normal.averageBytesPerBucket, 5)
+  assert.equal(normal.averageBytesPerBucket, 0)
   assert.equal(normal.focusShare, null)
   assert.equal(formatPercent(0, 0), "—")
+})
+
+test("趋势聚焦按所选方向统计，进行中时段不参与峰值和均值", () => {
+  const start = new Date(2026, 1, 6, 9, 10).getTime()
+  const points = [[80, 0], [5, 150], [500, 300]].map(([upload, download], i) =>
+    ({ timestamp: start + i * 5 * minute, upload, download, coverage: "observed" }))
+  const { plotPoints, peakPoint, averageBytesPerBucket } = computeDerivedMetrics({
+    ...state, filters: { start, endExclusive: start + day }, data: { ...state.data, trend: points },
+  }, start + 11 * minute)
+  assert.equal(peakPoint, plotPoints[1])
+  assert.equal(averageBytesPerBucket, 117.5)
+  assert.equal(trendStats(plotPoints, "upload", 5 * minute).peakPoint, plotPoints[0])
+  assert.equal(trendStats(plotPoints, "upload", 5 * minute).averageBytesPerBucket, 42.5)
+  assert.equal(trendStats(plotPoints, "download", 5 * minute).peakPoint, plotPoints[1])
+  assert.equal(trendStats([plotPoints[2]], "total", 5 * minute).peakPoint, null)
+  assert.equal(bucketLabel(plotPoints[0], false), "2026-02-06 09:10–09:15")
+  assert.equal(bucketLabel({timestamp: Date.UTC(2026, 1, 6), endExclusive: Date.UTC(2026, 1, 7)}, true), "2026-02-06 UTC")
+  assert.equal(tickInterval(114, 5 * minute, 1020), hour)
+  assert.equal(tickInterval(60, minute, 940), 5 * minute)
+})
+
+test("手选粒度受归档和跨度限制，缩放恢复时保留原设置", t => {
+  setup(t)
+  setRange("today", undefined, now)
+  assert.equal(chartScale(state).bucket, 5 * minute)
+  setTrendBucket(hour)
+  assert.equal(queryParams().trend.bucket, hour)
+  zoomToWindow(now - hour, now)
+  assert.equal(queryParams().trend.bucket, minute)
+  restoreOriginalRange()
+  assert.equal(queryParams().trend.bucket, hour)
+  setTrendBucket(minute)
+  assert.equal(queryParams().trend.bucket, minute)
+  applyDeviceCatalog({ ...catalog, minuteStart: now - minute, hourStart: now - day }, now)
+  assert.equal(queryParams().trend.bucket, hour)
+  assert.ok(!chartScale(state).options.includes(minute))
+  setRange("30d", undefined, now)
+  assert.equal(queryParams().trend.bucket, day)
+  assert.deepEqual(chartScale(state).options, [day])
 })
 
 test("放大峰值时不超出原始区间，日桶保留实际边界", () => {

@@ -1,5 +1,6 @@
 import { computed, reactive, shallowReactive } from "vue"
 import { formatPercent } from "./utils.ts"
+import { trendStats } from "./trend.ts"
 import type {
   Analysis, Bounds, Catalog, Cycles, Usage, Dimension, Device, Filters, Lists, ListState, Mode, Navigation,
   OriginalRange, PlotPoint, Preset, Range, Region, Settings, Snapshot,
@@ -106,7 +107,7 @@ function freshLists(): Lists {
 
 // 流量列表整批替换，避免为每条明细创建响应式代理。
 export const state = reactive({
-  filters: { device: "all", range: initialRange, ...presetRange(initialRange), mode: initialMode } as Filters,
+  filters: { device: "all", range: initialRange, ...presetRange(initialRange), mode: initialMode, trendBucket: undefined } as Filters,
   analysis: {
     dimension: Object.hasOwn(dimensions, savedDimension) ? savedDimension : "device",
     focus: null, secondary: null,
@@ -156,7 +157,7 @@ export function setRange(range: Range, bounds?: Bounds, now = Date.now()) {
     : presetRange(range, now, summaryMaxDays())
   if (range === state.filters.range && interval.start === state.filters.start &&
       interval.endExclusive === state.filters.endExclusive && !state.runtime.originalRangeSnapshot) return
-  Object.assign(state.filters, { range, ...interval })
+  Object.assign(state.filters, { range, ...interval, trendBucket: undefined })
   state.runtime.originalRangeSnapshot = null
   if (range !== "custom") preference("range", range)
   queryChanged()
@@ -175,9 +176,9 @@ export function zoomToWindow(start: number, endExclusive: number) {
   const previous = state.filters
   if (start === previous.start && endExclusive === previous.endExclusive) return
   state.runtime.originalRangeSnapshot ??= {
-    range: previous.range, start: previous.start, endExclusive: previous.endExclusive,
+    range: previous.range, start: previous.start, endExclusive: previous.endExclusive, trendBucket: previous.trendBucket,
   }
-  Object.assign(state.filters, { range: "custom", ...interval })
+  Object.assign(state.filters, { range: "custom", ...interval, trendBucket: undefined })
   queryChanged()
 }
 
@@ -274,6 +275,7 @@ export function applyDeviceCatalog(catalog: Catalog, now = Date.now()) {
   if (!catalog.cycles) state.runtime.usage = null
   if (!initial && hadPlan !== !!catalog.cycles) {
     state.filters.range = catalog.cycles ? "current" : "today"
+    state.filters.trendBucket = undefined
     state.runtime.originalRangeSnapshot = null
     refreshRange(now)
   }
@@ -371,7 +373,7 @@ export function setFocus(label: string | null) {
 export function clearFilters() {
   updateSource(isMultiDeviceMode() ? "all" : state.runtime.localDeviceId)
   const range = state.runtime.cycles ? "current" : "today"
-  Object.assign(state.filters, { range, ...presetRange(range) })
+  Object.assign(state.filters, { range, ...presetRange(range), trendBucket: undefined })
   state.runtime.originalRangeSnapshot = null
   preference("range", range)
   preference("dimension", "device")
@@ -393,12 +395,26 @@ export function restoreNavigation(snapshot: Navigation) {
 }
 
 /** 跨入日归档后使用 UTC 日界线，避免把完整日桶强行拆成本地的两个日期。 */
-function chartScale({ filters, runtime }: typeof state) {
+export function chartScale({ filters, runtime }: typeof state) {
   const { start, endExclusive } = filters
   const utc = start < runtime.hourStart
-  const bucket = Math.max(bucketSize(start, endExclusive), utc ? DAY : start < runtime.minuteStart ? HOUR : MINUTE)
+  const floor = utc ? DAY : start < runtime.minuteStart ? HOUR : MINUTE
+  const auto = Math.max(bucketSize(start, endExclusive), floor)
+  const span = endExclusive - start
+  // 手选粒度最多展开到一天的分钟数，原有自动粒度和长历史查询不受影响。
+  const options = [MINUTE, 5 * MINUTE, HOUR, DAY].filter(size =>
+    size === auto || (size >= floor && size < span && span <= size * (DAY / MINUTE)))
+  const manual = filters.trendBucket && options.includes(filters.trendBucket) ? filters.trendBucket : 0
+  const bucket = manual || auto
   const offset = -new Date(start).getTimezoneOffset()
-  return { bucket, utc, utcOffset: utc || (start < runtime.minuteStart && offset % 60) ? 0 : offset }
+  return { bucket, auto, options, manual, utc, utcOffset: utc || (start < runtime.minuteStart && offset % 60) ? 0 : offset }
+}
+
+export function setTrendBucket(value: number) {
+  const { manual, options } = chartScale(state)
+  if (value === manual || (value !== 0 && !options.includes(value))) return
+  state.filters.trendBucket = value || undefined
+  queryChanged()
 }
 
 /** 从同一份筛选状态生成各请求的参数。无可用父项时对应下级返回 null。 */
@@ -442,8 +458,8 @@ function itemCount({ data, analysis, settings }: typeof state) {
 export function computeTrend(current = state, now = Date.now()) {
   const { data, filters } = current
   const { bucket: bucketMs, utc } = chartScale(current)
-  let upload = 0, download = 0, archivedBytes = 0, plottedBytes = 0, samples = 0
-  let peakPoint: PlotPoint | null = null, hasArchived = false, hasInProgress = false
+  let upload = 0, download = 0, archivedBytes = 0, samples = 0
+  let hasArchived = false, hasInProgress = false
   const plotPoints: PlotPoint[] = []
   for (const [index, point] of data.trend.entries()) {
     upload += point.upload
@@ -459,24 +475,20 @@ export function computeTrend(current = state, now = Date.now()) {
     const archivedOnly = !future && total === 0 && (Boolean(point.archived) ||
       point.coverage === "expired" || point.coverage === "unobserved")
     const plot = { ...point, upload: up, download: down, total, endExclusive, future, inProgress, archivedOnly }
-    if (!future && !archivedOnly) {
-      hasInProgress ||= inProgress
-      plottedBytes += total
-      samples++
-      if (!peakPoint || total > peakPoint.total) peakPoint = plot
-    }
+    hasInProgress ||= inProgress
+    if (!future && !archivedOnly) samples++
     plotPoints.push(plot)
   }
   const total = upload + download
   return {
-    total, upload, download, bucketMs, utc, plotPoints, peakPoint, hasArchived, hasInProgress, archivedBytes,
+    total, upload, download, bucketMs, utc, plotPoints, hasArchived, hasInProgress, archivedBytes,
     archivedOnly: hasArchived && samples === 0,
     noDetails: data.trend.some(p => p.noDetails),
     inexact: data.trend.some(p => p.inexact),
     expired: data.trend.some(p => p.coverage === "expired"),
     partial: data.trend.some(p => p.coverage === "partial" || p.coverage === "unobserved"),
     unavailable: !samples && !total,
-    averageBytesPerBucket: !hasArchived && !data.trend.some(p => p.coverage === "partial" || p.coverage === "unobserved" || p.coverage === "expired") && samples ? plottedBytes / samples : null,
+    ...trendStats(plotPoints, "total", bucketMs),
   }
 }
 

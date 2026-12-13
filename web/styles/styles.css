@@ -166,29 +166,55 @@ footer a:hover { color: var(--text); }
 .kpis p { margin-top: 4px; }
 .kpis .value { display: inline-block; }
 .kpis .placeholder { color: transparent; min-width: 3em; background: var(--soft); border-radius: var(--radius); }
-#trendPanel { padding: 10px 0 14px; border-block: 1px solid var(--line); }
-.trend-heading { gap: 12px; min-height: var(--target); flex-wrap: wrap; }
-.trend-heading .muted { font-size: 12px; }
-.legend { margin-left: auto; gap: 3px; }
-.legend button { font-size: 12px; gap: 6px; min-width: 48px; }
-.legend button::before { content: ""; width: 16px; height: 3px; border-radius: 2px; }
+#trendPanel { padding: 10px 0 6px; border-block: 1px solid var(--line); }
+.trend-heading, .trend-scope, .trend-footer { flex-wrap: wrap; gap: 4px 12px; }
+.trend-heading, .trend-grain, .trend-view .muted, .legend button { font-size: 12px; }
+.trend-scope { margin-bottom: 6px; }
+.trend-grain { position: relative; }
+.trend-grain select {
+  appearance: none; min-height: var(--target); font-size: inherit; padding: 0 22px 0 8px; border: none;
+  color: var(--muted); background: transparent; border-radius: var(--radius); width: auto;
+}
+.trend-grain select:hover { background: var(--soft); }
+.trend-grain svg { position: absolute; right: 4px; pointer-events: none; }
+.trend-mode .plain { padding-inline: 12px; }
+.trend-view .trend-mode { margin-left: auto; }
+.expand-trend { color: var(--muted); width: var(--target); }
+.trend-footer { margin-top: 2px; min-height: var(--target); }
+.legend { gap: 3px; }
+.legend button { color: var(--muted); gap: 6px; }
+.legend button[aria-pressed=true] { color: var(--text); background: var(--soft); font-weight: 600; }
+.legend [data-series]::before { content: ""; width: 14px; height: 3px; border-radius: 2px; }
 .legend [data-series="total"]::before { background: var(--total); }
 .legend [data-series="upload"]::before { background: var(--upload); }
 .legend [data-series="download"]::before { background: var(--download); }
-.legend [aria-pressed="false"] { text-decoration: line-through; color: var(--muted); }
-.legend [aria-pressed="false"]::before { background: var(--border); }
-.legend button[aria-disabled="true"] { cursor: default; }
-#trendChartWrap { position: relative; height: clamp(160px, 20vh, 270px); cursor: crosshair; user-select: none; }
+.chart-hint, .trend-actions { margin-left: auto; }
+.ongoing-note { margin-left: auto; }
+.ongoing-note + .chart-hint { margin-left: 0; }
+#trendChartWrap { position: relative; height: clamp(188px, 47dvh - 156px, 314px); cursor: crosshair; user-select: none; }
 #trendChart { height: 100%; width: 100%; pointer-events: none; }
+dialog:has(#trendLarge) { width: min(1560px, 100vw - 32px); }
+#trendLarge #trendChartWrap { height: clamp(200px, 100dvh - 260px, 72dvh); }
 .chart-empty { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; text-align: center; cursor: auto; padding: 8px; }
-.peak, .peak-text { position: absolute; color: var(--total); }
-.peak.plain { transform: translate(-50%, -50%); width: 28px; min-height: 28px; cursor: zoom-in; border-radius: 50%; }
-.peak.plain:enabled:hover { background: var(--tint); }
-.peak::before { content: ""; width: 7px; height: 7px; background: var(--total); border: 2px solid var(--surface); border-radius: 50%; }
-.peak-text { white-space: nowrap; font-size: 12px; font-weight: 600; transform: translate(-50%, calc(-100% - 8px)); pointer-events: none; }
-.cursor, .band { position: absolute; top: 28px; bottom: 26px; pointer-events: none; }
-.cursor { border-left: 1px dashed var(--total); }
-.band { width: 1px; transform-origin: left; background: color-mix(in srgb, var(--total) 12%, transparent); }
+.peak-dot, .peak.plain { position: absolute; color: var(--metric); }
+.peak-dot { transform: translate(-50%, -50%); width: 10px; height: 10px; background: var(--metric); border: 2px solid var(--surface); border-radius: 50%; pointer-events: none; }
+.peak.plain {
+  transform: translate(-50%, calc(-100% - 4px)); gap: 4px; padding: 0 6px; min-height: 28px;
+  white-space: nowrap; font-size: 12px; font-weight: 600; background: color-mix(in srgb, var(--surface) 92%, transparent);
+}
+.peak.plain:enabled:hover { color: var(--metric); background: var(--soft); }
+.peak.plain:disabled { opacity: 1; }
+.peak.plain svg { width: 14px; height: 14px; }
+.cursor, .band, .trend-slots { position: absolute; top: 33px; bottom: 27px; pointer-events: none; }
+.cursor { border-left: 1px dashed var(--metric); }
+.band { background: color-mix(in srgb, var(--metric) 12%, transparent); }
+.trend-slots { display: flex; right: 20px; }
+.trend-slots > div { flex: 1; display: flex; align-items: end; justify-content: center; }
+.trend-bar { display: flex; align-items: end; background: var(--download); width: min(80%, 44px); }
+.trend-bar i { width: 100%; background: var(--upload); }
+.trend-slots .missing { background: color-mix(in srgb, var(--muted) 10%, transparent); }
+.trend-slots .partial { background: repeating-linear-gradient(-45deg, transparent 0 4px, color-mix(in srgb, var(--warn) 8%, transparent) 4px 5px); }
+.trend-slots .ongoing { background-color: color-mix(in srgb, var(--total) 12%, transparent); }
 #trendTooltip, .toast {
   position: absolute;
   z-index: 3;
@@ -202,8 +228,8 @@ footer a:hover { color: var(--text); }
   line-height: 1.7;
   pointer-events: none;
 }
-#trendTooltip time { font-size: 12px; }
-.touch-actions { display: none; }
+#trendTooltip { width: 206px; font-size: 12px; }
+#trendTooltip time { display: block; margin-bottom: 4px; }
 
 /* 宽表格与逐层明细 */
 .explorer { grid-column: 2; padding-bottom: 24px; scroll-margin-top: 10px; }
@@ -370,14 +396,13 @@ dialog input:not([type="checkbox"]), dialog select {
   .table-title { min-height: 62px; }
   .controls .source { width: 145px; }
   .controls .ranges { gap: 0; }
-  .current { display: none; }
   .ranges button.plain { padding-inline: 7px; }
   .group label:not(.n-checkbox) { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 767px), (any-pointer: coarse) {
   :root { --target: 44px; }
   #trendChartWrap { touch-action: pan-y pinch-zoom; cursor: auto; }
-  .touch-actions { display: flex; justify-content: space-between; }
+  .trend-actions { display: flex; justify-content: space-between; flex-basis: 100%; }
   .copy, .modal-header button, .plain.policy { width: 44px; opacity: 1; }
   dialog input, dialog select, .n-input input { font-size: 16px; }
   dialog .n-button, .n-checkbox, .segmented .plain, .search.n-input, footer a { min-height: 44px; align-items: center; }
@@ -391,7 +416,6 @@ dialog input:not([type="checkbox"]), dialog select {
   :root { --gutter: 15px; }
   .mobile { display: flex; }
   .desktop, .preset, #lastRefresh, .clear-query { display: none; }
-  .peak.plain { pointer-events: none; }
   h1 { font-size: 16px; }
   .topbar > .row { min-height: 56px; gap: 0; flex-wrap: wrap; }
   .topbar h1 { gap: 6px; }
@@ -422,13 +446,18 @@ dialog input:not([type="checkbox"]), dialog select {
   .kpis .row .muted, .trend-heading .average { display: none; }
   .kpis .total p { font-size: 12px; }
   #trendPanel { padding: 4px 0 0; }
-  .trend-heading { gap: 6px; }
+  .trend-heading, .trend-footer { gap: 2px 4px; }
+  .trend-grain select { padding-left: 4px; }
+  .trend-heading .trend-mode .plain { min-height: 40px; padding-inline: 5px; }
+  .trend-heading .expand-trend { width: 40px; }
+  dialog:has(#trendLarge) { padding-inline: 10px; width: calc(100vw - 12px); }
+  #trendLarge #trendChartWrap { height: max(178px, 100dvh - 320px); }
   .trend-heading h2 { font-size: 15px; }
-  .trend-heading .muted, .touch-actions .muted { font-size: 11px; }
+  .trend-view .muted { font-size: 11px; }
   .legend { gap: 3px; }
   .legend button { gap: 4px; padding-inline: 3px; }
-  .legend button::before { width: 11px; }
-  #trendChartWrap { height: 154px; }
+  .legend [data-series]::before { width: 11px; }
+  #trendChartWrap { height: clamp(164px, 32dvh - 86px, 230px); }
   .dimensions { justify-content: space-between; padding-block: 9px; gap: 1px; }
   .dimensions button { justify-content: center; gap: 4px; font-size: 13px; padding: 4px 6px; }
   .table-title { min-height: 54px; padding-inline: 2px; gap: 0; }
@@ -478,7 +507,7 @@ dialog input:not([type="checkbox"]), dialog select {
   .traffic-table .name svg { display: none; }
   .traffic-table .total { width: 76px; }
   .traffic-table .share { width: 55px; }
-  .trend-heading { gap: 3px; }
+  .trend-heading { gap: 1px; }
   .legend { gap: 0; }
   .legend button { font-size: 11px; padding: 0 2px; }
   .preset-grid { gap: 4px; }

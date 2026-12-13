@@ -4,11 +4,11 @@ export type Preset = "current" | "previous" | "1h" | "today" | "yesterday" | "3d
 export type Range = Preset | "custom"
 export type Series = "total" | "upload" | "download"
 export interface Bounds { start: number; endExclusive: number }
-export interface Filters extends Bounds { device: string; range: Range; mode: Mode }
+export interface Filters extends Bounds { device: string; range: Range; mode: Mode; trendBucket?: number }
 export interface Analysis { dimension: Dimension; focus: string | null; secondary: string | null }
 export interface ListState { expanded?: boolean; search: string; sort: Series; order: "asc" | "desc"; page: number }
 export interface Lists { primary: ListState; secondary: ListState; detail: { page: number } }
-export type OriginalRange = (Bounds & { range: Range }) | null
+export type OriginalRange = Pick<Filters, "range" | "start" | "endExclusive" | "trendBucket"> | null
 export interface Navigation {
   filters: Filters
   analysis: Analysis

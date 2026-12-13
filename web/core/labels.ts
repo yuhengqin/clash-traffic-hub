@@ -1,6 +1,7 @@
 import { computed } from "vue"
 import { state, dimensions, summaryMaxDays } from "./store.ts"
 import { formatDateTime } from "./utils.ts"
+import { bucketLabel } from "./trend.ts"
 import type { Device, Preset } from "./models.ts"
 
 const { filters, analysis, settings } = state
@@ -34,9 +35,16 @@ export function presetLabel(value: Preset) {
   const labels: Record<string, string> = { "1h": "近 1 小时", today: "今天", yesterday: "昨天", current: "本周期", previous: "上周期" }
   return labels[value] ?? value.replace("d", " 天")
 }
-export const rangeLabel = computed(() => filters.range === "custom"
-  ? formatDateTime(filters.start) + " 至 " + formatDateTime(filters.endExclusive - 1)
-  : presetLabel(filters.range))
+export const rangeLabel = computed(() => {
+  if (filters.range !== "custom") return presetLabel(filters.range)
+  // 图表选区沿用图中标注的边界，手填范围仍显示表单中的结束分钟。
+  if (state.runtime.originalRangeSnapshot) {
+    const minutes = (filters.endExclusive - filters.start) / 60000
+    const duration = minutes < 60 ? "（" + minutes + " 分钟）" : ""
+    return bucketLabel({ timestamp: filters.start, endExclusive: filters.endExclusive }, filters.start < state.runtime.hourStart) + duration
+  }
+  return formatDateTime(filters.start) + " 至 " + formatDateTime(filters.endExclusive - 1)
+})
 
 export const scopeDates = computed(() => {
   if (filters.range === "today") return ""

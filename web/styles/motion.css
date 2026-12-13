@@ -38,8 +38,8 @@
   .explorer:is(.forward, .backward) :is(tbody, .connections) { animation: drill var(--move) var(--settle); }
   #trendChart.plotted { animation: fade var(--move) var(--settle); }
   .peak-text, #trendTooltip { animation: fade var(--quick) var(--settle); }
-  .peak::before { transition: scale var(--quick) var(--settle); }
-  .peak:hover::before, .peak:focus-visible::before { scale: 1.2; }
+  .peak-dot { transition: scale var(--quick) var(--settle); }
+  .peak-dot:has(+ .peak:is(:hover, :focus-visible)) { scale: 1.2; }
 
   .modal-enter-active, .toast-enter-active, .reveal-enter-active {
     transition: opacity var(--move) var(--settle), translate var(--move) var(--settle), scale var(--move) var(--settle);
