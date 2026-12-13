@@ -61,6 +61,12 @@ go build -ldflags="-H=windowsgui" -o traffic-monitor-windows-amd64.exe .
 
 也可以在 GitHub Actions 手动运行 [Clash Traffic Hub Build](https://github.com/yuhengqin/clash-traffic-hub/actions/workflows/build.yml)，从该次运行的 Artifacts 下载对应平台的程序。macOS / Linux 解压后将程序重命名为 `traffic-monitor`，执行 `chmod +x ./traffic-monitor`。
 
+### 本机热更新预览
+
+本机服务已在 [127.0.0.1:18080](http://127.0.0.1:18080/) 运行、前端依赖已安装时，在仓库根目录执行 `npm run dev`，打开 [127.0.0.1:5173](http://127.0.0.1:5173/)。本机是 Hub 时，选择「全部设备」即可查看各设备的真实数据。保存 `web/` 下的 Vue 组件或样式后，页面会自动更新。按 `Ctrl+C` 只会关闭预览。
+
+预览仅限本机读取，保存设置、清除记录等操作请使用正式看板。预览复用正在运行的服务，无需另启采集器。修改 Go 接口后需要更新后端。正式看板使用程序内嵌的页面，发布前仍需重新构建看板和 Go 程序。
+
 ### 启动并验证采集
 
 将程序放在固定、可写的目录。**每个实例独占一个数据库。** 多设备部署请先按[对应角色](#多设备汇总)设置启动参数。

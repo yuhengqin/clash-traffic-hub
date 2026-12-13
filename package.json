@@ -6,6 +6,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
+    "dev": "vite",
     "build": "vite build",
     "typecheck": "vue-tsc --noEmit",
     "test": "node --test tests/*.test.js",
