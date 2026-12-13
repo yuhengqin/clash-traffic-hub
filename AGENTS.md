@@ -17,6 +17,7 @@ CGO_ENABLED=1 go build -o traffic-monitor .
 ```
 
 - 调整看板时，先用 [本机热更新预览](./README.md#本机热更新预览) 查看效果。复用已运行的预览，或在本机服务已监听 `127.0.0.1:18080` 时用 `npm run dev` 启动。预览地址为 `http://127.0.0.1:5173/`，只转发读取请求。可先让用户查看页面，再完成交付检查。写入测试使用隔离实例。
+- 设计、调整或审查看板入口、导航、详情和浮层时，先读[看板交互设计约定](./docs/interaction-guidelines.md)中对应的任务与验收场景。该文档记录目标方案，当前行为以代码和 README 为准，只实施本次受托的部分。
 - 代码改动后运行全量 Go 测试。改动 HTTP、持久化、同步或自动切换时，在对应包补正常、失败和边界用例。涉及共享状态、后台任务或退出流程时，加跑 `go test -race ./...`。
 - 改动 JavaScript 后运行 `node --check web/app.js`。修改 `web/` 后执行 `npm run build` 并重新构建 Go 程序，用新二进制检查受影响的交互、桌面和手机布局。涉及权限或设备选择时，分别验证本机、局域网、全部设备和单设备视图。
 - 在非容器 macOS / Linux 上可用 `npm exec -- playwright install --only-shell chromium` 安装测试浏览器，`npm run test:dashboard` 会构建 Go 程序并在独立临时目录中启动测试 Hub，验证浏览器交互、备份与隔离恢复。它还会启动独立模拟控制器和两台 Agent 进程，核对采集、上报、倍率计费及 Hub 重启后的读数。
