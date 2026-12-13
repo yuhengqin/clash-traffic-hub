@@ -3,6 +3,7 @@ package monitor
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 )
 
@@ -136,13 +137,15 @@ func (s *service) handleDevicesByProxyHost(r *http.Request) trafficResult {
 }
 
 func (s *service) handleTrend(r *http.Request) trafficResult {
-	device := normalizeDeviceQuery(r.URL.Query().Get("device"))
-
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return trafficResult{http.StatusBadRequest, errors.New("趋势查询参数无效")}
+	}
+	device := normalizeDeviceQuery(q.Get("device"))
 	start, end, err := parseTimeRange(r)
 	if err != nil {
 		return trafficResult{http.StatusBadRequest, err}
 	}
-	q := r.URL.Query()
 	bucket, err := strconv.ParseInt(defaultString(q.Get("bucket"), "60000"), 10, 64)
 	if err != nil || bucket <= 0 {
 		return trafficResult{http.StatusBadRequest, errors.New("bucket must be positive")}
@@ -157,9 +160,26 @@ func (s *service) handleTrend(r *http.Request) trafficResult {
 		return trafficResult{http.StatusBadRequest, err}
 	}
 	scope.offset = offset * minuteMS
-	data, err := s.queryTrend(r.Context(), start, end, bucket, scope, device)
+	if q.Has("weekStart") {
+		if len(q["weekStart"]) != 1 || q.Get("weekStart") != "1" || bucket != 7*summaryBucketSize {
+			return trafficResult{http.StatusBadRequest, errors.New("按周一对齐时请选择七天的时间间隔")}
+		}
+		// Unix 纪元从周四开始，距所在周的周一零点三天。
+		scope.offset += 3 * summaryBucketSize
+	}
+	group, err := s.parseTrendGrouping(q)
 	if err != nil {
-		if errors.Is(err, errRange) {
+		return trafficResult{http.StatusBadRequest, err}
+	}
+	var data any
+	if group.column == "" {
+		data, err = s.queryTrend(r.Context(), start, end, bucket, scope, device)
+	} else {
+		grid := newTrendGrid(start, end, bucket, scope.offset, s.currentTime().UnixMilli())
+		data, err = s.queryGroupedTrend(r.Context(), grid, group, device)
+	}
+	if err != nil {
+		if errors.Is(err, errRange) || errors.Is(err, errTrendPoints) || errors.Is(err, errTrendGroups) {
 			return trafficResult{http.StatusBadRequest, err}
 		}
 		return trafficResult{http.StatusInternalServerError, err}

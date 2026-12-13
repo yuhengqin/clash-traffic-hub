@@ -103,6 +103,10 @@ func deviceOnlyFilter(filter string) bool {
 	return filter == "" || filter == "device_id = ?" || filter == "device_id = ? AND device_id = ?"
 }
 
+func pathGroupField(group string) string {
+	return map[string]string{"source_ip": "source", "host": "host", "process": "process", "outbound": "outbound", "rule_group": "rule"}[group]
+}
+
 // 设备排行可直接累计。需要路径时先按路径 ID 合计，再还原名称。
 func (part segment) group(ctx context.Context, group, filter string, args []any, db *sql.Tx) ([]aggregatedData, error) {
 	byDevice := deviceOnlyFilter(filter)
@@ -121,7 +125,7 @@ func (part segment) group(ctx context.Context, group, filter string, args []any,
 		from += " JOIN attributes USING(path_id) WHERE " + filter
 		bind = append(bind, args...)
 	} else if group != "device_id" {
-		field := map[string]string{"source_ip": "source", "host": "host", "process": "process", "outbound": "outbound", "rule_group": "rule"}[group]
+		field := pathGroupField(group)
 		if field == "" {
 			return nil, fmt.Errorf("unknown group %q", group)
 		}

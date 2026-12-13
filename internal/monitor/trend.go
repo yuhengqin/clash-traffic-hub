@@ -36,42 +36,47 @@ func (s *service) trendScope(dimension, label string, _ bool) (trendFilter, erro
 
 var errRange = errors.New("查询范围无效，请选择四年以内的区间")
 
-func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scope trendFilter, device ...string) ([]trendPoint, error) {
-	q, err := s.readTraffic(ctx, start, end, device)
+// 分组和总量共用选区、刻度与归档边界。首尾两格按实际查询时段截断。
+type trendGrid struct {
+	start, end, first, bucket, now int64
+	plan                           selection
+}
+
+func newTrendGrid(start, end, bucket, offset, now int64) trendGrid {
+	first := start - ((start%bucket + offset%bucket + bucket) % bucket)
+	return trendGrid{start: start, end: end, first: first, bucket: bucket, now: now}
+}
+
+func (g trendGrid) slot(at int64) int64 {
+	return (max(g.start, at) - g.first) / g.bucket
+}
+
+func (g *trendGrid) prepare(ctx context.Context, q *trafficSnapshot, selected string) (coverage, error) {
+	plan, err := q.selectRange(ctx, g.start, g.end, g.first, g.bucket)
 	if err != nil {
 		return nil, err
 	}
-	defer q.tx.Rollback()
-	first := start - ((start%bucket + scope.offset%bucket + bucket) % bucket)
-	plan, err := q.selectRange(ctx, start, end, first, bucket)
-	if err != nil {
-		return nil, err
-	}
-	points := make([]trendPoint, (end-first)/bucket+1)
-	selected := specificDevice(device)
-	if scope.deviceID != "" && selected == "" {
-		selected = scope.deviceID
-	}
-	cov, err := q.observedRange(ctx, start, end, selected)
-	if err != nil {
-		return nil, err
-	}
-	now := s.currentTime().UnixMilli()
+	g.plan = plan
+	return q.observedRange(ctx, g.start, g.end, selected)
+}
+
+func (g trendGrid) points(ctx context.Context, cov coverage) ([]trendPoint, error) {
+	points := make([]trendPoint, g.slot(g.end)+1)
 	for i := range points {
 		if i%256 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		p := &points[i]
-		p.Timestamp = max(start, first+int64(i)*bucket)
-		hi := min(end+1, first+int64(i+1)*bucket, now+1)
+		p.Timestamp = max(g.start, g.first+int64(i)*g.bucket)
+		hi := min(g.end+1, g.first+int64(i+1)*g.bucket, g.now+1)
 		if hi <= p.Timestamp {
 			p.Coverage = "future"
 			continue
 		}
-		p.Coverage = cov.status(p.Timestamp, hi, plan.limits.Day)
-		p.NoDetails = p.Timestamp < plan.limits.Minute
+		p.Coverage = cov.status(p.Timestamp, hi, g.plan.limits.Day)
+		p.NoDetails = p.Timestamp < g.plan.limits.Minute
 		switch {
-		case p.Timestamp < plan.limits.Hour:
+		case p.Timestamp < g.plan.limits.Hour:
 			p.Precision = "day"
 		case p.NoDetails:
 			p.Precision = "hour"
@@ -79,36 +84,66 @@ func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scop
 			p.Precision = "minute"
 		}
 	}
-	slot := func(at int64) int64 { return (max(start, at) - first) / bucket }
 	mark := func(part segment, inexact bool) {
-		for i := slot(part.lo); i <= slot(min(end, part.hi-1)); i++ {
+		for i := g.slot(part.lo); i <= g.slot(min(g.end, part.hi-1)); i++ {
 			points[i].Archived = true
 			points[i].Inexact = inexact || points[i].Inexact
 		}
 	}
-	for _, gap := range plan.missing {
+	for _, gap := range g.plan.missing {
 		mark(gap, true)
 	}
-	filter, args := scope.filter.sql(device)
-	for _, part := range plan.spans {
+	for _, part := range g.plan.spans {
 		if part.unplaced {
 			mark(part, false)
-		}
-		if err := q.addTrend(ctx, part, filter, args, points, start, first, bucket); err != nil {
-			return nil, err
-		}
-	}
-	for _, e := range q.entries {
-		if scope.filter.match(e) {
-			p := &points[slot(e.BucketStart)]
-			p.Upload += e.Upload
-			p.Download += e.Download
 		}
 	}
 	return points, nil
 }
 
-func (q *trafficSnapshot) addTrend(ctx context.Context, part segment, filter string, args []any, points []trendPoint, start, first, bucket int64) error {
+func (p *trendPoint) add(up, down int64, unplaced bool) {
+	p.Upload += up
+	p.Download += down
+	if unplaced {
+		p.ArchivedUpload += up
+		p.ArchivedDownload += down
+	}
+}
+
+func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scope trendFilter, device ...string) ([]trendPoint, error) {
+	q, err := s.readTraffic(ctx, start, end, device)
+	if err != nil {
+		return nil, err
+	}
+	defer q.tx.Rollback()
+	selected := specificDevice(device)
+	if scope.deviceID != "" && selected == "" {
+		selected = scope.deviceID
+	}
+	grid := newTrendGrid(start, end, bucket, scope.offset, s.currentTime().UnixMilli())
+	cov, err := grid.prepare(ctx, q, selected)
+	if err != nil {
+		return nil, err
+	}
+	points, err := grid.points(ctx, cov)
+	if err != nil {
+		return nil, err
+	}
+	filter, args := scope.filter.sql(device)
+	for _, part := range grid.plan.spans {
+		if err := q.addTrend(ctx, part, filter, args, points, grid); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range q.entries {
+		if scope.filter.match(e) {
+			points[grid.slot(e.BucketStart)].add(e.Upload, e.Download, false)
+		}
+	}
+	return points, nil
+}
+
+func (q *trafficSnapshot) addTrend(ctx context.Context, part segment, filter string, args []any, points []trendPoint, grid trendGrid) error {
 	deviceTotals := deviceOnlyFilter(filter)
 	src, bind := part.sourceFor(deviceTotals)
 	if !deviceTotals {
@@ -118,7 +153,7 @@ func (q *trafficSnapshot) addTrend(ctx context.Context, part segment, filter str
 	}
 	bind = append(bind, args...)
 	rows, err := q.tx.QueryContext(ctx, `SELECT (MAX(bucket_start,?)-?)/?,SUM(upload),SUM(download) FROM `+src+" GROUP BY 1",
-		append([]any{start, first, bucket}, bind...)...)
+		append([]any{grid.start, grid.first, grid.bucket}, bind...)...)
 	if err != nil {
 		return err
 	}
@@ -128,13 +163,7 @@ func (q *trafficSnapshot) addTrend(ctx context.Context, part segment, filter str
 		if err = rows.Scan(&slot, &up, &down); err != nil {
 			return err
 		}
-		p := &points[slot]
-		p.Upload += up
-		p.Download += down
-		if part.unplaced {
-			p.ArchivedUpload += up
-			p.ArchivedDownload += down
-		}
+		points[slot].add(up, down, part.unplaced)
 	}
 	return rows.Err()
 }
