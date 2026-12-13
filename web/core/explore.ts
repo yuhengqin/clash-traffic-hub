@@ -101,3 +101,13 @@ export function flow(paths: Path[]) {
   }
   return { nodes, links, height, sum, columns }
 }
+
+export interface Query {
+  device: string; start: number; end: number
+  compare: "previous" | "week" | "none"
+  terms: Term[]; groups: Group[]; rank: Rank
+}
+
+export function newQuery(device: string, start: number, end: number, terms: Term[] = []): Query {
+  return { device, start, end, terms, groups: [], compare: "previous", rank: "process" }
+}

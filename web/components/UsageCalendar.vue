@@ -29,7 +29,7 @@ function amount(p: Point) {
     <p class="muted">按设备统计，含今天已结束的分钟。最近一周在上方。颜色越深用量越高，星号表示数据不完整。短横线表示无采样，× 表示已过期。</p>
     <div class="calendar">
       <small v-for="d in '一二三四五六日'" :key="d">{{ d }}</small>
-      <button class="plain" v-for="p in weeks" :key="p.timestamp" :aria-label="utcDate(p.timestamp) + ' ' + amount(p)"
+      <button class="plain" v-for="p in weeks" :key="p.timestamp" :id="'day-' + p.timestamp" :aria-label="utcDate(p.timestamp) + ' ' + amount(p)"
         :disabled="p.coverage === 'expired'" :style="{ gridColumn: weekday(p), '--level': (Math.sqrt(bytes(p) / peak) * 32).toFixed(2) + '%' }"
         @click="$emit('inspect', p.timestamp)">
         <span>{{ utcDate(p.timestamp).slice(5).replace('-', '/') }}</span><strong :class="{ muted: !known(p) }">{{ p.coverage === 'expired' ? "×" : !known(p) && !p.inexact ? "—" : amount(p) }}</strong>

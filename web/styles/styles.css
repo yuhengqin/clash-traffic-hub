@@ -316,7 +316,7 @@ fieldset { border: 0; min-width: 0; padding: 0; }
   min-width: 0;
   font-weight: 530;
 }
-dialog input:not([type="checkbox"]), dialog select {
+:is(dialog, .tool-page) input:not([type="checkbox"]), :is(dialog, .tool-page) select {
   color: var(--text);
   background: var(--surface);
   padding: 6px 10px;
@@ -383,8 +383,8 @@ dialog input:not([type="checkbox"]), dialog select {
   #trendChartWrap { touch-action: pan-y pinch-zoom; cursor: auto; }
   .trend-actions { display: flex; justify-content: space-between; flex-basis: 100%; }
   .copy, .modal-header button, .plain.policy { width: 44px; opacity: 1; }
-  dialog input, dialog select, .search input { font-size: 16px; }
-  dialog .n-button, .n-checkbox, .segmented .plain, .search, footer a { min-height: 44px; align-items: center; }
+  :is(dialog, .tool-page) input, :is(dialog, .tool-page) select, .search input { font-size: 16px; }
+  :is(dialog, .tool-page) .n-button, .n-checkbox, .segmented .plain, .search, footer a { min-height: 44px; align-items: center; }
   footer a { display: inline-flex; }
   .n-checkbox { display: flex; }
   .legend button { min-width: 44px; }
@@ -511,15 +511,24 @@ button.other span:first-child { margin-right: auto; }
   .fields.retention { font-size: 13px; gap: 6px; }
 }
 
-.workspace-tools { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); }
+.tool-page { min-width: 0; padding: 20px 0 32px; }
+.page-heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; }
+.page-heading h2 { font-size: 20px; }
+.finding-summary { justify-content: space-between; flex-wrap: wrap; gap: 0 8px; margin-bottom: 10px; }
+.finding-summary button:first-child { color: var(--warn); text-align: left; }
+.workspace-tools { margin-top: 22px; border-top: 1px solid var(--line); }
 @media (max-width: 990px) {
   .dimensions { flex-wrap: wrap; }
   .workspace-tools { display: flex; flex: 1 0 100%; border-top: 1px solid var(--line); padding-top: 3px; margin-top: 3px; justify-content: space-around; }
   .workspace-tools button { flex: 1; }
 }
+@media (min-width: 991px) and (max-width: 1180px) {
+  .workspace-tools button { padding-inline: 6px; gap: 6px; }
+}
 .finding-count { border-radius: var(--radius); padding: 1px 6px; color: var(--warn); background: var(--warn-bg); font-size: 12px; }
 @media (max-width: 399px) {
   .workspace-tools .tabler-icon { display: none; }
+  .workspace-tools button { padding-inline: 1px; gap: 2px; }
 }
 
 /* 维度分析把首屏留给排行，按需展开比较图。 */

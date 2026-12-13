@@ -29,7 +29,7 @@ const labels = { device: "设备", process: "应用", host: "主机", outbound: 
   <article class="charge">
     <div class="row spread">
       <h3>{{ v.name }} <span v-if="!v.active" class="muted">已暂停</span></h3>
-      <button v-if="editable && !previous" class="link" @click="$emit('edit')">编辑套餐</button>
+      <button v-if="editable && !previous" :id="'edit-' + v.id" class="link" @click="$emit('edit')">编辑套餐</button>
     </div>
     <p class="muted">{{ v.device ? deviceName(v.device) : "全部设备" }} · {{ cycleDate(v.start, v.zone) }} 起 · {{ v.end ? cycleDate(v.end, v.zone) + (previous ? " 已重置" : " 重置") : "不重置" }} · {{ v.zone }}</p>
     <p class="origin">{{ v.manual ? "手动校准后的本期用量" : currentReport ? "FlClash 订阅报告" : previous ? "上期设备用量" : "本期设备用量" }}</p>

@@ -1,37 +1,31 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, shallowRef, watch } from "vue"
+import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, toRefs, watch } from "vue"
 import { NButton } from "naive-ui"
 import { IconX } from "@tabler/icons-vue"
-import Modal from "../components/Modal.vue"
+import { page, pageReady } from "../core/pages.ts"
+import { visit } from "../core/navigation.ts"
 import RecentUsage from "../components/RecentUsage.vue"
 import UsageCalendar from "../components/UsageCalendar.vue"
 import QueryResults from "../components/QueryResults.vue"
 import { createApiClient, isAbortError } from "../core/api.ts"
 import { deviceName } from "../core/labels.ts"
 import { formatInputDateTime } from "../core/utils.ts"
-import { analysisDevice, state } from "../core/store.ts"
-import { fields, routeTypes, termsFor, dayMS, completeMinute, parseValues,
-  type Term, type Field, type Rank, type Group, type Finding, type Result, type Report } from "../core/explore.ts"
+import { state } from "../core/store.ts"
+import { fields, routeTypes, newQuery, dayMS, completeMinute, parseValues,
+  type Field, type Rank, type Finding, type Result, type Report } from "../core/explore.ts"
 import type { Point } from "../core/models.ts"
 
-const tabs = { explore: "交叉分析", report: "用量洞察", calendar: "流量日历" }
-const props = defineProps<{ initial: keyof typeof tabs }>()
-defineEmits<{ close: [] }>()
-const tab = ref(props.initial)
-const { filters, analysis } = state
-const device = ref(analysisDevice())
+const view = page.value
+const tab = view.name
+const query = tab === "explore" ? view.query! : reactive(newQuery(view.device, 0, 0))
+const { start, end, compare, terms, groups } = toRefs(query)
+const device = computed({
+  get: () => tab === "explore" ? query.device : view.device,
+  set: value => { if (tab === "explore") query.device = value; else view.device = value },
+})
 const client = createApiClient(() => device.value)
-const start = ref(Math.max(filters.start, Math.min(filters.endExclusive, completeMinute()) - 366 * dayMS))
-const end = ref(Math.min(filters.endExclusive, completeMinute()))
-if (start.value >= end.value) start.value = end.value - 3600000
 const from = ref(formatInputDateTime(start.value)), to = ref(formatInputDateTime(end.value))
 const dirty = computed(() => from.value !== formatInputDateTime(start.value) || to.value !== formatInputDateTime(end.value))
-const compare = ref<"previous" | "week" | "none">("previous")
-const terms = ref<Term[]>([]), groups = ref<Group[]>([])
-if (analysis.focus && analysis.dimension !== "device") {
-  const key = analysis.dimension === "host" && !state.settings.domainGroupingEnabled ? "hostExact" : analysis.dimension
-  terms.value.push({ field: key, values: [analysis.focus], exclude: false })
-}
 const field = ref<Field>("process"), entry = ref(""), mode = ref("include"), alias = ref("")
 const loading = ref(false), error = ref(""), invalid = ref("")
 const output = shallowRef<Result>(), report = shallowRef<Report>(), days = shallowRef<Point[]>()
@@ -48,29 +42,32 @@ async function load() {
   error.value = ""
   try {
     const stop = completeMinute()
-    if (tab.value === "calendar") {
+    if (tab === "calendar") {
       const first = Math.floor((stop - 1) / dayMS) * dayMS - 55 * dayMS
       days.value = await client.read<Point[]>("analysis", "traffic/trend", { start: first, end: stop - 1, bucket: dayMS, utcOffset: 0 })
-    } else if (tab.value === "report") {
+    } else if (tab === "report") {
       report.value = await client.read<Report>("analysis", "traffic/insights")
     } else {
+      if (start.value >= end.value) {
+        error.value = "所选范围内还没有已结束的分钟，请调整时段。"
+        return
+      }
       const spec = JSON.stringify({ conditions: terms.value, groups: groups.value, compare: compare.value })
       output.value = await client.read<Result>("analysis", "traffic/explore", { start: start.value, end: end.value - 1, spec })
     }
   } catch (e) {
     if (current === revision && !isAbortError(e)) error.value = e instanceof Error ? e.message : "无法加载统计，请重试。"
   } finally {
-    if (current === revision) loading.value = false
+    if (current === revision) { loading.value = false; pageReady() }
   }
 }
-watch([device, tab, start, end, compare, terms, groups], load, { immediate: true, deep: true })
+watch([device, start, end, compare, terms, groups], load, { immediate: true, deep: true })
 onUnmounted(() => { revision++; client.abort("analysis") })
 watch([field, mode], () => {
   if (mode.value === "group" && field.value !== "host" && field.value !== "process") field.value = "process"
   invalid.value = ""
   entry.value = field.value === "route" ? "proxy" : ""
 })
-watch(tab, () => { invalid.value = "" })
 function setRange(lo: number, until: number) {
   invalid.value = ""
   start.value = lo
@@ -89,17 +86,10 @@ function applyRange() {
   setRange(lo, until)
 }
 function inspect(at: number | Finding) {
-  groups.value = []
-  terms.value = []
-  if (typeof at === "number") {
-    setRange(at, Math.min(at + dayMS, completeMinute()))
-  } else {
-    device.value = at.device
-    terms.value = termsFor(at)
-    setRange(at.start, at.end)
-  }
-  compare.value = "previous"
-  tab.value = "explore"
+  visit("explore", typeof at === "number" ? "day-" + at : "finding-" + at.device + "-" + at.kind, at)
+}
+function focusCondition() {
+  nextTick(() => document.getElementById("conditionMode")?.focus({ preventScroll: true }))
 }
 function add() {
   invalid.value = ""
@@ -127,21 +117,20 @@ function refine(key: Rank, name: string) {
   }
 }
 function clear() {
+  focusCondition()
   terms.value = []; groups.value = []; invalid.value = ""; mode.value = "include"; field.value = "process"; entry.value = ""; alias.value = ""
 }
 </script>
 
 <template>
-  <Modal title="流量分析" wide @close="$emit('close')">
+  <div class="analysis-page">
     <div class="tools row">
-      <div class="modes row">
-        <button v-for="(name, id) in tabs" :key="id" class="plain" :aria-pressed="tab === id" @click="tab = id">{{ name }}</button>
-      </div>
+      <button v-if="tab !== 'calendar'" class="link" id="calendarBtn" @click="visit('calendar', 'calendarBtn')">流量日历</button>
       <select v-model="device" aria-label="分析设备">
         <option value="all">全部设备</option>
         <option v-for="d in state.data.devices" :key="d.deviceId" :value="d.deviceId">{{ deviceName(d.deviceId) }}</option>
       </select>
-      <button v-if="tab !== 'explore'" class="link" :disabled="loading" @click="load">刷新</button>
+      <button class="link" :disabled="loading" @click="load">刷新</button>
     </div>
     <template v-if="tab === 'explore'">
       <form class="dates" @submit.prevent="applyRange">
@@ -155,7 +144,7 @@ function clear() {
         <NButton attr-type="submit" :disabled="!dirty">应用时段</NButton>
       </form>
       <form class="clauses" @submit.prevent="add">
-        <select v-model="mode" aria-label="筛选方式">
+        <select id="conditionMode" v-model="mode" aria-label="筛选方式">
           <option value="include">包含</option><option value="exclude">排除</option><option value="group">合并为组</option>
         </select>
         <select v-model="field" aria-label="筛选字段">
@@ -172,10 +161,10 @@ function clear() {
         <NButton type="primary" attr-type="submit">添加</NButton>
       </form>
       <div class="chips row" v-if="terms.length || groups.length">
-        <button class="plain" v-for="(c,i) in terms" :key="'t'+i" @click="terms.splice(i,1)" title="移除此条件">
+        <button class="plain" v-for="(c,i) in terms" :key="'t'+i" @click="terms.splice(i,1); focusCondition()" title="移除此条件">
           {{ c.exclude ? "排除" : "" }}{{ fields[c.field] }} · {{ c.field === "route" ? routeTypes[c.values[0]] : c.values.join("、") }}<IconX />
         </button>
-        <button class="plain" v-for="(g,i) in groups" :key="'g'+i" @click="groups.splice(i,1)" title="移除此分组">
+        <button class="plain" v-for="(g,i) in groups" :key="'g'+i" @click="groups.splice(i,1); focusCondition()" title="移除此分组">
           {{ g.name }} · {{ g.values.join("、") }}<IconX />
         </button>
         <button class="link" @click="clear">清空条件</button>
@@ -185,18 +174,17 @@ function clear() {
     </template>
     <p v-if="loading" class="empty" role="status">正在读取流量…</p>
     <div v-else-if="error" class="notice error" role="alert">{{ error }}<button class="link" @click="load">重试</button></div>
-    <QueryResults v-else-if="tab === 'explore' && output" :data="output" :groups @refine="refine" />
+    <QueryResults v-else-if="tab === 'explore' && output" :data="output" v-model:rank="query.rank" :groups @refine="refine" />
     <UsageCalendar v-else-if="tab === 'calendar' && days" :days @inspect="inspect" />
     <RecentUsage v-else-if="tab === 'report' && report" :report @inspect="inspect" />
-  </Modal>
+  </div>
 </template>
 <style scoped>
 .tools, .chips { flex-wrap: wrap; }
 .tools { gap: 10px; padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
 .tools select { width: auto; max-width: 230px; }
-.modes { margin-right: auto; gap: 5px; }
-.modes button { font-weight: 540; }
-.modes [aria-pressed=true], .chips .plain { background: var(--tint); color: var(--accent); }
+.tools select { margin-left: auto; }
+.chips .plain { background: var(--tint); color: var(--accent); }
 .dates, .clauses { display: grid; align-items: end; gap: 8px; grid-template-columns: 1fr 1fr .65fr auto; margin-block: 10px; }
 .dates label { display: grid; gap: 4px; min-width: 0; font-size: 13px; color: var(--muted); }
 .clauses { grid-template-columns: 115px 125px 1fr auto; }
@@ -205,8 +193,6 @@ function clear() {
 .chips svg { width: 14px; height: 14px; }
 .error { color: var(--danger); margin-top: 8px; }
 @media (max-width: 730px) {
-  .modes { flex: 1 0 100%; }
-  .modes button { flex: 1; font-size: 13px; padding-inline: 2px; white-space: nowrap; }
   .tools select { flex: 1; max-width: none; }
   .dates, .clauses, .clauses:has([aria-label=分组名称]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .clauses [aria-label=筛选值], .clauses [aria-label=连接类型] { grid-column: 1 / -1; }

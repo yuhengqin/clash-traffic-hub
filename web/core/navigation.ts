@@ -1,5 +1,7 @@
 import { nextTick, onMounted, onUnmounted, shallowRef, toRaw, watch, type Ref } from "vue"
 import { layer, restoreNavigation, setFocus, setSecondary, state } from "./store.ts"
+import { cancelLocation, dashboard, locate, nextPage, page, pageReady, type Page } from "./pages.ts"
+import type { Finding } from "./explore.ts"
 import type { Navigation } from "./models.ts"
 
 const { analysis, filters, runtime } = state
@@ -15,8 +17,33 @@ function snapshot(focus: string | null = null): Navigation {
   }
 }
 
+function entry(view = snapshot()) {
+  return { session, depth, view, page: toRaw(page.value) }
+}
 function save(focus: string | null = null) {
-  history.replaceState({ session, depth, view: snapshot(focus) }, "")
+  history.replaceState(entry(snapshot(focus)), "")
+}
+
+export function visit(name: Page["name"], control: string, item?: Finding | number, editor?: number, editing?: boolean) {
+  const view = snapshot()
+  view.control = control
+  history.replaceState(entry(view), "")
+  const next = nextPage(name, item)
+  if (name === "editor") Object.assign(next, { editor, editing })
+  pending = null
+  undoView.value = undefined
+  cancelLocation()
+  if (name === "dashboard") depth = 0
+  page.value = next
+  history.pushState(entry(), "")
+  window.scrollTo(0, 0)
+  nextTick(() => document.getElementById("pageTitle")?.focus({ preventScroll: true }))
+}
+
+export function returnPage() {
+  if (dashboard.value) return
+  save()
+  history.back()
 }
 
 const undoMessages = {
@@ -68,11 +95,12 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
   function enter(label: string) {
     if (layer.value === "details" || (layer.value === "secondary" && filters.mode === "summary")) return
     save(label)
+    page.value.query = undefined
     pending = "enter"
     if (layer.value === "ranking") setFocus(label)
     else setSecondary(label)
     depth++
-    history.pushState({ session, depth, view: snapshot() }, "")
+    history.pushState(entry(), "")
   }
 
   function back(levels = 1) {
@@ -97,6 +125,19 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
       return
     }
     const view: Navigation = event.state.view
+    const destination: Page = event.state.page
+    cancelLocation()
+    if (destination.name !== "dashboard") {
+      pending = null
+      returning = false
+      undoView.value = undefined
+      depth = event.state.depth
+      locate(view.scrollY, view.control)
+      page.value = destination
+      if (!view.control) pageReady()
+      return
+    }
+    page.value = destination
     // 页内返回只退层级。用户在下一级选中的时间、缩放前范围和模式继续生效。
     if (returning && view.filters.device === filters.device && view.analysis.dimension === analysis.dimension) {
       view.filters = { ...filters }
@@ -143,9 +184,14 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
     }
   }, { flush: "post" })
 
+  // 浏览器后退不会先调用页内返回。及时记录当前条目的已用条件，前进时独立恢复。
+  watch(page, () => {
+    if (!dashboard.value) history.replaceState({ ...history.state, page: toRaw(page.value) }, "")
+  }, { deep: true })
   watch(() => runtime.revision, () => {
     undoView.value = undefined
-    if (pending) return
+    if (pending || !dashboard.value) return
+    page.value.query = undefined
     // 从连接明细改查汇总时，当前已是关联分布。复用它的历史位置，避免再后退一次仍停在这一层。
     if (layer.value === "secondary" && depth > 1) {
       if (!collapsing) history.back()
@@ -157,7 +203,7 @@ export function useNavigation(panel: Ref<HTMLElement | undefined>) {
   }, { flush: "sync" })
 
   // 用户在等待期间已经开始另一项操作，不再用迟到的结果移动滚动位置和焦点。
-  function interrupt() { pending = null }
+  function interrupt() { pending = null; cancelLocation() }
   const inputEvents = ["pointerdown", "keydown", "wheel", "touchmove"]
   onMounted(() => {
     history.scrollRestoration = "manual"

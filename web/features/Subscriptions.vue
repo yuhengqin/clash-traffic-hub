@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, watch } from "vue"
 import { NButton, NCheckbox } from "naive-ui"
-import Modal from "../components/Modal.vue"
+import { page, pageReady } from "../core/pages.ts"
+import { returnPage, visit } from "../core/navigation.ts"
 import ChargeCard from "../components/ChargeCard.vue"
 import DeviceProxies from "../components/DeviceProxies.vue"
-import { api } from "../core/dashboard.ts"
-import { isAbortError, UnconfirmedWrite } from "../core/api.ts"
+import { createApiClient, isAbortError, UnconfirmedWrite } from "../core/api.ts"
 import { state, isLoopbackHost } from "../core/store.ts"
 import { deviceName } from "../core/labels.ts"
 import { formatBytes, formatDateTime, formatInputDateTime } from "../core/utils.ts"
 import { parseRates, splitNames, type Book, type Charge, type Sources, type Source, type ObservedUsage } from "../core/subscriptions.ts"
 
-defineEmits<{ close: [] }>()
+const api = createApiClient(() => "all")
 const gb = 1024 ** 3
 const editable = computed(() => state.runtime.localControls && isLoopbackHost())
 const book = shallowRef<Book>()
@@ -19,14 +19,28 @@ const usage = shallowRef<Charge[]>()
 const sources = shallowRef<Sources>()
 const observed = shallowRef<ObservedUsage>()
 const observedError = ref("")
-const current = ref(true)
-const editing = ref(false)
+const current = computed({ get: () => !page.value.previous, set: value => { page.value.previous = !value } })
+const editing = computed(() => page.value.name === "editor")
+const editor = ref(0)
+const baseline = ref("")
+const draftRevision = ref(0)
+const uncertain = ref(false)
+const formError = ref("")
 const loading = ref(false)
 const saving = ref(false)
 const refreshing = ref(false)
 const error = ref(""), sourceError = ref(""), notice = ref("")
 const nameInput = ref<HTMLInputElement>()
 const draft = reactive({ id: 0, device: "", allProxies: false, flClash: false, manual: false, manualGB: "", readAt: "", name: "", gb: "", day: 1, zone: "", start: "", active: true, nodes: "", providers: "", rates: "" })
+const dirty = computed(() => !!baseline.value && JSON.stringify(draft) !== baseline.value)
+function warn(event: BeforeUnloadEvent) {
+  event.preventDefault()
+  event.returnValue = true
+}
+watch(dirty, changed => {
+  if (changed) window.addEventListener("beforeunload", warn)
+  else window.removeEventListener("beforeunload", warn)
+})
 const history = computed(() => book.value?.plans.find(p => p.id === draft.id)?.changes.slice().reverse() ?? [])
 const sourceOptions = computed(() => sources.value?.sources.filter(s => !draft.device || draft.device === s.device) ?? [])
 const profile = computed(() => sources.value?.profiles?.[draft.device])
@@ -53,7 +67,7 @@ async function load() {
     book.value = data
   } catch (err) {
     if (ticket === revision && !isAbortError(err)) error.value = "无法读取套餐，请重试。"
-  } finally { if (ticket === revision) loading.value = false }
+  } finally { if (ticket === revision) { loading.value = false; if (page.value.name === "plans") pageReady() } }
 }
 async function loadSources(refresh = false) {
   if (!editable.value) return
@@ -65,8 +79,14 @@ async function loadSources(refresh = false) {
     if (!isAbortError(err)) sourceError.value = "无法读取订阅，可手动填写名称。"
   } finally { refreshing.value = false }
 }
-async function edit(id = 0, device = "") {
-  if (!editable.value || !book.value) return
+function resume(control: string) {
+  if (uncertain.value && book.value?.revision === draftRevision.value) uncertain.value = false
+  visit("editor", control, undefined, editor.value, !!draft.id)
+  nextTick(() => nameInput.value?.focus({ preventScroll: true }))
+}
+function edit(id = 0, device = "") {
+  if (!editable.value || !book.value || saving.value) return
+  if ((dirty.value || uncertain.value) && !confirm("放弃未保存的套餐草稿，开始新的编辑？")) return
   const plan = book.value.plans.find(p => p.id === id)
   if (id && !plan) { error.value = "套餐已变化，请刷新。"; return }
   const rule = plan?.changes.at(-1)
@@ -81,12 +101,14 @@ async function edit(id = 0, device = "") {
     nodes: rule?.include?.join("\n") ?? "", providers: rule?.providers?.join("\n") ?? "",
     rates: Object.entries(rule?.rates ?? {}).map(([key, value]) => key + " = " + value / 1000).join("\n"),
   })
-  editing.value = true
-  error.value = notice.value = ""
+  editor.value++
+  draftRevision.value = book.value.revision
+  baseline.value = JSON.stringify(draft)
+  uncertain.value = false
+  formError.value = error.value = notice.value = ""
   sources.value = undefined
   loadSources()
-  await nextTick()
-  nameInput.value?.focus()
+  resume(id ? "edit-" + id : device ? "add-" + device : "newSubscription")
 }
 function useSource(s: Source) {
   if (!draft.id && !draft.device && !draft.providers && !draft.nodes) draft.device = s.device
@@ -100,55 +122,71 @@ function linkProfile(checked: boolean) {
   if (checked && !draft.gb && profile.value) draft.gb = String(profile.value.quotaBytes / gb)
 }
 function back() {
-  if (saving.value) return
-  editing.value = false
-  error.value = ""
-  load()
+  if (!saving.value) returnPage()
 }
 async function save() {
-  if (!book.value || !editable.value || saving.value) return
+  if (!book.value || !editable.value || saving.value || uncertain.value || book.value.revision !== draftRevision.value) return
   const allProxies = !!draft.device && draft.allProxies
   const quotaBytes = draft.gb === "" && allProxies ? undefined : Math.round(Number(draft.gb) * gb)
   const reading = allProxies && draft.day > 0 && !draft.flClash && draft.manual
     ? { usedBytes: Math.round(Number(draft.manualGB) * gb), at: new Date(draft.readAt).getTime() } : undefined
   if (reading && (draft.manualGB === "" || !Number.isSafeInteger(reading.usedBytes) || reading.usedBytes < 0 ||
       !quotaBytes || !Number.isFinite(reading.at) || reading.at > Date.now())) {
-    error.value = "请核对总额度、本期已用量和校准时间。时间不能晚于现在。"
+    formError.value = "请核对总额度、本期已用量和校准时间。时间不能晚于现在。"
     return
   }
   const since = draft.day === 0 ? new Date(draft.start).getTime() : 0
   const include = allProxies ? [] : splitNames(draft.nodes), providers = allProxies ? [] : splitNames(draft.providers)
   if (!draft.name.trim() || (quotaBytes != null && (!Number.isSafeInteger(quotaBytes) || quotaBytes <= 0)) || !Number.isInteger(draft.day) ||
       !Number.isFinite(since) || since > Date.now() || !draft.zone.trim()) {
-    error.value = "请检查名称、额度、重置日和起算时间。"
+    formError.value = "请检查名称、额度、重置日和起算时间。"
     return
   }
-  if (!allProxies && !include.length && !providers.length) { error.value = "至少填写一个订阅来源、节点或策略组。"; return }
+  if (!allProxies && !include.length && !providers.length) { formError.value = "至少填写一个订阅来源、节点或策略组。"; return }
   saving.value = true
-  error.value = ""
+  formError.value = ""
   try {
     const result = await api.write<{revision: number}>("subscriptions", "PUT", {
-      revision: book.value.revision, id: draft.id, name: draft.name.trim(), quotaBytes, providers, include,
+      revision: draftRevision.value, id: draft.id, name: draft.name.trim(), quotaBytes, providers, include,
       device: draft.device, allProxies, reading, flClash: allProxies && draft.flClash,
       resetDay: draft.day, timeZone: draft.zone.trim(), since, active: draft.active, rates: parseRates(draft.rates),
     })
-    if (result.revision !== book.value.revision + 1) throw new UnconfirmedWrite()
+    if (result?.revision !== draftRevision.value + 1) throw new UnconfirmedWrite()
     notice.value = draft.id ? "已保存，新规则从下一分钟生效。" : "套餐已添加，保留期内的用量已按首版规则估算。"
-    editing.value = false
-    if (current.value) await load()
-    else current.value = true
+    baseline.value = ""
+    if (editing.value) returnPage()
+    else if (page.value.name === "plans") load()
   } catch (err) {
-    error.value = err instanceof UnconfirmedWrite ? "保存结果未知，请返回套餐列表核对后再操作。"
+    uncertain.value = err instanceof UnconfirmedWrite
+    formError.value = uncertain.value ? "保存结果未知，请返回套餐列表核对后再操作。"
       : err instanceof Error ? err.message : "未能保存套餐，请重试。"
   } finally { saving.value = false }
 }
-watch(current, () => { usage.value = undefined; load() }, { immediate: true })
-onUnmounted(() => { revision++; for (const key of ["book","providers","subscriptions","observedProxies"]) api.abort(key) })
+watch([page, current, editable], () => {
+  if (editing.value) {
+    if (!editable.value || page.value.editor !== editor.value || !baseline.value) {
+      page.value.name = "plans"
+      page.value.from = "上一页"
+    } else {
+      pageReady()
+      return
+    }
+  }
+  if (page.value.name !== "plans") return
+  if (!current.value) notice.value = ""
+  usage.value = undefined
+  load()
+}, { immediate: true })
+onUnmounted(() => {
+  window.removeEventListener("beforeunload", warn)
+  revision++
+  for (const key of ["book", "providers", "subscriptions", "observedProxies"]) api.abort(key)
+})
 </script>
 
 <template>
-  <Modal wide :title="editing ? draft.id ? '编辑套餐' : '添加套餐' : '套餐管理'" :locked="saving" @close="$emit('close')">
-    <template v-if="!editing">
+  <div class="subscriptions-page">
+    <template v-if="page.name === 'plans'">
       <div class="row spread plans-bar">
         <div class="row">
           <button class="plain" :aria-pressed="current" @click="current = true">本周期</button>
@@ -156,8 +194,12 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
         </div>
         <div class="row">
           <button class="link" :disabled="loading" @click="load">刷新</button>
-          <NButton v-if="editable" id="newSubscription" type="primary" :disabled="loading || !book" @click="edit()">添加套餐</NButton>
+          <NButton v-if="editable && current" id="newSubscription" type="primary" :disabled="loading || !book" @click="edit()">添加套餐</NButton>
         </div>
+      </div>
+      <div v-if="editable && (dirty || uncertain || saving)" class="notice" role="status">
+        <span>{{ saving ? "正在保存套餐…" : uncertain ? "保存结果未知，请核对列表后再操作。" : "有未保存的套餐草稿" }} {{ draft.name }}</span>
+        <button v-if="!saving" id="resumeDraft" class="link" :disabled="loading || !!error" @click="resume('resumeDraft')">{{ uncertain ? "已核对，查看草稿" : "继续编辑" }}</button>
       </div>
       <p v-if="usage?.length" class="muted">每份套餐按各自的设备和规则统计，重叠的用量不宜相加。</p>
       <p v-if="notice" class="notice" role="status">{{ notice }}</p>
@@ -174,7 +216,7 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
         <p v-if="!editable" class="muted view-only">当前为只读视图。请在 {{ deviceName(state.runtime.localDeviceId) }} 上通过本机地址管理这里的套餐。</p>
       </template>
     </template>
-    <form v-else class="form tariff-form" id="subscriptionForm" @submit.prevent="save" :inert="saving">
+    <form v-else-if="editing && editable" class="form tariff-form" id="subscriptionForm" @submit.prevent="save" :inert="saving">
       <div class="fields">
         <label>套餐名称<input ref="nameInput" v-model="draft.name" required maxlength="120" /></label>
         <label>总额度（GB）<input v-model="draft.gb" type="number" step="any" min="0" :required="!draft.allProxies || (draft.manual && draft.day > 0)" :placeholder="draft.allProxies && !draft.manual ? '不清楚可留空' : ''" inputmode="decimal" /></label>
@@ -238,13 +280,14 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
           <p v-for="(price,key) in rule.rates" :key>{{ key }} × {{ price / 1000 }}</p>
         </div>
       </details>
-      <p v-if="error" role="alert">{{ error }}</p>
+      <p v-if="draftRevision !== book?.revision" role="alert">套餐列表已发生变化。请返回列表核对后重新编辑。</p>
+      <p v-else-if="formError" role="alert">{{ formError }}</p>
       <div class="form-actions">
-        <NButton @click="back">返回套餐列表</NButton>
-        <NButton type="primary" attr-type="submit" :loading="saving">保存套餐</NButton>
+        <NButton attr-type="button" @click="back">返回套餐列表</NButton>
+        <NButton type="primary" attr-type="submit" :loading="saving" :disabled="uncertain || draftRevision !== book?.revision">保存套餐</NButton>
       </div>
     </form>
-  </Modal>
+  </div>
 </template>
 
 <style scoped>
@@ -256,6 +299,8 @@ onUnmounted(() => { revision++; for (const key of ["book","providers","subscript
 .plans-bar [aria-pressed="true"], .sources button { color: var(--accent); background: var(--tint); }
 .plans-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 0 26px; }
 .tariff-form .fields { align-items: start; }
+.form-actions { position: sticky; bottom: 0; padding-block: 10px; background: var(--surface); z-index: 1; }
+.tariff-form :is(input, textarea, select) { scroll-margin-bottom: 76px; }
 .tariff-form textarea { resize: vertical; background: var(--surface); color: var(--text); padding: 8px 10px; font: inherit; font-weight: 400; border: 1px solid var(--border); border-radius: var(--radius); width: 100%; }
 .tariff-form summary { cursor: pointer; min-height: var(--target); color: var(--accent); }
 .history { border-top: 1px solid var(--line); padding-block: 10px; }

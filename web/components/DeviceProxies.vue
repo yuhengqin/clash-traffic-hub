@@ -11,7 +11,7 @@ defineEmits<{ add: [device: string] }>()
   <section class="observed" aria-label="设备代理用量">
     <div class="row spread">
       <h3>近 30 天代理用量</h3>
-      <span class="muted">{{ formatDateTime(data.start).slice(0, 10) }} 至 {{ formatDateTime(data.until - 1) }}</span>
+      <span class="muted">{{ formatDateTime(data.start) }} 至 {{ formatDateTime(data.until - 1) }}</span>
     </div>
     <p v-if="!data.devices.length" class="empty">近 30 天还没有设备采样，开始采集或收到上报后将在这里显示。</p>
     <template v-else>
@@ -21,7 +21,7 @@ defineEmits<{ add: [device: string] }>()
         <article v-for="d in data.devices" :key="d.device" class="device-usage">
           <div class="row spread">
             <h4>{{ deviceName(d.device) }}</h4>
-            <button v-if="editable" class="link" :aria-label="'为 ' + deviceName(d.device) + ' 添加套餐'" @click="$emit('add', d.device)">按设备添加</button>
+            <button v-if="editable" :id="'add-' + d.device" class="link" :aria-label="'为 ' + deviceName(d.device) + ' 添加套餐'" @click="$emit('add', d.device)">按设备添加</button>
           </div>
           <div class="row spread device-total">
             <strong v-if="d.bytes || (d.coverage === 'observed' && !d.pending && !d.interrupted && !d.unknownBytes && !data.inexact)">{{ formatBytes(d.bytes) }}</strong>

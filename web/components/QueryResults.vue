@@ -8,7 +8,7 @@ import FlowPaths from "./FlowPaths.vue"
 
 const props = defineProps<{ data: Result; groups: Group[] }>()
 defineEmits<{ refine: [field: Rank, label: string] }>()
-const field = ref<Rank>("process")
+const field = defineModel<Rank>("rank", { required: true })
 const limit = ref(10)
 const selected = ref(0)
 const rows = computed(() => props.data.ranks[field.value] || [])
