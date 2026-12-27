@@ -8,8 +8,8 @@ import DeviceProxies from "../components/DeviceProxies.vue"
 import { createApiClient, isAbortError, UnconfirmedWrite } from "../core/api.ts"
 import { state, isLoopbackHost } from "../core/store.ts"
 import { deviceName } from "../core/labels.ts"
-import { formatBytes, formatDateTime, formatInputDateTime } from "../core/utils.ts"
-import { parseRates, splitNames, type Book, type Charge, type Sources, type Source, type ObservedUsage } from "../core/subscriptions.ts"
+import { formatBytes, formatDateTime, formatInputDateTime, localZone } from "../core/utils.ts"
+import { preferredZone, parseRates, splitNames, type Book, type Charge, type Sources, type Source, type ObservedUsage } from "../core/subscriptions.ts"
 
 const api = createApiClient(() => "all")
 const gb = 1024 ** 3
@@ -84,6 +84,10 @@ function resume(control: string) {
   visit("editor", control, undefined, editor.value, !!draft.id)
   nextTick(() => nameInput.value?.focus({ preventScroll: true }))
 }
+let zoneEdited = false
+watch(() => draft.device, device => {
+  if (!zoneEdited && !draft.id && book.value) draft.zone = preferredZone(book.value.plans, device, localZone)
+})
 function edit(id = 0, device = "") {
   if (!editable.value || !book.value || saving.value) return
   if ((dirty.value || uncertain.value) && !confirm("放弃未保存的套餐草稿，开始新的编辑？")) return
@@ -92,11 +96,12 @@ function edit(id = 0, device = "") {
   const rule = plan?.changes.at(-1)
   const cycle = usage.value?.find(v => v.id === id)
   const reading = rule?.reading && cycle && rule.reading.at >= cycle.start ? rule.reading : undefined
+  zoneEdited = false
   Object.assign(draft, {
     id, device: plan?.device ?? device, allProxies: rule?.allProxies ?? !!device, flClash: rule?.flClash ?? false,
     manual: !!reading, manualGB: reading ? String(reading.usedBytes / gb) : "", readAt: formatInputDateTime(reading?.at ?? Date.now()),
     name: rule?.name ?? (device ? deviceName(device) + " 套餐" : ""), gb: rule?.quotaBytes ? String(rule.quotaBytes / gb) : "",
-    day: plan?.resetDay ?? 1, zone: plan?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    day: plan?.resetDay ?? 1, zone: plan?.timeZone ?? preferredZone(book.value.plans, device, localZone),
     start: formatInputDateTime(plan?.since || Date.now()), active: rule?.active ?? true,
     nodes: rule?.include?.join("\n") ?? "", providers: rule?.providers?.join("\n") ?? "",
     rates: Object.entries(rule?.rates ?? {}).map(([key, value]) => key + " = " + value / 1000).join("\n"),
@@ -226,8 +231,10 @@ onUnmounted(() => {
         <label>套餐名称<input ref="nameInput" v-model="draft.name" required maxlength="120" /></label>
         <label>总额度（GB）<input v-model="draft.gb" type="number" step="any" min="0" :required="!draft.allProxies || (draft.manual && draft.day > 0)" :placeholder="draft.allProxies && !draft.manual ? '不清楚可留空' : ''" inputmode="decimal" /></label>
         <label>每月重置日（0 为不重置）<input v-model.number="draft.day" type="number" min="0" max="31" :disabled="!!draft.id" required /></label>
-        <label>账期时区<input v-model="draft.zone" placeholder="Asia/Shanghai" :disabled="!!draft.id" required /></label>
+        <label>账期时区<input v-model="draft.zone" @input="zoneEdited = true" placeholder="Asia/Shanghai" :disabled="!!draft.id" required /></label>
       </div>
+      <p class="muted" v-if="draft.id">计入设备、重置日、账期时区和起算时间在创建后固定。若要调整，请新建套餐，按需暂停旧套餐。</p>
+      <p class="muted" v-else>创建后设备范围和账期固定。请核对服务商的重置时区。浏览器本地时区为 {{ localZone }}。</p>
       <label v-if="draft.day === 0">起算时间（浏览器本地时间）<input v-model="draft.start" type="datetime-local" :disabled="!!draft.id" required /></label>
       <label>计入设备
         <select v-model="draft.device" :disabled="!!draft.id" @change="draft.flClash = false; draft.allProxies = false; draft.manual = false">

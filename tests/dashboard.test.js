@@ -2,7 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { toRaw } from "vue"
 import {
-  state, applyDeviceCatalog, applySnapshot, bucketSize, canUseLocalControls, clearFilters,
+  state, applyDeviceCatalog, applySnapshot, bucketSize, canUseLocalControls, canUseLocalSettings, clearFilters,
   computeDerivedMetrics, expandToFullUTCDays, inputRange, layer, presetRange, queryParams, restoreOriginalRange,
   setDevice, setDimension, setFocus, setInteractiveRegion, setMode, setRange, setSecondary, shouldRequestLive,
   zoomToWindow, chartScale, setTrendBucket, compareLabel, groupTrend, visibleDimensions,
@@ -99,12 +99,18 @@ test("本机控制与 live 心跳分别按来源、可见性和时间范围判�
   assert.equal(shouldRequestLive(state, now, true), true)
   assert.equal(shouldRequestLive(state, now, false), false)
   assert.equal(canUseLocalControls(), false)
+  assert.equal(canUseLocalSettings(), true)
+  setDevice("windows")
+  assert.equal(canUseLocalSettings(), false)
   setDevice("hub")
   assert.equal(shouldRequestLive(state, now, true), false)
   assert.equal(canUseLocalControls(), true)
+  assert.equal(canUseLocalSettings(), true)
   window.location = new URL("http://hub.test")
   applyDeviceCatalog(catalog, now)
   assert.equal(canUseLocalControls(), false)
+  setDevice("all")
+  assert.equal(canUseLocalSettings(), false)
   setDevice("mac")
   setRange("yesterday", undefined, now)
   assert.equal(shouldRequestLive(state, now, true), false)

@@ -41,6 +41,7 @@ interface ManualUsage {
   dailyBudget?: number; forecast?: number; exhaustion?: number
 }
 export interface Charge {
+  lastSampleMinute?: number
   id: number; name: string; active: boolean; start: number; end: number; until: number; zone: string
   device?: string; flClash?: ProfileCharge; manual?: ManualUsage
   rawBytes: number; usedBytes: number; quotaBytes?: number; forecast?: number; exhaustion?: number; dailyBudget?: number
@@ -48,6 +49,12 @@ export interface Charge {
   days: { start: number; bytes: number }[]
   top: Record<string, { name: string; bytes: number; device?: string; providers?: string[] }[]>
   reports?: Source[]
+}
+
+export function preferredZone(plans: Subscription[], device: string, fallback: string) {
+  const sameDevice = device ? plans.filter(p => p.device === device) : []
+  const zones = new Set((sameDevice.length ? sameDevice : plans).map(p => p.timeZone))
+  return zones.size === 1 ? [...zones][0] : fallback
 }
 
 export function splitNames(value: string) {

@@ -4,7 +4,7 @@ import {
   NConfigProvider, buttonDark, checkboxDark, commonDark, popoverDark, zhCN,
 } from "naive-ui"
 import { IconActivity, IconArrowLeft, IconAdjustmentsHorizontal, IconApps, IconDevices, IconFilter, IconLayoutDashboard, IconRoute, IconWallet, IconWorld, IconX } from "@tabler/icons-vue"
-import { analysisDevice, canUseLocalControls, deviceMissing, dimensions, setDimension, state, visibleDimensions } from "./core/store.ts"
+import { analysisDevice, canUseLocalControls, canUseLocalSettings, deviceMissing, dimensions, setDimension, state, visibleDimensions } from "./core/store.ts"
 import { createApiClient } from "./core/api.ts"
 import { message, refresh, status, useDashboard } from "./core/dashboard.ts"
 import { changeWithUndo, visit, returnPage } from "./core/navigation.ts"
@@ -144,7 +144,7 @@ useDashboard()
       <Explorer v-if="runtime.ready" v-show="dashboard" />
     </main>
 
-    <Settings v-if="settings.open && canUseLocalControls()" />
+    <Settings v-if="settings.open && canUseLocalSettings()" />
     <AutoSwitch v-if="autoSwitch.open && canUseLocalControls() && settings.mihomo?.url" />
     <div role="status" aria-live="polite">
       <Transition name="toast"><div v-if="message" class="toast">{{ message }}</div></Transition>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
 import { deviceName } from "../core/labels.ts"
-import { formatBytes, formatDateTime, formatPercent } from "../core/utils.ts"
+import { formatBytes, formatDateTime, formatPercent, localZone } from "../core/utils.ts"
 import { cycleDate, projection, usageKnown, type Charge } from "../core/subscriptions.ts"
 
 const props = defineProps<{ value: Charge; editable: boolean; previous: boolean }>()
@@ -21,6 +21,10 @@ const profileNotes = {
   expires: "订阅到期日早于本期结束日，暂不按报告预测。",
   inactive: "套餐暂停或没有重置日，暂不按报告预测。",
   current: "",
+}
+function difference(report: number) {
+  const delta = report - v.value.usedBytes
+  return !delta ? "报告与设备记录相同" : "报告比设备记录" + (delta > 0 ? "多 " : "少 ") + formatBytes(Math.abs(delta))
 }
 const dim = ref("device")
 const labels = { device: "设备", process: "应用", host: "主机", outbound: "代理" }
@@ -63,7 +67,9 @@ const labels = { device: "设备", process: "应用", host: "主机", outbound: 
         {{ formatDateTime(v.flClash.report.updated) }} 更新<span v-if="v.flClash.report.expire"> · {{ formatDateTime(v.flClash.report.expire) }} 到期</span>
       </p>
     </template>
-    <p v-if="currentReport" class="fine">本期设备记录 <b>{{ known ? formatBytes(v.usedBytes) : "—" }}</b>，与订阅报告分开统计。</p>
+    <p v-if="currentReport" class="fine">本期设备记录 <b>{{ known ? formatBytes(v.usedBytes) : "—" }}</b>。
+      <template v-if="known">{{ difference(currentReport.usedBytes) }}。</template>统计范围和截止时间可能不同，两者不相加。</p>
+    <p class="muted">设备查询截止 {{ formatDateTime(v.until) }} · {{ v.lastSampleMinute ? "最近采样分钟 " + formatDateTime(v.lastSampleMinute) : "本期暂无采样" }}（{{ localZone }}）</p>
     <p v-if="known && v.usedBytes !== v.rawBytes" class="fine">倍率折算前 {{ formatBytes(v.rawBytes) }}</p>
     <div v-if="!v.manual && (v.interrupted || v.pending || v.coverage !== 'observed' || v.historyGap || v.inexact || v.missingSourceBytes)" class="note">
       <p v-if="v.interrupted">设备采样有中断或计数器重置。</p>
@@ -87,8 +93,10 @@ const labels = { device: "设备", process: "应用", host: "主机", outbound: 
       <strong>{{ s.name }} · 服务商报告</strong>
       <span>{{ s.usedBytes == null ? "未提供用量" : formatBytes(s.usedBytes) }} / {{ s.quotaBytes ? formatBytes(s.quotaBytes) : "额度未知" }}</span>
       <p v-if="s.usedBytes != null && known">
-        {{ s.usedBytes >= v.usedBytes ? "比本地估算多" : "比本地估算少" }} {{ formatBytes(Math.abs(s.usedBytes - v.usedBytes)) }}，统计范围和账期可能不同。
+        {{ difference(s.usedBytes) }}，统计范围、账期和截止时间可能不同。
       </p>
+      <p v-if="s.expire && s.expire <= v.until" class="note">该订阅已到期，请核对服务商账单。</p>
+      <p v-else-if="v.until - (s.updated || s.fetched) > 86400000" class="note">上次{{ s.updated ? "订阅更新" : "读取报告" }}已超过 24 小时，请核对最新账单。</p>
       <p class="muted">{{ deviceName(s.device) }} 于 {{ formatDateTime(s.fetched) }} 读取<span v-if="s.updated"> · 订阅更新 {{ formatDateTime(s.updated) }}</span><span v-if="s.expire"> · 到期 {{ formatDateTime(s.expire) }}</span></p>
     </div>
     <details v-if="v.rawBytes" class="breakdown">

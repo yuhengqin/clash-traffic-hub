@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue"
 import { NButton, NCheckbox } from "naive-ui"
-import { state, canUseLocalControls, closeSettings } from "../core/store.ts"
+import { deviceName } from "../core/labels.ts"
+import { state, canUseLocalControls, canUseLocalSettings, closeSettings } from "../core/store.ts"
 import { afterSettings, api, refresh, toast } from "../core/dashboard.ts"
 import { UnconfirmedWrite } from "../core/api.ts"
 import { controllerAddress } from "../core/utils.ts"
@@ -58,7 +59,7 @@ function submit() {
   else save()
 }
 async function save() {
-  if (busy.value || !canUseLocalControls()) return
+  if (busy.value || !canUseLocalSettings()) return
   error.value = confirmError.value = ""
   busy.value = true
   try {
@@ -138,7 +139,7 @@ function reviewTraffic() {
 <template>
   <Modal ref="modal" :title="firstRun ? '连接 Mihomo' : '本机设置'" :locked="busy" @close="finish" v-slot="{ close }">
     <p class="muted" v-if="firstRun">填写 Clash 或 Mihomo 的外部控制器地址。首次采样后，从下一次开始统计新增流量。</p>
-    <p class="muted" v-else-if="runtime.hubMode">只接收其他设备的上报时，地址和密钥都可以留空。</p>
+    <p class="muted" v-else-if="runtime.hubMode">正在设置中心 {{ deviceName(runtime.localDeviceId) }}。控制器和直连过滤只影响本机采集，保留期限和月套餐覆盖中心所有设备。只接收上报时，地址和密钥可留空。</p>
     <p class="muted" v-else-if="allowEmpty">可以先保存看板偏好，填写控制器地址后再开始采集。</p>
     <form id="settingsForm" :class="{ setup: firstRun }" @submit.prevent="submit">
       <fieldset class="form" :disabled="busy">
@@ -184,7 +185,7 @@ function reviewTraffic() {
         </div>
       </fieldset>
     </form>
-    <section v-if="!firstRun" class="danger-zone">
+    <section v-if="!firstRun && canUseLocalControls()" class="danger-zone">
       <p v-if="cleared" class="good" role="status">已清除流量记录。其他设置仍需单独保存。</p>
       <template v-else>
         <h3>清除流量</h3>

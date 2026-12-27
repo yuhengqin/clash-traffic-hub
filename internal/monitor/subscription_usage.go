@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/bits"
 	"net/http"
 	"slices"
 	"sort"
@@ -66,24 +67,25 @@ func (q *trafficSnapshot) awaitingUpload(ctx context.Context, device string) (bo
 }
 
 type subscriptionUsage struct {
-	Device        string             `json:"device,omitempty"`
-	Interrupted   bool               `json:"interrupted"`
-	Pending       bool               `json:"pending"`
-	Reports       []reportedProvider `json:"reports,omitempty"`
-	ID            int64              `json:"id"`
-	Name          string             `json:"name"`
-	Active        bool               `json:"active"`
-	Start         int64              `json:"start"`
-	End           int64              `json:"end"`
-	Zone          string             `json:"zone"`
-	Until         int64              `json:"until"`
-	Quota         int64              `json:"quotaBytes,omitempty"`
-	Raw           int64              `json:"rawBytes"`
-	Used          int64              `json:"usedBytes"`
-	MissingSource int64              `json:"missingSourceBytes"`
-	HistoryGap    bool               `json:"historyGap"`
-	Inexact       bool               `json:"inexact"`
-	Coverage      string             `json:"coverage"`
+	LastSampleMinute int64              `json:"lastSampleMinute,omitempty"`
+	Device           string             `json:"device,omitempty"`
+	Interrupted      bool               `json:"interrupted"`
+	Pending          bool               `json:"pending"`
+	Reports          []reportedProvider `json:"reports,omitempty"`
+	ID               int64              `json:"id"`
+	Name             string             `json:"name"`
+	Active           bool               `json:"active"`
+	Start            int64              `json:"start"`
+	End              int64              `json:"end"`
+	Zone             string             `json:"zone"`
+	Until            int64              `json:"until"`
+	Quota            int64              `json:"quotaBytes,omitempty"`
+	Raw              int64              `json:"rawBytes"`
+	Used             int64              `json:"usedBytes"`
+	MissingSource    int64              `json:"missingSourceBytes"`
+	HistoryGap       bool               `json:"historyGap"`
+	Inexact          bool               `json:"inexact"`
+	Coverage         string             `json:"coverage"`
 	usageEstimate
 	Manual  *manualUsage            `json:"manual,omitempty"`
 	FlClash *profileCharge          `json:"flClash,omitempty"`
@@ -202,6 +204,28 @@ func (r subscriptionRule) price(e aggregatedEntry, route trafficRoute) (rate int
 	return 1000, false
 }
 
+// 账期边界所在小时可能还包含前后账期的位图，只取选区内的最后一分钟。
+func (c coverage) latest(start, until int64) int64 {
+	var last int64
+	for _, hours := range c {
+		for at, mask := range hours {
+			if at >= until || at+hourMS <= start || at+hourMS <= last {
+				continue
+			}
+			n := (min(until, at+hourMS) - at + minuteMS - 1) / minuteMS
+			mask &= (uint64(1) << n) - 1
+			if mask == 0 {
+				continue
+			}
+			minute := at + int64(bits.Len64(mask)-1)*minuteMS
+			if minute >= start/minuteMS*minuteMS {
+				last = max(last, minute)
+			}
+		}
+	}
+	return last
+}
+
 func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription, now time.Time, previous bool) (subscriptionUsage, error) {
 	u := subscriptionUsage{ID: p.ID, Device: p.Device, Start: p.Since, Zone: p.TimeZone, Until: now.UnixMilli() + 1, Days: []dailyUsage{}, Top: map[string][]usageSlice{}}
 	calendar, err := p.schedule()
@@ -230,6 +254,7 @@ func (q *trafficSnapshot) subscriptionUsage(ctx context.Context, p subscription,
 			return u, err
 		}
 		u.Coverage = cov.status(lo, u.Until, q.limits.Day)
+		u.LastSampleMinute = cov.latest(lo, u.Until)
 		gaps, err := q.interruptions(ctx, lo, u.Until, p.Device)
 		if err != nil {
 			return u, err

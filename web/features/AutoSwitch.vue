@@ -41,6 +41,28 @@ const offline = computed(() => {
 const canSave = computed(() => !!original.value && !uncertain.value && !saving.value &&
   (!draft.enabled || (!loading.value && groups.value.length > 0 && !groupError.value)))
 
+const previewing = ref(false)
+let savedDraft: { values: typeof draft; targets: Target[]; days: number } | undefined
+function togglePreview() {
+  if (draft.enabled || original.value?.enabled || uncertain.value || saving.value) return
+  if (!savedDraft) {
+    savedDraft = { values: { ...draft }, targets: [...targets.values()].map(item => ({ ...item })), days: days.value }
+    previewing.value = true
+    if (!draft.threshold) draft.threshold = "100"
+    if (!groups.value.length) loadGroups()
+  } else {
+    api.abort("replay")
+    Object.assign(draft, savedDraft.values)
+    targets.clear()
+    for (const item of savedDraft.targets) targets.set(item.groupName, item)
+    for (const { name } of groups.value) {
+      if (!targets.has(name)) targets.set(name, { groupName: name, targetProxy: "", enabled: false })
+    }
+    days.value = savedDraft.days
+    savedDraft = undefined
+    previewing.value = false
+  }
+}
 function enable(value: boolean) {
   draft.enabled = value
   if (value && !draft.threshold) draft.threshold = "100"
@@ -91,7 +113,7 @@ async function loadGroups() {
     }
     groups.value = available
   } catch (err) {
-    if (!isAbortError(err)) groupError.value = "无法更新策略组。请检查控制器后重试，或先取消勾选「启用自动切换」并保存。"
+    if (!isAbortError(err)) groupError.value = previewing.value ? "无法读取策略组，请检查本机控制器后重试。" : "无法更新策略组。请检查控制器后重试，或先取消勾选「启用自动切换」并保存。"
   } finally {
     loading.value = false
   }
@@ -130,13 +152,17 @@ const proposed = computed<SwitchSettings>(() => ({
   cooldownSeconds: Math.round(Number(draft.cooldown) * 60), restoreEnabled: false, restoreQuietMinutes: 0,
   groupTargets: [...targets.values()].filter(item => item.targetProxy).map(item => ({ ...item })),
 }))
-watch([proposed, days, () => draft.enabled], () => {
+watch([proposed, days, previewing, () => draft.enabled], () => {
   api.abort("replay")
   replay.value = undefined
   replayError.value = ""
 })
 async function preview() {
-  if (running.value || !canUseLocalControls()) return
+  if (running.value || !canUseLocalControls() || (!draft.enabled && !previewing.value)) return
+  if (!proposed.value.groupTargets?.some(target => target.enabled)) {
+    replayError.value = "请先选择策略组和目标节点，再回放规则。"
+    return
+  }
   running.value = true
   replayError.value = ""
   replay.value = undefined
@@ -149,7 +175,7 @@ async function preview() {
 
 async function save() {
   const config = original.value
-  if (!config || saving.value || !(canSave.value || uncertain.value) || !canUseLocalControls()) return
+  if (previewing.value || !config || saving.value || !(canSave.value || uncertain.value) || !canUseLocalControls()) return
   const threshold = megabytesToBytes(draft.threshold)
   const cooldown = Math.round(Number(draft.cooldown) * 60)
   if (draft.enabled) {
@@ -216,10 +242,16 @@ onUnmounted(() => {
       <button v-if="error" class="link" @click="loadConfig">重试</button>
     </div>
     <form v-else id="autoSwitchForm" class="form" :inert="saving" @submit.prevent="save" @input="!uncertain && (error = '')">
-      <NCheckbox :checked="draft.enabled" @update:checked="enable">启用自动切换</NCheckbox>
+      <div class="row spread">
+        <NCheckbox :disabled="previewing" :checked="draft.enabled" @update:checked="enable">启用自动切换</NCheckbox>
+        <button v-if="!original.enabled && !draft.enabled && !uncertain" type="button" class="link" :aria-expanded="previewing" @click="togglePreview">
+          {{ previewing ? "退出预览" : "预览与回放" }}
+        </button>
+      </div>
+      <p v-if="previewing" class="notice">当前仅预览。选择策略组和目标节点后可回放，退出时丢弃预览修改。不会启用自动切换。</p>
       <p class="muted">同一主机在策略组内的上传和下载合计达到阈值时，切换到指定节点。每分钟最多切换一次。</p>
       <Transition name="reveal">
-        <div v-if="draft.enabled" class="switch-fields">
+        <div v-if="draft.enabled || previewing" class="switch-fields">
           <fieldset class="fields">
             <label>每分钟阈值（MB）<input id="autoSwitchThreshold" v-model="draft.threshold" type="number" inputmode="decimal" min="0" step="any" required /></label>
             <label>冷却时间（分钟，0 表示不等待）<input id="autoSwitchCooldown" v-model="draft.cooldown" type="number" inputmode="decimal" min="0" step="any" required /></label>
@@ -241,10 +273,10 @@ onUnmounted(() => {
             </label>
           </div>
           <p v-if="!loading && !groupError && offline.length" class="muted">暂不可用的策略组将保留原设置：{{ offline.map(item => item.groupName).join("、") }}</p>
-          <details class="replay">
+          <details class="replay" :open="previewing">
             <summary>触发条件与历史回放</summary>
             <div class="form">
-              <NCheckbox v-model:checked="draft.observeOnly">仅观察，记录命中并暂停切换与恢复</NCheckbox>
+              <NCheckbox v-if="!previewing" v-model:checked="draft.observeOnly">仅观察，记录命中并暂停切换与恢复</NCheckbox>
               <div class="fields">
                 <label>连续达标分钟数<input v-model="draft.sustained" type="number" min="1" max="60" required /></label>
                 <label>应用名称（可选）<input v-model="draft.process" placeholder="完整进程名" maxlength="512" /></label>
@@ -265,20 +297,22 @@ onUnmounted(() => {
               <p class="muted">仅回放本机已结束的分钟，按每分钟最终累计值和分钟起点估算，无法重现秒级顺序、节点状态和切换结果。不会保存规则或操作节点。</p>
             </div>
           </details>
-          <p v-if="draft.observeOnly" class="notice">保存后仅观察。已有恢复任务会暂停，退出观察模式后继续检查。</p>
+          <p v-if="draft.observeOnly && !previewing" class="notice">保存后仅观察。已有恢复任务会暂停，退出观察模式后继续检查。</p>
         </div>
       </Transition>
-      <NCheckbox :checked="draft.restore" @update:checked="restore">自动恢复原节点</NCheckbox>
-      <Transition name="reveal">
-        <label v-if="draft.restore">连续多少分钟未触发后恢复
-          <input id="autoRestoreQuietMinutes" v-model="draft.quiet" type="number" inputmode="numeric" min="1" step="1" required />
-        </label>
-      </Transition>
-      <p v-if="draft.restore" class="muted">{{ !draft.enabled ? '暂停新切换后，已有任务仍会尝试恢复。' : '' }}手动更换节点后不再自动恢复。</p>
+      <template v-if="!previewing">
+        <NCheckbox :checked="draft.restore" @update:checked="restore">自动恢复原节点</NCheckbox>
+        <Transition name="reveal">
+          <label v-if="draft.restore">连续多少分钟未触发后恢复
+            <input id="autoRestoreQuietMinutes" v-model="draft.quiet" type="number" inputmode="numeric" min="1" step="1" required />
+          </label>
+        </Transition>
+        <p v-if="draft.restore" class="muted">{{ !draft.enabled ? '暂停新切换后，已有任务仍会尝试恢复。' : '' }}手动更换节点后不再自动恢复。</p>
+      </template>
       <p v-if="error" role="alert">{{ error }}</p>
       <div class="form-actions">
         <NButton @click="close">取消</NButton>
-        <NButton type="primary" attr-type="submit" :disabled="saving || (!canSave && !uncertain)" :loading="saving">{{ uncertain ? "核对保存结果" : "保存修改" }}</NButton>
+        <NButton v-if="!previewing" type="primary" attr-type="submit" :disabled="saving || (!canSave && !uncertain)" :loading="saving">{{ uncertain ? "核对保存结果" : "保存修改" }}</NButton>
       </div>
     </form>
     <section v-if="events.length || eventError" class="events">

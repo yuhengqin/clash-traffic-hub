@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from "vue"
 import { IconCheck, IconMoon, IconRefresh, IconSettings, IconSun, IconSwitchHorizontal } from "@tabler/icons-vue"
-import { canUseLocalControls, openSettings, state } from "../core/store.ts"
+import { canUseLocalControls, canUseLocalSettings, openSettings, state } from "../core/store.ts"
 import { refresh } from "../core/dashboard.ts"
 import { formatDateTime } from "../core/utils.ts"
 import logo from "../favicon.svg"
@@ -30,11 +30,11 @@ const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" :
   <header class="topbar">
     <div class="container row">
       <h1 class="row"><img :src="logo" alt="" width="30" height="30" />Clash Traffic Hub</h1>
-      <div class="actions row" v-if="dashboard && canUseLocalControls()">
-        <button v-if="settings.mihomo?.url" id="autoSwitchBtn" class="plain" @click="autoSwitch.open = true">
+      <div class="actions row" v-if="dashboard && canUseLocalSettings()" :class="{ desktop: !canUseLocalControls() }">
+        <button v-if="canUseLocalControls() && settings.mihomo?.url" id="autoSwitchBtn" class="plain" @click="autoSwitch.open = true">
           <IconSwitchHorizontal />自动切换<span :class="{ good: autoSwitch.enabled }">{{ switchLabel }}</span>
         </button>
-        <button id="settingsBtn" class="plain" @click="openSettings()"><IconSettings />设置</button>
+        <button id="settingsBtn" class="plain" @click="openSettings()"><IconSettings />{{ canUseLocalControls() ? "设置" : "本机设置" }}</button>
       </div>
       <span v-if="dashboard" id="lastRefresh" class="muted" :title="runtime.lastUpdated ? formatDateTime(runtime.lastUpdated) : ''">{{ updated }}</span>
       <button v-if="dashboard" id="refreshBtn" class="plain" :disabled="runtime.loading || runtime.refreshing" :aria-busy="runtime.refreshing" title="刷新" aria-label="刷新" @click="manualRefresh">

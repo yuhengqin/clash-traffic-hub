@@ -217,6 +217,11 @@ export function canUseLocalControls(current = state) {
   return localControls && current.filters.device === localDeviceId
 }
 
+export function canUseLocalSettings(current = state) {
+  return canUseLocalControls(current) ||
+    (current.runtime.localControls && current.runtime.hubMode && current.filters.device === "all")
+}
+
 export function openSettings(firstRun = false) {
   state.settings.firstRun = firstRun
   state.settings.open = true

@@ -144,3 +144,18 @@ func TestHistoryAndOutletRanking(t *testing.T) {
 		}
 	}
 }
+
+func TestLatestSampleStaysInPeriod(t *testing.T) {
+	at := hourMS * 30
+	c := coverage{"mac": {at: 1<<5 | 1<<11 | 1<<17}, "windows": {at: 1 << 13}}
+	for _, v := range []struct{ start, until, want int64 }{{6, 11, 0}, {6, 12, 11}, {6, 14, 13}, {12, 17, 13}, {18, 30, 0}} {
+		got := c.latest(at+v.start*minuteMS, at+v.until*minuteMS)
+		want := int64(0)
+		if v.want > 0 {
+			want = at + v.want*minuteMS
+		}
+		if got != want {
+			t.Fatalf("range %+v: got %d, want %d", v, got, want)
+		}
+	}
+}

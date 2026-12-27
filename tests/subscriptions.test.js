@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { parseRates, projection, splitNames, usageKnown } from "../web/core/subscriptions.ts"
+import { preferredZone, parseRates, projection, splitNames, usageKnown } from "../web/core/subscriptions.ts"
 
 test("倍率保留千分位与节点名内的等号", () => {
   assert.deepEqual(parseRates("a=b = 1.125\n另一个 = 0.1"), { "a=b": 1125, 另一个: 100 })
@@ -20,4 +20,14 @@ test("缺失来源、边界和采样不能生成预测", () => {
     assert.equal(projection({ ...v, ...condition }), undefined)
     assert.equal(usageKnown({ ...v, ...condition, usedBytes: 0 }), false)
   }
+})
+
+test("新增套餐优先采用设备已有的统一时区，冲突时保留浏览器时区", () => {
+  const plans = [{ device: "one", timeZone: "Asia/Shanghai" }, { device: "two", timeZone: "Asia/Shanghai" }]
+  assert.equal(preferredZone(plans, "", "UTC"), "Asia/Shanghai")
+  assert.equal(preferredZone([], "one", "UTC"), "UTC")
+  plans.push({ device: "one", timeZone: "Asia/Tokyo" })
+  assert.equal(preferredZone(plans, "", "UTC"), "UTC")
+  assert.equal(preferredZone(plans, "one", "UTC"), "UTC")
+  assert.equal(preferredZone(plans, "two", "UTC"), "Asia/Shanghai")
 })
