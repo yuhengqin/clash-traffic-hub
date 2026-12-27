@@ -95,33 +95,33 @@ useDashboard()
 </script>
 
 <template>
-  <NConfigProvider :locale="zhCN" :theme="dark ? darkTheme : null" :theme-overrides="themeOverrides">
-    <main class="container workspace" :class="{ breakdown: !analysis.overview }">
-      <header class="navigation">
-        <h1 class="row"><img :src="logo" alt="" width="30" height="30" />Clash Traffic Hub</h1>
-        <nav aria-label="看板导航" class="dimensions" v-selection="String(active) + visibleDimensions.length + findings.length"
-          :inert="!runtime.ready" @focusin="revealNavItem">
-          <button id="dimension-overview" data-dimension="overview" :aria-pressed="active === 'overview'" @click="showRanking('overview')">
-            <IconLayoutDashboard aria-hidden="true" />概览
+  <NConfigProvider abstract :locale="zhCN" :theme="dark ? darkTheme : null" :theme-overrides="themeOverrides">
+    <header class="navigation">
+      <h1 class="row"><img :src="logo" alt="" width="30" height="30" />Clash Traffic Hub</h1>
+      <nav aria-label="看板导航" class="dimensions" v-selection="String(active) + visibleDimensions.length + findings.length"
+        :inert="!runtime.ready" @focusin="revealNavItem">
+        <button id="dimension-overview" data-dimension="overview" :aria-pressed="active === 'overview'" @click="showRanking('overview')">
+          <IconLayoutDashboard aria-hidden="true" />概览
+        </button>
+        <h2>流量维度</h2>
+        <button v-for="key in visibleDimensions" :key :id="'dimension-' + key" :data-dimension="key"
+          :aria-pressed="active === key" @click="showRanking(key)">
+          <component :is="icons[key]" aria-hidden="true" />{{ dimensions[key] }}
+        </button>
+        <div class="workspace-tools">
+          <h2>深入分析</h2>
+          <button id="exploreBtn" :aria-pressed="active === 'explore'" @click="page.name !== 'explore' && visit('explore', 'exploreBtn')">
+            <IconAdjustmentsHorizontal aria-hidden="true" />交叉分析
           </button>
-          <h2>流量维度</h2>
-          <button v-for="key in visibleDimensions" :key :id="'dimension-' + key" :data-dimension="key"
-            :aria-pressed="active === key" @click="showRanking(key)">
-            <component :is="icons[key]" aria-hidden="true" />{{ dimensions[key] }}
+          <button id="insightsBtn" :aria-pressed="active === 'report'" @click="page.name !== 'report' && visit('report', 'insightsBtn')">
+            <IconActivity aria-hidden="true" />用量洞察<span v-if="findings.length" class="finding-count">{{ findings.length }}</span>
           </button>
-          <div class="workspace-tools">
-            <h2>深入分析</h2>
-            <button id="exploreBtn" :aria-pressed="active === 'explore'" @click="page.name !== 'explore' && visit('explore', 'exploreBtn')">
-              <IconAdjustmentsHorizontal aria-hidden="true" />交叉分析
-            </button>
-            <button id="insightsBtn" :aria-pressed="active === 'report'" @click="page.name !== 'report' && visit('report', 'insightsBtn')">
-              <IconActivity aria-hidden="true" />用量洞察<span v-if="findings.length" class="finding-count">{{ findings.length }}</span>
-            </button>
-            <button id="subscriptionsBtn" :aria-pressed="active === 'plans'" @click="page.name === 'editor' ? returnPage() : !plans && visit('plans', 'subscriptionsBtn')"><IconWallet aria-hidden="true" />套餐管理</button>
-          </div>
-        </nav>
-        <DashboardTools :dark :dashboard @toggle-theme="toggleTheme" />
-      </header>
+          <button id="subscriptionsBtn" :aria-pressed="active === 'plans'" @click="page.name === 'editor' ? returnPage() : !plans && visit('plans', 'subscriptionsBtn')"><IconWallet aria-hidden="true" />套餐管理</button>
+        </div>
+      </nav>
+      <DashboardTools :dark :dashboard @toggle-theme="toggleTheme" />
+    </header>
+    <main :class="{ breakdown: !analysis.overview }">
       <section v-show="!dashboard" class="tool-page" aria-labelledby="pageTitle">
         <header class="page-heading row">
           <h2 id="pageTitle" tabindex="-1">{{ pageTitle }}</h2>
@@ -157,12 +157,11 @@ useDashboard()
         </template>
       </div>
       <Explorer v-if="runtime.ready" v-show="dashboard" />
+      <Settings v-if="settings.open && canUseLocalSettings()" />
+      <AutoSwitch v-if="autoSwitch.open && canUseLocalControls() && settings.mihomo?.url" />
+      <div role="status" aria-live="polite">
+        <Transition name="toast"><div v-if="message" class="toast">{{ message }}</div></Transition>
+      </div>
     </main>
-
-    <Settings v-if="settings.open && canUseLocalSettings()" />
-    <AutoSwitch v-if="autoSwitch.open && canUseLocalControls() && settings.mihomo?.url" />
-    <div role="status" aria-live="polite">
-      <Transition name="toast"><div v-if="message" class="toast">{{ message }}</div></Transition>
-    </div>
   </NConfigProvider>
 </template>

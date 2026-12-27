@@ -171,6 +171,47 @@ async function checkShortSidebar(browser, origin) {
   await done()
 }
 
+async function checkSidebarTools(browser, origin) {
+  const { page, done } = await openPage(browser, origin, 1280, 630, async page => {
+    await page.route("**/api/settings", async route => {
+      const settings = await (await route.fetch()).json()
+      await route.fulfill({ json: { ...settings, mihomo: { url: "http://127.0.0.1:9090" } } })
+    })
+  })
+  await ready(page)
+  const buttons = () => page.locator(".nav-tools button").evaluateAll(nodes => Object.fromEntries(nodes.map(el => {
+    const { x, y, width, height } = el.getBoundingClientRect()
+    return [el.id || "theme", [x, y, width, height]]
+  })))
+  const initial = await buttons()
+  assert.ok(await page.evaluate(() => document.documentElement.scrollHeight > innerHeight))
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
+  assert.deepEqual(await buttons(), initial, "滚到页脚时工具区不能上移")
+  await page.click("#dimension-rule")
+  await ready(page)
+  assert.ok(await page.evaluate(() => document.querySelector("footer").getBoundingClientRect().bottom <= innerHeight))
+  assert.deepEqual(await buttons(), initial, "短排行与长页的工具位置应一致")
+  await chooseDevice(page, "local")
+  await page.locator("#autoSwitchBtn").waitFor()
+  const { autoSwitchBtn, ...local } = await buttons()
+  assert.ok(autoSwitchBtn[1] < initial.refreshBtn[1])
+  assert.deepEqual(local, initial, "显示自动切换时，刷新、设置和主题按钮不移位")
+  await chooseDevice(page, "mac")
+  await ready(page)
+  assert.deepEqual(await buttons(), { refreshBtn: initial.refreshBtn, theme: initial.theme })
+  for (const id of ["exploreBtn", "insightsBtn", "subscriptionsBtn"]) {
+    await page.click("#" + id)
+    await page.locator("#pageTitle:visible").waitFor()
+    assert.deepEqual(await buttons(), { theme: initial.theme }, "独立页面保留同一位置和大小的主题按钮")
+    for (const theme of ["dark", "light"]) {
+      await page.getByRole("button", { name: theme === "dark" ? "切换深色主题" : "切换浅色主题" }).click()
+      assert.equal(await page.locator("html").getAttribute("data-theme"), theme)
+      assert.deepEqual((await buttons()).theme, initial.theme)
+    }
+  }
+  await done()
+}
+
 async function checkAnalysis(browser, origin, width, height) {
   const { page, queries, done } = await openPage(browser, origin, width, height)
   const phone = width < 768
@@ -1686,6 +1727,7 @@ async function main() {
     await checkAnalysis(browser, origin, 390, 844)
     await checkFeatureRecovery(browser, origin)
     await checkShortSidebar(browser, origin)
+    await checkSidebarTools(browser, origin)
     await checkDeviceStatus(browser, origin)
     await checkMeter(browser, origin, 1366)
     await checkMeter(browser, lan, 320)

@@ -43,7 +43,6 @@ const switchLabel = computed(() => autoSwitch.enabled == null ? "状态未知" :
     </div>
     <button class="plain theme" :aria-label="themeLabel" @click="$emit('toggleTheme')">
       <IconSun v-if="dark" class="swap" /><IconMoon v-else class="swap" />
-      <span v-if="!showSettings">{{ themeLabel }}</span>
     </button>
   </div>
 </template>
