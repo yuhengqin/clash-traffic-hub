@@ -23,9 +23,9 @@ watch(() => props.data, data => {
   limit.value = 10
 }, { immediate: true })
 watch(field, () => { limit.value = 10 })
-function canFilter(label: string) {
-  if (field.value === "provider" && (label === "Unknown" || label.includes(" → "))) return false
-  return !!label && !props.groups.some(g => g.field === field.value && g.name === label)
+function canFilter(label: string, key: Rank = field.value) {
+  if (key === "provider" && (label === "Unknown" || label.includes(" → "))) return false
+  return !!label && !props.groups.some(g => g.field === key && g.name === label)
 }
 function change(delta: number) {
   if (!delta) return "持平"
@@ -72,7 +72,7 @@ function amount(p: Point) {
       <div class="muted">{{ formatDateTime(point.timestamp) }} · {{ amount(point) }}</div>
       <p v-if="data.unplaced" class="muted">另有 {{ formatBytes(data.unplaced) }} 已计入总量，无法定位到具体刻度。</p>
     </section>
-    <FlowPaths v-if="data.paths.length" :paths="data.paths" :total="bytes(data)" />
+    <FlowPaths v-if="data.paths.length" :paths="data.paths" :total="bytes(data)" :can-filter="canFilter" @refine="(key,name) => $emit('refine', key, name)" />
     <div class="row by-field">
       <h3>流量排行</h3>
       <select v-model="field" aria-label="排行维度">

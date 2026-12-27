@@ -29,6 +29,7 @@ export interface Finding {
   device: string; process?: string; host?: string; outbound?: string
 }
 export interface Report {
+  start?: number; windows?: number
   end: number; observed: number; devices: number; pending: number; comparable: number; weekly: number; interrupted: number
   items: Finding[]
 }

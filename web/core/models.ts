@@ -9,7 +9,7 @@ export interface Analysis {
   dimension: Dimension; focus: string | null; secondary: string | null
   overview: boolean; groupBy?: Dimension
 }
-export interface ListState { expanded?: boolean; search: string; sort: Series; order: "asc" | "desc"; page: number; selected?: string[] }
+export interface ListState { grouped?: boolean; openGroup?: string; hideMatch?: boolean; expanded?: boolean; search: string; sort: Series; order: "asc" | "desc"; page: number; selected?: string[] }
 export interface Lists { primary: ListState; secondary: ListState; detail: { page: number } }
 export type OriginalRange = Pick<Filters, "range" | "start" | "endExclusive" | "trendBucket"> | null
 export interface Navigation {
@@ -58,7 +58,11 @@ export interface Settings {
   retentionDays: number
 }
 export interface Traffic { upload: number; download: number; total: number }
-export interface Ranking extends Traffic { label: string }
+export interface Ranking extends Traffic {
+  label: string
+  sources?: { device: string; providers?: string[]; bytes: number }[]
+  sourceCount?: number
+}
 export interface Point {
   missingSourceBytes?: number
   coverage?: "observed" | "partial" | "unobserved" | "expired" | "future"

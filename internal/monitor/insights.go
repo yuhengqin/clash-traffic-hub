@@ -23,6 +23,8 @@ type finding struct {
 	Weeks     int    `json:"weeks,omitempty"`
 }
 type insights struct {
+	Start       int64     `json:"start,omitempty"`
+	Windows     int       `json:"windows,omitempty"`
 	End         int64     `json:"end"`
 	Devices     int       `json:"devices"`
 	Observed    int       `json:"observed"`
@@ -132,7 +134,17 @@ func (s *service) handleInsights(r *http.Request) trafficResult {
 		return trafficResult{400, errors.New("请选择有效设备")}
 	}
 	end := s.currentTime().UnixMilli() / minuteMS * minuteMS
-	result, err := s.recentInsights(r.Context(), end, id)
+	var result insights
+	var err error
+	if period := r.URL.Query().Get("period"); period != "" {
+		loc, zoneErr := queryZone(r.URL.Query().Get("zone"))
+		if zoneErr != nil || loc == nil || period != "today" && period != "7d" {
+			return trafficResult{400, errors.New("请选择今天或近七天及有效时区")}
+		}
+		result, err = s.pastInsights(r.Context(), end, id, loc, period == "7d")
+	} else {
+		result, err = s.recentInsights(r.Context(), end, id)
+	}
 	if err != nil {
 		return trafficResult{500, errors.New("无法比较近期流量，请稍后重试")}
 	}

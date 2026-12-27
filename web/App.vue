@@ -17,7 +17,7 @@ import { dashboard, page, pageTitle } from "./core/pages.ts"
 import { useLazyView } from "./core/panel.ts"
 import { kinds, type Report } from "./core/explore.ts"
 import { deviceName } from "./core/labels.ts"
-import { formatBytes } from "./core/utils.ts"
+import { formatBytes, formatShortTime } from "./core/utils.ts"
 import type { Dimension } from "./core/models.ts"
 import Settings from "./features/Settings.vue"
 import AutoSwitch from "./features/AutoSwitch.vue"
@@ -130,7 +130,8 @@ useDashboard()
         </Transition>
         <div v-if="analysis.overview && first && filters.start <= Date.now() && Date.now() < filters.endExclusive" class="finding-summary row">
           <button class="link" id="firstFinding" @click="visit('explore', 'firstFinding', first)">
-            <IconActivity />{{ kinds[first.kind] }} · {{ deviceName(first.device) }} · {{ formatBytes(first.bytes) }}
+            <IconActivity /><span>{{ kinds[first.kind] }} · {{ [deviceName(first.device), first.process, first.host, first.outbound].filter(Boolean).join(" → ") }}
+              · {{ formatShortTime(first.start) }}–{{ formatShortTime(first.end) }} · {{ formatBytes(first.bytes) }}</span>
           </button>
           <button class="link" id="allFindings" @click="visit('report', 'allFindings')">查看全部 {{ findings.length }} 条洞察</button>
         </div>

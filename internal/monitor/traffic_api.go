@@ -16,6 +16,16 @@ func (s *service) handleAggregate(r *http.Request) trafficResult {
 		return trafficResult{http.StatusBadRequest, err}
 	}
 
+	if dimension == "outbound" && r.URL.Query().Get("sources") == "1" {
+		if device != r.URL.Query().Get("device") || end-start > 1462*summaryBucketSize || end > 253402300799999 {
+			return trafficResult{400, errRange}
+		}
+		rows, err := s.outletRanking(r.Context(), start, end, device)
+		if err != nil {
+			return trafficResult{500, errors.New("无法读取代理来源，请重试")}
+		}
+		return trafficResult{200, rows}
+	}
 	raw := r.URL.Query().Get("raw") == "1"
 	data, err := s.queryAggregate(r.Context(), dimension, start, end, raw, device)
 	if err != nil {

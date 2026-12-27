@@ -22,6 +22,14 @@ function explain(f: Finding) {
 </script>
 <template>
   <section>
+    <template v-if="report.start">
+      <h3>历史洞察 <small>{{ formatDateTime(report.start) }} 至 {{ formatDateTime(report.end) }}（不含）</small></h3>
+      <p class="muted">按设备每 5 分钟检查一次，已检查 {{ report.observed }} / {{ report.windows || 0 }} 个时段，{{ report.comparable }} 个整点可比较前一小时。
+        <span v-if="report.pending">{{ report.pending }} 台正在补传。</span>
+        <span v-if="report.interrupted">{{ report.interrupted }} 台有中断或重置。</span>
+        不完整的时段跳过。每天每台设备每类只列出用量最高的一项。</p>
+    </template>
+    <template v-else>
     <h3>最近 60 个已结束的分钟 <small>{{ formatDateTime(report.end - 3600000) }} 至 {{ formatDateTime(report.end) }}（不含）</small></h3>
     <p class="muted">
       {{ report.observed }} / {{ report.devices }} 台设备可分析，{{ report.comparable }} 台可与前一小时比较，{{ report.weekly }} 台可与往周比较。
@@ -29,19 +37,20 @@ function explain(f: Finding) {
       <span v-if="report.interrupted">{{ report.interrupted }} 台有采样中断或计数器重置。</span>
     </p>
     <p class="muted">往周比较使用 {{ weekly(report.end) }}，不含结束时刻。</p>
+    </template>
     <p class="empty" v-if="!report.items.length">
       {{ report.observed || report.weekly ? "可分析的时段没有达到提示阈值。" : "暂时没有可分析的设备。需要连续一小时的完整分钟采样。" }}
     </p>
-    <article v-for="f in report.items" :key="f.device + ':' + f.kind">
+    <article v-for="f in report.items" :key="f.device + ':' + f.kind + f.start">
       <header><strong>{{ kinds[f.kind] }}</strong><b>{{ formatBytes(f.bytes) }}</b></header>
       <div>{{ [deviceName(f.device), f.process, f.host, f.outbound].filter(Boolean).join(" → ") }}</div>
       <p class="muted">{{ explain(f) }}</p>
       <div class="row">
         <small>{{ formatDateTime(f.start) }} 至 {{ formatDateTime(f.end) }}</small>
-        <button class="link" :id="'finding-' + f.device + '-' + f.kind" @click="$emit('inspect', f)">查看时段</button>
+        <button class="link" :id="'finding-' + f.device + '-' + f.kind + '-' + f.start" @click="$emit('inspect', f)">查看时段</button>
       </div>
     </article>
-    <p class="muted">每台设备每类只列出用量最高的一项。往周比较取最近一个完整 UTC 小时，对照过去四周同一时段，至少需要两周数据。</p>
+    <p v-if="!report.start" class="muted">每台设备每类只列出用量最高的一项。往周比较取最近一个完整 UTC 小时，对照过去四周同一时段，至少需要两周数据。</p>
   </section>
 </template>
 <style scoped>

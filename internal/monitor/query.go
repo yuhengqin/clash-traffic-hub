@@ -213,3 +213,46 @@ func sortedAggregatedDataRows(items map[string]*aggregatedData) []aggregatedData
 	})
 	return results
 }
+
+type rankedOutlet struct {
+	aggregatedData
+	Sources     []usageSlice `json:"sources"`
+	SourceCount int          `json:"sourceCount"`
+}
+
+// 从相同的选区和快照计算排行与归属，避免借用近 30 天或当前配置推测来源。
+func (s *service) outletRanking(ctx context.Context, start, end int64, device string) ([]rankedOutlet, error) {
+	q, err := s.readTraffic(ctx, start, end, []string{device})
+	if err != nil {
+		return nil, err
+	}
+	defer q.tx.Rollback()
+	totals := map[string]*aggregatedData{}
+	sources := map[usageKey]int64{}
+	_, err = q.walkPaths(ctx, start, end, 0, 0, device, nil, func(e aggregatedEntry, _ bool) error {
+		row := totals[e.Outbound]
+		if row == nil {
+			row = &aggregatedData{Label: e.Outbound}
+			totals[e.Outbound] = row
+		}
+		row.Upload += e.Upload
+		row.Download += e.Download
+		row.Total += e.Upload + e.Download
+		row.Count += e.Count
+		sources[outletKey(e, q.route(e.Chains))] += e.Upload + e.Download
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	byName := map[string][]usageSlice{}
+	for key, n := range sources {
+		byName[key.name] = append(byName[key.name], key.row(n))
+	}
+	rows := make([]rankedOutlet, 0, len(totals))
+	for _, item := range sortedAggregatedDataRows(totals) {
+		items := byName[item.Label]
+		rows = append(rows, rankedOutlet{item, topUsage(items), len(items)})
+	}
+	return rows, nil
+}

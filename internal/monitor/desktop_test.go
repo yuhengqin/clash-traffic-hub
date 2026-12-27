@@ -97,3 +97,50 @@ func TestYesterdaySnapshotAndMeterHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryAndOutletRanking(t *testing.T) {
+	now := time.Date(2026, 11, 22, 14, 9, 0, 0, time.UTC)
+	s := newSyncTestService(t, "mac", true, now)
+	at := now.Truncate(time.Hour).UnixMilli() - hourMS
+	coverHours(t, s, "mac", at-hourMS, 3)
+	mustOK(t, s.addToAggregateBuffer([]trafficLog{{Host: "a.test", Process: "app", Outbound: "node", Chains: []string{"node"}, Providers: []string{"source"}, Upload: 67 * mib}}, at+fiveMinutes))
+	insertTestAggregates(t, s.db, []aggregatedEntry{{DeviceID: "mac", Process: "app", Outbound: "node", BucketStart: at + minuteMS, Download: 11, Count: 1}})
+	read := func() insights {
+		return readSyncResponse[insights](t, syncTestRequest(t, s.routes(), "GET", "/api/traffic/insights?device=mac&period=7d&zone=UTC", nil))
+	}
+	v := read()
+	if v.Observed == 0 || v.Windows <= v.Observed || len(v.Items) == 0 {
+		t.Fatal(v)
+	}
+	found := false
+	for _, f := range v.Items {
+		if f.Kind == "burst" && f.Start == at+fiveMinutes && f.Bytes == 67*mib {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal(v)
+	}
+	url := fmt.Sprintf("/api/traffic/aggregate?start=%d&end=%d&dimension=outbound&sources=1&device=all", at, at+hourMS-1)
+	rows := readSyncResponse[[]rankedOutlet](t, syncTestRequest(t, s.routes(), "GET", url, nil))
+	if len(rows) != 1 || rows[0].Total != 67*mib+11 || rows[0].SourceCount != 2 || rows[0].Sources[0].Device != "mac" || rows[0].Sources[0].Providers[0] != "source" || len(rows[0].Sources[1].Providers) > 0 {
+		t.Fatal(rows)
+	}
+	s.meters = map[int64]replication.Meter{
+		at - hourMS + minuteMS: {Samples: 1, Gaps: 1},
+		at + 50*minuteMS:       {Samples: 1, Resets: 1},
+	}
+	v = read()
+	if len(v.Items) != 1 || v.Items[0].Kind != "burst" || v.Items[0].Start != at+fiveMinutes {
+		t.Fatal(v)
+	}
+	s.meters = map[int64]replication.Meter{at + minuteMS: {Samples: 1, Resets: 1}}
+	if v = read(); len(v.Items) != 0 || v.Interrupted != 1 {
+		t.Fatal(v)
+	}
+	for _, url := range []string{"/api/traffic/insights?period=week&zone=UTC", "/api/traffic/insights?period=7d&zone=Local", "/api/traffic/aggregate?dimension=outbound&sources=1&device=!!!&start=10&end=20"} {
+		if rec := syncTestRequest(t, s.routes(), "GET", url, nil); rec.Code != 400 {
+			t.Fatal(rec.Code)
+		}
+	}
+}

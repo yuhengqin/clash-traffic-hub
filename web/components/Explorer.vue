@@ -10,7 +10,8 @@ import { compareLabel, dimensions, getDirectPolicySummary, groupTrend, layer, ma
 import { refresh } from "../core/dashboard.ts"
 import { useNavigation } from "../core/navigation.ts"
 import { formatBytes, formatPercent, formatRelativeTime } from "../core/utils.ts"
-import { byDevice, primaryName, primaryTitle, secondaryName, secondaryTitle } from "../core/labels.ts"
+import { byDevice, deviceName, primaryName, primaryTitle, secondaryName, secondaryTitle } from "../core/labels.ts"
+import { groupSoftware, type RankedRow } from "../core/ranking.ts"
 import type { Series } from "../core/models.ts"
 import { deviceNotes, showDevices } from "../core/diagnostics.ts"
 import Connections from "./Connections.vue"
@@ -50,7 +51,20 @@ async function toggleTrend() {
     plot?.querySelector("select")?.focus({ preventScroll: true })
   }
 }
-const total = computed(() => rows.value.reduce((sum, row) => sum + row.total, 0))
+const applications = computed(() => layer.value === "ranking" && analysis.dimension === "process")
+const hideMatch = computed(() => layer.value === "ranking" && analysis.dimension === "rule" && list.value.hideMatch)
+const visibleRows = computed(() => hideMatch.value ? rows.value.filter(row => row.label.toLowerCase() !== "match") : rows.value)
+const total = computed(() => visibleRows.value.reduce((sum, row) => sum + row.total, 0))
+function toggleList(key: "grouped" | "hideMatch") {
+  list.value[key] = !list.value[key]
+  list.value.page = 0
+  list.value.openGroup = undefined
+}
+function inspect(row: RankedRow) {
+  if (!drillable.value) return
+  if (row.processes) list.value.openGroup = list.value.openGroup === row.label ? undefined : row.label
+  else enter(row.label)
+}
 const search = ref<HTMLInputElement>()
 const searchButton = ref<HTMLButtonElement>()
 const searchOpen = ref(false)
@@ -64,9 +78,10 @@ watch(sortOpen, async open => {
 })
 const term = computed(() => list.value.search.trim().toLowerCase())
 // 搜索只筛选已排序的数组，连续输入时不反复对整份排行排序。
-const ordered = computed(() => {
+const ordered = computed<RankedRow[]>(() => {
   const { sort, order } = list.value
-  return rows.value.slice().sort((a, b) => order === "desc" ? b[sort] - a[sort] : a[sort] - b[sort])
+  const source = applications.value && list.value.grouped && !term.value ? groupSoftware(visibleRows.value) : visibleRows.value.slice()
+  return source.sort((a, b) => order === "desc" ? b[sort] - a[sort] : a[sort] - b[sort])
 })
 const searchKeys = computed(() => {
   const devices = layer.value === "ranking" ? analysis.dimension === "device" : byDevice.value
@@ -80,6 +95,7 @@ const matches = computed(() => {
   const keys = searchKeys.value
   return ordered.value.filter((_, index) => keys[index].includes(keyword))
 })
+const matchedBytes = computed(() => matches.value.reduce((sum, row) => sum + row.total, 0))
 const compact = computed(() => layer.value === "ranking" && !term.value &&
   ["process", "host"].includes(analysis.dimension) && ordered.value.length > 20)
 const other = computed(() => {
@@ -116,6 +132,7 @@ const empty = computed(() => {
   if (runtime.errors.trend && filters.mode === "detail") return "趋势读取失败，无法确认明细是否已过期。"
   if (metrics.value.unavailable && !rows.value.length) return metrics.value.expired ? "所选时段已超出保留期" : "所选时段没有可用的采样记录"
   if (layer.value === "details") return "当前时段没有匹配的连接明细。请返回查看其他关联项或调整时间范围。"
+  if (hideMatch.value && rows.value.length && !visibleRows.value.length) return "所选时段只有兜底规则，取消隐藏可查看。"
   if (rows.value.length) return "当前列表中没有匹配的结果"
   return layer.value === "ranking" ? "所选时段暂无" + dimensions[analysis.dimension] + "记录" : "所选时段暂无关联记录"
 })
@@ -229,6 +246,8 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
       <button v-if="canCompare" class="plain compare-button" :aria-expanded="!!analysis.groupBy" @click="toggleTrend">
         <IconChartLine />{{ analysis.groupBy ? '收起趋势' : '对比趋势' }}{{ selected.length ? ' (' + selected.length + ')' : '' }}
       </button>
+      <button v-if="applications && rows.length > 1" class="plain desktop" :aria-pressed="!!list.grouped"
+        @click="toggleList('grouped')">{{ list.grouped ? "按进程显示" : "按软件归组" }}</button>
       <template v-if="layer !== 'details' && (rows.length || term || searchOpen || pending)">
         <div class="search row">
           <IconSearch aria-hidden="true" />
@@ -262,10 +281,16 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
       <button class="link" @click="compareLabel()">清空选择</button>
     </div>
     <p v-if="analysis.dimension === 'rule' && layer === 'ranking'" class="rule-note muted">
-      占比按已识别规则流量计算。未提供规则的流量仍计入顶部指标。
+      <button class="link" v-if="hideMatch || rows.some(row => row.label.toLowerCase() === 'match')" :aria-pressed="!!hideMatch"
+        @click="toggleList('hideMatch')">{{ hideMatch ? "显示兜底规则" : "隐藏兜底规则" }}</button>
+      {{ hideMatch ? "已排除 match，按其余已识别规则的 " + formatBytes(total) + " 计算占比。顶部和趋势保持原范围。进入交叉分析可查看剩余规则。" : "占比按已识别规则流量计算。未提供规则的流量仍计入顶部指标。" }}
     </p>
+    <p v-if="term && layer !== 'details' && !pending && !failed" class="list-summary muted" role="status">
+      匹配 {{ matches.length }} / {{ ordered.length }} 项 · 合计 {{ formatBytes(matchedBytes) }} · 占列表 {{ formatPercent(matchedBytes, total) }}
+    </p>
+    <p v-if="applications && list.grouped" class="muted">按名称合并同名进程、常见别名和辅助进程。点击分组展开，搜索和趋势使用原进程名。</p>
     <div v-if="compact" class="list-summary row muted">
-      <span>{{ other ? "前 20 项" : "全部" }} · 共 {{ rows.length }} 项 · 合计 {{ formatBytes(total) }}</span>
+      <span>{{ other ? "前 20 项" : "全部" }} · 共 {{ ordered.length }} 项 · 合计 {{ formatBytes(total) }}</span>
       <button class="link show-all" :aria-expanded="!!list.expanded" @click="toggleAll">{{ other ? "查看全部" : "只看前 20 项" }}</button>
     </div>
     <div v-if="!length" class="empty" role="status" :class="{ pending }">
@@ -276,7 +301,7 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
     </div>
     <Connections v-else-if="layer === 'details'" :rows="data.details.slice(start, start + pageSize)"
       @pointerover="($event: PointerEvent) => { if ($event.pointerType === 'mouse') lock(true) }" />
-    <table v-else class="traffic-table" :aria-label="title" :class="{ drillable, comparable: canCompare }"
+    <table v-else class="traffic-table" :aria-label="title" :class="{ drillable, comparable: canCompare, wide: rowIcon === IconWorld || rowIcon === IconRoute }"
       @pointerenter="$event.pointerType === 'mouse' && lock(true)" @pointerleave="lock(false)">
       <thead>
         <tr>
@@ -293,20 +318,36 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
       </thead>
       <tbody :key="layer + analysis.dimension">
         <tr v-for="row in records" :key="row.label"
-          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel, canCompare, selected, rowIcon === IconDevices && deviceNotes]"
-          @click="drillable && enter(row.label)">
+          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel, canCompare, selected, rowIcon === IconDevices && deviceNotes, row.sources, row.processes, list.openGroup === row.label]"
+          @click="inspect(row)">
           <td v-if="canCompare" class="choose" @click.stop>
-            <label><input type="checkbox" :checked="selected.includes(row.label)" :aria-label="'对比 ' + row.labelText"
+            <label v-if="!row.processes"><input type="checkbox" :checked="selected.includes(row.label)" :aria-label="'对比 ' + row.labelText"
               :disabled="selected.length >= maxCompare && !selected.includes(row.label)" @change="compareLabel(row.label)" /></label>
           </td>
           <th scope="row" class="item">
-            <CopyText :text="row.labelText" :label="itemLabel" :disabled="!copyable || row.label === 'Unknown'">
-              <component :is="drillable ? 'button' : 'span'" class="plain name" :data-label="row.label" :title="row.labelText">
+            <CopyText :text="row.labelText" :label="itemLabel" :disabled="!!row.processes || !copyable || row.label === 'Unknown'">
+              <component :is="drillable ? 'button' : 'span'" class="plain name" :data-label="row.label" :title="row.labelText" :aria-expanded="row.processes ? list.openGroup === row.label : undefined">
                 <component :is="rowIcon" aria-hidden="true" />
-                <span v-if="row.index < 0">{{ row.labelText }}</span>
+                <span v-if="row.processes">{{ row.labelText }} · {{ row.processes.length }} 个进程</span>
+                <span v-else-if="row.index < 0 && rowIcon === IconWorld"><template v-for="(part,i) in row.labelText.split('.')" :key="i"><template v-if="i">.<wbr /></template>{{ part }}</template></span>
+                <span v-else-if="row.index < 0">{{ row.labelText }}</span>
                 <span v-else>{{ row.labelText.slice(0,row.index) }}<mark>{{ row.labelText.slice(row.index,row.index + term.length) }}</mark>{{ row.labelText.slice(row.index + term.length) }}</span>
               </component>
             </CopyText>
+            <div v-if="row.processes && list.openGroup === row.label" @click.stop>
+              <div v-for="p in row.processes" :key="p.label" class="row">
+                <input v-if="canCompare" type="checkbox" :checked="selected.includes(p.label)" :aria-label="'对比 ' + p.label"
+                  :disabled="selected.length >= maxCompare && !selected.includes(p.label)" @change="compareLabel(p.label)" />
+                <CopyText :text="p.label" label="进程">
+                  <button class="link" :data-label="p.label" @click="enter(p.label)">{{ p.label }}</button>
+                </CopyText>
+                <small class="muted">{{ formatBytes(p.total) }}</small>
+              </div>
+            </div>
+            <div v-if="row.sources?.length" class="source-lines muted desktop">
+              <div v-for="(s,i) in row.sources" :key="i">{{ deviceName(s.device) }} · {{ s.providers?.join(" → ") || "未记录订阅" }} · {{ formatBytes(s.bytes) }}</div>
+              <div v-if="(row.sourceCount ?? 0) > row.sources.length">共 {{ row.sourceCount }} 项，仅列前 10 项</div>
+            </div>
             <button v-if="rowIcon === IconDevices && !runtime.catalogError" class="link device-note desktop" @click.stop="showDevices">{{ deviceNote(row.label) }}</button>
             <span class="mobile bytes"><span>上传 {{ formatBytes(row.upload) }}</span><span>下载 {{ formatBytes(row.download) }}</span></span>
           </th>

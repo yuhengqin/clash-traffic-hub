@@ -6,6 +6,7 @@ import { page, pageReady } from "../core/pages.ts"
 import { visit } from "../core/navigation.ts"
 import RecentUsage from "../components/RecentUsage.vue"
 import UsageCalendar from "../components/UsageCalendar.vue"
+import SavedConditions from "../components/SavedConditions.vue"
 import QueryResults from "../components/QueryResults.vue"
 import { createApiClient, isAbortError } from "../core/api.ts"
 import { deviceName } from "../core/labels.ts"
@@ -55,7 +56,7 @@ async function load() {
         start, end: end - 1, bucket: dayMS, zone: view.calendarUTC ? "UTC" : localZone,
       })
     } else if (tab === "report") {
-      report.value = await client.read<Report>("analysis", "traffic/insights")
+      report.value = await client.read<Report>("analysis", "traffic/insights", view.period ? { period: view.period, zone: localZone } : {})
     } else {
       if (start.value >= end.value) {
         error.value = "所选范围内还没有已结束的分钟，请调整时段。"
@@ -70,7 +71,7 @@ async function load() {
     if (current === revision) { loading.value = false; pageReady() }
   }
 }
-watch([device, start, end, compare, terms, groups, () => view.calendarMonth, () => view.calendarUTC], load, { immediate: true, deep: true })
+watch([device, start, end, compare, terms, groups, () => view.calendarMonth, () => view.calendarUTC, () => view.period], load, { immediate: true, deep: true })
 onUnmounted(() => { revision++; client.abort("analysis") })
 watch([field, mode], () => {
   if (mode.value === "group" && field.value !== "host" && field.value !== "process") field.value = "process"
@@ -95,7 +96,7 @@ function applyRange() {
   setRange(lo, until)
 }
 function inspect(at: number | Finding) {
-  visit("explore", typeof at === "number" ? "day-" + at : "finding-" + at.device + "-" + at.kind, at)
+  visit("explore", typeof at === "number" ? "day-" + at : "finding-" + at.device + "-" + at.kind + "-" + at.start, at)
 }
 function focusCondition() {
   nextTick(() => document.getElementById("conditionMode")?.focus({ preventScroll: true }))
@@ -125,6 +126,16 @@ function refine(key: Rank, name: string) {
       terms.value.push({ field, values: [name], exclude: false })
   }
 }
+function exportResult() {
+  if (!output.value || dirty.value || loading.value || error.value) return
+  const file = { zone: localZone, query, limits: { paths: 20, rowsPerRank: 100 }, result: output.value }
+  const url = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: "application/json" }))
+  const a = document.createElement("a")
+  a.href = url
+  a.download = "traffic-" + localDay(start.value) + ".json"
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 function clear() {
   focusCondition()
   terms.value = []; groups.value = []; invalid.value = ""; mode.value = "include"; field.value = "process"; entry.value = ""; alias.value = ""
@@ -135,6 +146,9 @@ function clear() {
   <div class="analysis-page">
     <div class="tools row">
       <button v-if="tab !== 'calendar'" class="link" id="calendarBtn" @click="visit('calendar', 'calendarBtn')">流量日历</button>
+      <select v-if="tab === 'report'" aria-label="洞察时段" :value="view.period || ''" @change="view.period = ($event.target as HTMLSelectElement).value as typeof view.period">
+        <option value="">最近 60 分钟</option><option value="today">今天</option><option value="7d">近 7 天</option>
+      </select>
       <select v-model="device" aria-label="分析设备">
         <option value="all">全部设备</option>
         <option v-for="d in state.data.devices" :key="d.deviceId" :value="d.deviceId">{{ deviceName(d.deviceId) }}</option>
@@ -147,6 +161,8 @@ function clear() {
         <label class="row"><input type="checkbox" v-model="view.calendarUTC" />按 UTC 日</label>
       </template>
       <button class="link" :disabled="loading" @click="load">刷新</button>
+      <button v-if="tab === 'explore'" class="link" :disabled="dirty || loading || !!error || !output"
+        title="含已应用条件、各维度前 100 项及前 20 条路径" @click="exportResult">导出 JSON</button>
     </div>
     <template v-if="tab === 'explore'">
       <form class="dates" @submit.prevent="applyRange">
@@ -159,6 +175,7 @@ function clear() {
         </select></label>
         <NButton attr-type="submit" :disabled="!dirty">应用时段</NButton>
       </form>
+      <SavedConditions :query :ready="!!output && !loading && !error" @apply="value => { Object.assign(query, value); invalid = '' }" />
       <form class="clauses" @submit.prevent="add">
         <select id="conditionMode" v-model="mode" aria-label="筛选方式">
           <option value="include">包含</option><option value="exclude">排除</option><option value="group">合并为组</option>

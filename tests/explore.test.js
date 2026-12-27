@@ -1,5 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { groupSoftware } from "../web/core/ranking.ts"
 import { flow, known, parseValues, termsFor } from "../web/core/explore.ts"
 
 test("相邻列流带守恒，路径中同名的不同维度互不合并", () => {
@@ -34,7 +35,20 @@ test("日历区分缺采和已观测的零流量，洞察下钻精确匹配主�
   }
   assert.equal(known({ coverage: "observed", upload: 0, download: 0 }), true)
   assert.equal(known({ coverage: "observed", upload: 0, download: 0, inexact: true }), false)
+  assert.equal(known({ coverage: "observed", upload: 0, download: 0, archived: true }), false)
   assert.equal(known({ coverage: "observed", upload: 0, download: 0, missingSourceBytes: 15 }), false)
   assert.deepEqual(termsFor({ process: "A", host: "foo.test", outbound: "proxy" }).map(c => c.field), ["process", "hostExact", "outbound"])
   assert.deepEqual(parseValues("  A，B, A  "), ["A", "B"])
+})
+
+test("软件归组仅合并常见名称，保留原始进程与字节", () => {
+  const rows = ["chrome.exe", "Google Chrome Helper (Renderer)", "chromedriver", "Code", "Code Helper"].map(
+    (label, i) => ({ label, upload: i, download: 5, total: i + 5 }))
+  const groups = groupSoftware(rows)
+  assert.equal(groups.length, 3)
+  assert.deepEqual(groups[0].processes, rows.slice(0, 2))
+  assert.equal(groups[0].total, 11)
+  assert.equal(groups[1].label, "chromedriver")
+  assert.equal(groups[2].label, "Visual Studio Code")
+  assert.equal(groups.reduce((sum, row) => sum + row.total, 0), 35)
 })

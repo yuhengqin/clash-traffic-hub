@@ -470,7 +470,7 @@ export function queryParams(current = state) {
   const range = { ...toApiRange(filters), summary: filters.mode === "summary" ? 1 : undefined }
   const byDevice = dimension === "host" && !settings.domainGroupingEnabled
   return {
-    aggregate: { ...range, dimension },
+    aggregate: { ...range, dimension, ...(dimension === "outbound" ? { sources: 1 } : {}) },
     trend: {
       ...range, bucket, utcOffset, ...(bucket >= DAY && !utc ? { zone: localZone } : {}), weekStart: bucket === WEEK ? 1 : undefined,
       groupBy, labels: groupBy && selected?.length ? JSON.stringify(selected) : undefined,

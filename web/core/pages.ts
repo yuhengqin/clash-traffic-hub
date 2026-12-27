@@ -14,6 +14,7 @@ export interface Page {
   editor?: number
   editing?: boolean
   calendarParent?: Screen
+  period?: "today" | "7d" | ""
   calendarUTC?: boolean
   calendarMonth?: string
 }
@@ -36,6 +37,8 @@ function rankingQuery() {
     if (exact) query.device = secondary
     else query.terms.push({ field: "hostExact", values: [secondary], exclude: false })
   }
+  if (!focus && dimension === "rule" && state.lists.primary.hideMatch)
+    query.terms.push({ field: "rule", values: [...new Set(["match", "unknown", ...state.data.ranking.filter(r => r.label.toLowerCase() === "match").map(r => r.label)])], exclude: true })
   return query
 }
 

@@ -426,6 +426,19 @@ async function checkBreakdown(browser, origin, width, height) {
     await dimension(key)
     assert.equal(await page.locator("#trendPanel").count(), 0)
     const first = await page.locator("tbody tr").first().boundingBox()
+    if (width > 900 && key === "rule") {
+      await page.getByText("隐藏兜底规则").click()
+      await page.getByText(/只有兜底规则/).waitFor()
+      await page.getByText("显示兜底规则").click()
+    }
+    if (width > 900 && key === "outbound") assert.match(await page.locator(".source-lines").first().innerText(), /未记录订阅/)
+    if (width > 900 && key === "process") {
+      await page.getByText("按软件归组", { exact: true }).click()
+      await page.getByText("按进程显示", { exact: true }).click()
+      await page.fill("#rankingSearch", "Browser")
+      assert.match(await page.locator(".list-summary").innerText(), /匹配 1 .*合计.*占列表/)
+      await page.fill("#rankingSearch", "")
+    }
     assert.ok(first.y + first.height <= height, key + " 首屏应显示排行")
     assert.equal(queries.filter(q => q.pathname.endsWith("/aggregate")).at(-1).searchParams.get("dimension"), key)
   }
@@ -1206,6 +1219,34 @@ async function checkExplore(browser, origin, width) {
     await box.getByRole("button", { name: "添加" }).click()
     await total.waitFor()
   }
+  if (width > 760) {
+    const node = box.getByRole("button", { name: "筛选应用 Browser", exact: true })
+    await node.focus()
+    await node.press("Enter")
+    await total.waitFor()
+    assert.equal(await box.locator(".path").count(), 4)
+    await box.locator(".saved summary").click()
+    await box.getByLabel("条件名称").fill("浏览器")
+    await box.getByText("保存当前条件", { exact: true }).click()
+    await box.getByText("清空条件").click()
+    await total.waitFor()
+    assert.equal(await box.locator(".path").count(), 16)
+    await box.getByText("应用条件", { exact: true }).click()
+    await total.waitFor()
+    assert.equal(await box.locator(".path").count(), 4)
+    const downloaded = page.waitForEvent("download")
+    await box.getByText("导出 JSON").click()
+    const download = await downloaded
+    const file = JSON.parse(fs.readFileSync(await download.path(), "utf8"))
+    assert.deepEqual(file.query.terms, [{ field: "process", values: ["Browser"], exclude: false }])
+    assert.equal(file.result.paths.length, 4)
+    assert.equal(file.result.start, start)
+    await download.delete()
+    await box.getByText("删除条件", { exact: true }).click()
+    await box.locator(".saved summary").click()
+    await box.getByText("清空条件").click()
+    await total.waitFor()
+  }
   await pick("筛选方式", "group")
   await add("git,Code", "开发工具")
   await box.getByText("开发工具", { exact: true }).waitFor()
@@ -1273,6 +1314,13 @@ async function checkExplore(browser, origin, width) {
   assert.equal(JSON.parse(last().get("spec")).conditions.length, 3)
   await page.click("#insightsBtn")
   await box.getByText(/暂时没有可分析的设备/).waitFor()
+  if (width > 760) {
+    await pick("洞察时段", "7d")
+    await box.getByText(/历史洞察/).waitFor()
+    assert.equal(queries.filter(u => u.pathname.endsWith("/insights")).at(-1).searchParams.get("period"), "7d")
+    await pick("洞察时段", "")
+    await box.getByText(/暂时没有可分析的设备/).waitFor()
+  }
   await page.route("**/api/traffic/insights?*", route => route.fulfill({ json: {
     end: +now, devices: 4, observed: 2, comparable: 1, weekly: 0, interrupted: 1, pending: 0,
     items: [{ kind: "newRoute", bytes: 310378496, reference: 5242880, device: "mac", process: "Browser",
