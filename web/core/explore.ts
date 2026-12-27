@@ -13,6 +13,7 @@ export interface Group { field: "host" | "process"; name: string; values: string
 export interface Row { label: string; upload: number; download: number; previous: number }
 export interface Path extends Record<Rank, string> { upload: number; download: number }
 export interface Result {
+  utc?: boolean
   start: number; end: number; bucket: number; coverage: Point["coverage"]; pending: boolean; inexact: boolean; expired: boolean
   upload: number; download: number; unplaced: number; previous: number | null; compareStart: number
   interrupted: boolean; previousInterrupted: boolean; missingSourceBytes: number; previousMissingBytes: number
@@ -31,7 +32,8 @@ export interface Report {
   end: number; observed: number; devices: number; pending: number; comparable: number; weekly: number; interrupted: number
   items: Finding[]
 }
-export function termsFor(f: Finding): Term[] {
+export type AnalysisTarget = Pick<Finding, "device" | "start" | "end" | "host" | "process" | "outbound">
+export function termsFor(f: AnalysisTarget): Term[] {
   const out: Term[] = []
   for (const field of ["process", "host", "outbound"] as const) {
     const label = f[field]
@@ -45,8 +47,8 @@ export const dayMS = 86400000
 export const completeMinute = () => Math.floor(Date.now() / 60000) * 60000
 export const utcDate = (at: number) => new Date(at).toISOString().slice(0, 10)
 export const parseValues = (raw: string) => [...new Set(raw.split(/[,，\n]/).map(s => s.trim()).filter(Boolean))]
-export function known(p: Pick<Point, "upload" | "download" | "inexact" | "coverage" | "missingSourceBytes">) {
-  return bytes(p) > 0 || p.coverage === "observed" && !p.inexact && !p.missingSourceBytes
+export function known(p: Pick<Point, "upload" | "download" | "inexact" | "archived" | "coverage" | "missingSourceBytes">) {
+  return bytes(p) > 0 || p.coverage === "observed" && !p.inexact && !p.archived && !p.missingSourceBytes
 }
 
 // 按各列流量独立排列。节点的上下留白容纳文字，流带厚度始终按相同字节比例换算。

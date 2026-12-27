@@ -1,10 +1,13 @@
 package monitor
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"net/http"
+	"slices"
+	"time"
 
 	"traffic-monitor/internal/replication"
 )
@@ -81,6 +84,7 @@ type deviceMeter struct {
 	replication.Meter
 	Minutes      int64 `json:"minutes"`
 	Expected     int64 `json:"expected"`
+	First        int64 `json:"firstMinute"`
 	Last         int64 `json:"lastMinute"`
 	ResidualUp   int64 `json:"residualUp"`
 	ResidualDown int64 `json:"residualDown"`
@@ -88,6 +92,8 @@ type deviceMeter struct {
 type meterResult struct {
 	Devices []deviceMeter `json:"devices"`
 	Expired bool          `json:"expired"`
+	Days    []meterPeriod `json:"days,omitempty"`
+	Peaks   []meterPeriod `json:"peaks,omitempty"`
 }
 
 func (s *service) handleMeter(r *http.Request) trafficResult {
@@ -96,14 +102,15 @@ func (s *service) handleMeter(r *http.Request) trafficResult {
 	if id == "all" {
 		id = ""
 	}
-	if err != nil || end-start > 1462*summaryBucketSize || id != normalizeDeviceQuery(id) {
+	loc, zoneErr := queryZone(r.URL.Query().Get("zone"))
+	if err != nil || zoneErr != nil || loc != nil && id == "" || end-start > 1462*summaryBucketSize || id != normalizeDeviceQuery(id) {
 		return trafficResult{400, errors.New("请检查设备和对账时段")}
 	}
 	end = min(end, s.currentTime().UnixMilli())
 	if end < start {
 		return trafficResult{200, meterResult{Devices: []deviceMeter{}}}
 	}
-	res, err := s.meterRange(r.Context(), id, start, end)
+	res, err := s.readMeterRange(r.Context(), id, start, end, loc)
 	if err != nil {
 		return trafficResult{500, errors.New("无法读取计量数据，请重试")}
 	}
@@ -111,6 +118,10 @@ func (s *service) handleMeter(r *http.Request) trafficResult {
 }
 
 func (s *service) meterRange(ctx context.Context, id string, start, end int64) (meterResult, error) {
+	return s.readMeterRange(ctx, id, start, end, nil)
+}
+
+func (s *service) readMeterRange(ctx context.Context, id string, start, end int64, loc *time.Location) (meterResult, error) {
 	var res = meterResult{Devices: []deviceMeter{}}
 	s.trafficMu.RLock()
 	q, err := s.readTrafficLocked(ctx, start, end, []string{id})
@@ -133,7 +144,7 @@ func (s *service) meterRange(ctx context.Context, id string, start, end int64) (
 	s.trafficMu.RUnlock()
 
 	// COUNT(DISTINCT) 合并校时后相撞的覆盖分钟，字节仍按各原始分钟独立累计。
-	rows, err := q.tx.QueryContext(ctx, `SELECT d.device_id,COUNT(DISTINCT m.bucket_start),COALESCE(MAX(m.bucket_start),0),
+	rows, err := q.tx.QueryContext(ctx, `SELECT d.device_id,COUNT(DISTINCT m.bucket_start),COALESCE(MIN(m.bucket_start),0),COALESCE(MAX(m.bucket_start),0),
  COALESCE(SUM(m.controller_up),0),
  COALESCE(SUM(m.controller_down),0),
  COALESCE(SUM(m.linked_up),0),
@@ -155,7 +166,7 @@ func (s *service) meterRange(ctx context.Context, id string, start, end int64) (
 	defer rows.Close()
 	for rows.Next() {
 		var m deviceMeter
-		if err = rows.Scan(&m.DeviceID, &m.Minutes, &m.Last, &m.ControllerUp, &m.ControllerDown, &m.LinkedUp, &m.LinkedDown, &m.DirectUp, &m.DirectDown, &m.UnknownUp, &m.UnknownDown, &m.FilteredUp, &m.FilteredDown, &m.Samples, &m.Resets, &m.Gaps); err != nil {
+		if err = rows.Scan(&m.DeviceID, &m.Minutes, &m.First, &m.Last, &m.ControllerUp, &m.ControllerDown, &m.LinkedUp, &m.LinkedDown, &m.DirectUp, &m.DirectDown, &m.UnknownUp, &m.UnknownDown, &m.FilteredUp, &m.FilteredDown, &m.Samples, &m.Resets, &m.Gaps); err != nil {
 			return res, err
 		}
 		if m.DeviceID == q.local && id == "" && !q.collecting && m.Minutes == 0 && len(pending) == 0 {
@@ -175,6 +186,9 @@ func (s *service) meterRange(ctx context.Context, id string, start, end int64) (
 				if err = q.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meter_minutes WHERE bucket_start=? AND device_id=?)`, at, m.DeviceID).Scan(&known); err != nil {
 					return res, err
 				}
+				if m.Minutes == 0 || at < m.First {
+					m.First = at
+				}
 				if !known {
 					m.Minutes++
 				}
@@ -186,5 +200,85 @@ func (s *service) meterRange(ctx context.Context, id string, start, end int64) (
 		m.ResidualDown = m.ControllerDown - m.LinkedDown
 	}
 
-	return res, nil
+	if loc != nil && len(res.Devices) > 0 {
+		err = res.timeline(ctx, q.tx, id, original, lo, end, loc, pending)
+	}
+	return res, err
+}
+
+type meterPeriod struct {
+	Start       int64 `json:"start"`
+	End         int64 `json:"end"`
+	Minutes     int64 `json:"minutes"`
+	Delta       int64 `json:"delta"`
+	Controller  int64 `json:"controller"`
+	Valid       int64 `json:"valid"`
+	Interrupted bool  `json:"interrupted"`
+}
+
+// 仅在展开单台设备时按分钟合并同一读快照中的落盘值与增量。缺采样的日期保留为空。
+func (r *meterResult) timeline(ctx context.Context, tx *sql.Tx, id string, start, lo, end int64, loc *time.Location, pending map[int64]replication.Meter) error {
+	days := newTrendGrid(start, end, summaryBucketSize, 0, end).calendar(loc)
+	points, err := days.points(ctx, coverage{})
+	if err != nil {
+		return err
+	}
+	until := (end/minuteMS + 1) * minuteMS
+	for i, p := range points {
+		stop := until
+		if i+1 < len(points) {
+			stop = points[i+1].Timestamp
+		}
+		r.Days = append(r.Days, meterPeriod{Start: p.Timestamp, End: stop})
+	}
+	hours := map[int64]*meterPeriod{}
+	add := func(at int64, m replication.Meter) {
+		day := &r.Days[days.slot(at)]
+		hour := day.Start + (at-day.Start)/hourMS*hourMS
+		if hours[hour] == nil {
+			hours[hour] = &meterPeriod{Start: hour, End: min(hour+hourMS, day.End)}
+		}
+		for _, p := range []*meterPeriod{day, hours[hour]} {
+			p.Minutes++
+			p.Valid += m.Samples - m.Resets
+			p.Interrupted = p.Interrupted || m.Gaps > 0 || m.Resets > 0
+			p.Controller += m.ControllerUp + m.ControllerDown
+			p.Delta += m.ControllerUp + m.ControllerDown - m.LinkedUp - m.LinkedDown
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT bucket_start,SUM(controller_up),SUM(controller_down),SUM(linked_up),SUM(linked_down),SUM(samples),SUM(resets),SUM(gaps)
+ FROM meter_minutes WHERE device_id=? AND bucket_start BETWEEN ? AND ? GROUP BY bucket_start`, id, lo, end)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var at int64
+		var m replication.Meter
+		if err := rows.Scan(&at, &m.ControllerUp, &m.ControllerDown, &m.LinkedUp, &m.LinkedDown, &m.Samples, &m.Resets, &m.Gaps); err != nil {
+			return err
+		}
+		m.Add(pending[at])
+		delete(pending, at)
+		add(at, m)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for at, m := range pending {
+		add(at, m)
+	}
+	for _, h := range hours {
+		if h.Valid > 0 && h.Delta != 0 {
+			r.Peaks = append(r.Peaks, *h)
+		}
+	}
+	slices.SortFunc(r.Peaks, func(a, b meterPeriod) int {
+		if diff := cmp.Compare(max(b.Delta, -b.Delta), max(a.Delta, -a.Delta)); diff != 0 {
+			return diff
+		}
+		return cmp.Compare(b.Start, a.Start)
+	})
+	r.Peaks = r.Peaks[:min(3, len(r.Peaks))]
+	return nil
 }

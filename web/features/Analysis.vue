@@ -9,9 +9,10 @@ import UsageCalendar from "../components/UsageCalendar.vue"
 import QueryResults from "../components/QueryResults.vue"
 import { createApiClient, isAbortError } from "../core/api.ts"
 import { deviceName } from "../core/labels.ts"
-import { formatInputDateTime } from "../core/utils.ts"
+import { localDay, moveDay } from "../core/rangePicker.ts"
+import { formatInputDateTime, localZone } from "../core/utils.ts"
 import { state } from "../core/store.ts"
-import { fields, routeTypes, newQuery, dayMS, completeMinute, parseValues,
+import { fields, routeTypes, newQuery, dayMS, completeMinute, parseValues, utcDate,
   type Field, type Rank, type Finding, type Result, type Report } from "../core/explore.ts"
 import type { Point } from "../core/models.ts"
 
@@ -35,6 +36,8 @@ const suggestions = computed(() => {
   return output.value.ranks[key].map(r => r.label).filter(label => !groups.value.some(g => g.name === label && g.field === key)
     && (key !== "provider" || label !== "Unknown" && !label.includes(" → ")))
 })
+const currentMonth = ref("")
+const moveMonth = (n: number) => { view.calendarMonth = moveDay(view.calendarMonth || currentMonth.value, 0, n) }
 let revision = 0
 async function load() {
   const current = ++revision
@@ -43,8 +46,14 @@ async function load() {
   try {
     const stop = completeMinute()
     if (tab === "calendar") {
-      const first = Math.floor((stop - 1) / dayMS) * dayMS - 55 * dayMS
-      days.value = await client.read<Point[]>("analysis", "traffic/trend", { start: first, end: stop - 1, bucket: dayMS, utcOffset: 0 })
+      const today = (view.calendarUTC ? utcDate : localDay)(stop - 1)
+      currentMonth.value = today.slice(0, 8) + "01"
+      const midnight = (d: string) => Date.parse(d + (view.calendarUTC ? "T00:00Z" : "T00:00"))
+      const start = midnight(view.calendarMonth || moveDay(today, -55))
+      const end = Math.min(stop, view.calendarMonth ? midnight(moveDay(view.calendarMonth, 0, 1)) : stop)
+      days.value = start >= end ? [] : await client.read<Point[]>("analysis", "traffic/trend", {
+        start, end: end - 1, bucket: dayMS, zone: view.calendarUTC ? "UTC" : localZone,
+      })
     } else if (tab === "report") {
       report.value = await client.read<Report>("analysis", "traffic/insights")
     } else {
@@ -53,7 +62,7 @@ async function load() {
         return
       }
       const spec = JSON.stringify({ conditions: terms.value, groups: groups.value, compare: compare.value })
-      output.value = await client.read<Result>("analysis", "traffic/explore", { start: start.value, end: end.value - 1, spec })
+      output.value = await client.read<Result>("analysis", "traffic/explore", { start: start.value, end: end.value - 1, spec, zone: localZone })
     }
   } catch (e) {
     if (current === revision && !isAbortError(e)) error.value = e instanceof Error ? e.message : "无法加载统计，请重试。"
@@ -61,7 +70,7 @@ async function load() {
     if (current === revision) { loading.value = false; pageReady() }
   }
 }
-watch([device, start, end, compare, terms, groups], load, { immediate: true, deep: true })
+watch([device, start, end, compare, terms, groups, () => view.calendarMonth, () => view.calendarUTC], load, { immediate: true, deep: true })
 onUnmounted(() => { revision++; client.abort("analysis") })
 watch([field, mode], () => {
   if (mode.value === "group" && field.value !== "host" && field.value !== "process") field.value = "process"
@@ -130,6 +139,13 @@ function clear() {
         <option value="all">全部设备</option>
         <option v-for="d in state.data.devices" :key="d.deviceId" :value="d.deviceId">{{ deviceName(d.deviceId) }}</option>
       </select>
+      <template v-if="tab === 'calendar'">
+        <button class="link" :aria-pressed="!view.calendarMonth" @click="view.calendarMonth = undefined">近八周</button>
+        <button class="link" @click="moveMonth(-1)" :disabled="!!view.calendarMonth && view.calendarMonth <= moveDay(currentMonth, 0, -48)">上个月</button>
+        <button class="link" @click="view.calendarMonth = currentMonth">本月</button>
+        <button class="link" :disabled="!view.calendarMonth || view.calendarMonth >= currentMonth" @click="moveMonth(1)">下个月</button>
+        <label class="row"><input type="checkbox" v-model="view.calendarUTC" />按 UTC 日</label>
+      </template>
       <button class="link" :disabled="loading" @click="load">刷新</button>
     </div>
     <template v-if="tab === 'explore'">
@@ -175,7 +191,7 @@ function clear() {
     <p v-if="loading" class="empty" role="status">正在读取流量…</p>
     <div v-else-if="error" class="notice error" role="alert">{{ error }}<button class="link" @click="load">重试</button></div>
     <QueryResults v-else-if="tab === 'explore' && output" :data="output" v-model:rank="query.rank" :groups @refine="refine" />
-    <UsageCalendar v-else-if="tab === 'calendar' && days" :days @inspect="inspect" />
+    <UsageCalendar v-else-if="tab === 'calendar' && days" :days :month="view.calendarMonth" :utc="view.calendarUTC" @inspect="inspect" />
     <RecentUsage v-else-if="tab === 'report' && report" :report @inspect="inspect" />
   </div>
 </template>

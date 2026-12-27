@@ -159,6 +159,10 @@ func (s *service) handleTrend(r *http.Request) trafficResult {
 	if err != nil {
 		return trafficResult{http.StatusBadRequest, err}
 	}
+	scope.zone, err = queryZone(q.Get("zone"))
+	if err != nil || scope.zone != nil && (bucket != summaryBucketSize && bucket != 7*summaryBucketSize || end-start > 1462*summaryBucketSize || end > 253402300799999) {
+		return trafficResult{400, errors.New("请选择有效的日或周时区与时段")}
+	}
 	scope.offset = offset * minuteMS
 	if q.Has("weekStart") {
 		if len(q["weekStart"]) != 1 || q.Get("weekStart") != "1" || bucket != 7*summaryBucketSize {
@@ -175,7 +179,7 @@ func (s *service) handleTrend(r *http.Request) trafficResult {
 	if group.column == "" {
 		data, err = s.queryTrend(r.Context(), start, end, bucket, scope, device)
 	} else {
-		grid := newTrendGrid(start, end, bucket, scope.offset, s.currentTime().UnixMilli())
+		grid := newTrendGrid(start, end, bucket, scope.offset, s.currentTime().UnixMilli()).calendar(scope.zone)
 		data, err = s.queryGroupedTrend(r.Context(), grid, group, device)
 	}
 	if err != nil {

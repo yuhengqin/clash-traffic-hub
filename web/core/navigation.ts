@@ -1,7 +1,7 @@
 import { nextTick, onMounted, onUnmounted, shallowRef, toRaw, watch, type Ref } from "vue"
 import { layer, restoreNavigation, setFocus, setSecondary, state } from "./store.ts"
 import { cancelLocation, dashboard, locate, nextPage, page, pageReady, type Page } from "./pages.ts"
-import type { Finding } from "./explore.ts"
+import type { AnalysisTarget } from "./explore.ts"
 import type { Navigation } from "./models.ts"
 
 const { analysis, filters, runtime } = state
@@ -39,7 +39,7 @@ function save(focus: string | null = null) {
   history.replaceState(entry(snapshot(focus)), "")
 }
 
-export function visit(name: Page["name"], control: string, item?: Finding | number, editor?: number, editing?: boolean) {
+export function visit(name: Page["name"], control: string, item?: AnalysisTarget | number, editor?: number, editing?: boolean) {
   const view = snapshot()
   view.control = control
   history.replaceState(entry(view), "")

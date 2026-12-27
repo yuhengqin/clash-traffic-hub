@@ -1,6 +1,6 @@
 import { computed, nextTick, ref, toRaw } from "vue"
 import { analysisDevice, dimensions, state } from "./store.ts"
-import { completeMinute, dayMS, newQuery, termsFor, type Finding, type Query } from "./explore.ts"
+import { completeMinute, dayMS, newQuery, termsFor, type AnalysisTarget, type Query } from "./explore.ts"
 
 const { filters, analysis, settings } = state
 const titles = { dashboard: "", explore: "交叉分析", report: "用量洞察", calendar: "流量日历", plans: "套餐管理", editor: "添加套餐" }
@@ -14,6 +14,8 @@ export interface Page {
   editor?: number
   editing?: boolean
   calendarParent?: Screen
+  calendarUTC?: boolean
+  calendarMonth?: string
 }
 export const page = ref<Page>({ name: "dashboard", from: "", device: "", previous: false })
 export const dashboard = computed(() => page.value.name === "dashboard")
@@ -25,6 +27,7 @@ export const pageTitle = computed(() => dashboard.value
 function rankingQuery() {
   const { dimension, focus, secondary } = analysis
   const query = newQuery(analysisDevice(), filters.start, Math.min(filters.endExclusive, completeMinute()))
+  if (filters.range === "1h") query.start = query.end - 3600000
   const exact = dimension === "host" && !settings.domainGroupingEnabled
   if (focus && dimension !== "device") {
     query.terms.push({ field: exact ? "hostExact" : dimension, values: [focus], exclude: false })
@@ -36,7 +39,7 @@ function rankingQuery() {
   return query
 }
 
-export function nextPage(name: Screen, item?: Finding | number): Page {
+export function nextPage(name: Screen, item?: AnalysisTarget | number): Page {
   const old = page.value
   const next = { ...structuredClone(toRaw(old)), name, from: pageTitle.value }
   if (dashboard.value) next.device = analysisDevice()
@@ -45,7 +48,11 @@ export function nextPage(name: Screen, item?: Finding | number): Page {
     if (old.name === "explore") next.device = old.query!.device
   }
   if (name === "explore") {
-    if (typeof item === "number") next.query = newQuery(old.device, item, Math.min(item + dayMS, completeMinute()))
+    if (typeof item === "number") {
+      const date = new Date(item)
+      const end = old.calendarUTC ? item + dayMS : +new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1)
+      next.query = newQuery(old.device, item, Math.min(end, completeMinute()))
+    }
     else if (item) next.query = newQuery(item.device, item.start, item.end, termsFor(item))
     else next.query ??= rankingQuery()
   }

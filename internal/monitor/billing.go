@@ -64,14 +64,17 @@ func parsePlan(raw []byte) (*billingPlan, error) {
 
 func (p *billingPlan) reset(y int, m time.Month) time.Time {
 	last := time.Date(y, m+1, 0, 12, 0, 0, 0, p.loc).Day()
-	// 有些地区的夏令时跳过零点，取当地该日期的第一个有效时刻。
-	day := min(last, p.ResetDay)
-	noon := time.Date(y, m, day, 12, 0, 0, 0, p.loc)
+	return dayStart(y, m, min(last, p.ResetDay), p.loc)
+}
+
+// 有些地区的夏令时跳过零点，取当地该日期的第一个有效时刻。
+func dayStart(y int, m time.Month, day int, loc *time.Location) time.Time {
+	noon := time.Date(y, m, day, 12, 0, 0, 0, loc)
 	first := noon.Add(-16 * time.Hour)
 	for lo, hi := 0, 16*60; lo <= hi; {
 		mid := (lo + hi) / 2
 		t := first.Add(time.Duration(mid) * time.Minute)
-		if t.In(p.loc).Day() == noon.Day() {
+		if t.Day() == noon.Day() {
 			noon = t
 			hi = mid - 1
 		} else {

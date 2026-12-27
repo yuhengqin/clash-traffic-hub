@@ -1,17 +1,18 @@
 <script setup lang="ts">
 import { onUnmounted, ref, shallowRef, watch } from "vue"
+import MeterHistory from "./MeterHistory.vue"
 import { api } from "../core/dashboard.ts"
 import { isAbortError } from "../core/api.ts"
 import { state, toApiRange } from "../core/store.ts"
 import { deviceName, rangeLabel } from "../core/labels.ts"
-import { formatBytes, formatDateTime } from "../core/utils.ts"
+import { formatBytes, formatDateTime, formatPercent } from "../core/utils.ts"
 import { IconChevronDown } from "@tabler/icons-vue"
 
 const emit = defineEmits<{ issue: [message: string] }>()
 interface Meter {
   deviceId: string
   samples: number; resets: number; gaps: number
-  minutes: number; expected: number; lastMinute: number
+  firstMinute: number; minutes: number; expected: number; lastMinute: number
   controllerUp: number; controllerDown: number
   linkedUp: number; linkedDown: number
   directUp: number; directDown: number
@@ -30,6 +31,11 @@ const columns = ["控制器增量", "连接快照增量", "明确直连"]
 const comparable = (m: Meter) => m.samples > m.resets
 function amounts(m: Meter) {
   return [m.controllerUp + m.controllerDown, m.linkedUp + m.linkedDown, m.directUp + m.directDown]
+}
+function ratio(m: Meter) {
+  const delta = m.residualUp + m.residualDown
+  const base = m.controllerUp + m.controllerDown
+  return !base || !comparable(m) ? "—" : (delta < 0 ? "−" : delta > 0 ? "+" : "") + formatPercent(Math.abs(delta), base)
 }
 function issue(m: Meter) {
   if (!m.samples) return "无对账记录"
@@ -89,8 +95,8 @@ onUnmounted(() => api.abort("meter"))
               <small v-if="issue(m)" class="warning">{{ issue(m) }}</small>
             </th>
             <td v-for="(n, i) in amounts(m)" :key="i" class="extra">{{ comparable(m) ? formatBytes(n) : "—" }}</td>
-            <td class="difference">{{ comparable(m) ? signed(m.residualUp + m.residualDown) : "—" }}</td>
-            <td>{{ m.samples ? m.minutes + " / " + m.expected : "—" }}</td>
+            <td><span class="difference">{{ comparable(m) ? signed(m.residualUp + m.residualDown) : "—" }}</span><small>{{ ratio(m) }}</small></td>
+            <td>{{ m.samples ? m.minutes + " / " + m.expected : "—" }}<small v-if="m.samples">{{ formatPercent(m.minutes, m.expected) }}</small></td>
           </tr>
           <tr v-if="m.samples && expanded.includes(m.deviceId)">
             <td colspan="6" class="detail">
@@ -101,14 +107,15 @@ onUnmounted(() => api.abort("meter"))
                 <div><dt>无链路</dt><dd>{{ formatBytes(m.unknownUp + m.unknownDown) }}</dd></div>
                 <div><dt>已过滤</dt><dd>{{ formatBytes(m.filteredUp + m.filteredDown) }}</dd></div>
               </dl>
-              <p>最后采样分钟 {{ formatDateTime(m.lastMinute) }} · {{ m.samples }} 次采样</p>
+              <p><template v-if="m.firstMinute">首次采样分钟 {{ formatDateTime(m.firstMinute) }} · </template>最后采样分钟 {{ formatDateTime(m.lastMinute) }} · {{ m.samples }} 次采样</p>
               <p v-if="m.resets" class="warning">计数器重置 {{ m.resets }} 次，重置时的采样已排除。</p>
               <p v-if="m.gaps" class="warning">采样间隔异常 {{ m.gaps }} 次，部分流量可能跨时段。</p>
+              <MeterHistory v-if="m.firstMinute" :id="m.deviceId" />
             </td>
           </tr>
         </tbody>
       </table>
-      <p class="muted">差额为控制器增量减去连接快照增量。短连接和计时差异都可能影响结果，不能据此判定漏计。差额不计入应用排行、套餐或自动切换。</p>
+      <p class="muted">差额为控制器增量减去连接快照增量，比例以控制器增量为分母。短连接和计时差异都可能影响结果，不能据此判定漏计。差额不计入应用排行、套餐或自动切换。</p>
     </template>
   </div>
 </template>
@@ -123,6 +130,7 @@ tbody tr:last-child > * { border-bottom: 1px solid var(--line); }
 th .link { padding: 0; text-align: left; }
 [aria-expanded=false] svg { transform: rotate(-90deg); }
 .warning { color: var(--warn); display: block; font-size: 12px; }
+td small { display: block; color: var(--muted); }
 .difference { font-weight: 620; }
 .detail { text-align: left; padding: 10px 12px; }
 dl { display: grid; grid-template-columns: repeat(4, 1fr); margin: 0 0 8px; gap: 8px; }

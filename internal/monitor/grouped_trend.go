@@ -212,8 +212,9 @@ func (g trendGrouping) walk(ctx context.Context, q *trafficSnapshot, grid trendG
 		}
 		slot, key := "0", "device_id"
 		if bySlot {
-			slot = "(MAX(bucket_start,?)-?)/?"
-			args = append([]any{grid.start, grid.first, grid.bucket}, args...)
+			var params []any
+			slot, params = grid.slotSQL(part)
+			args = append(params, args...)
 		}
 		if !byDevice {
 			from = "(SELECT bucket_start,path_id,upload,download FROM " + from + ") f JOIN paths p ON p.id=f.path_id"

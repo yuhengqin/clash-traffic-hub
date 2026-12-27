@@ -1,0 +1,99 @@
+package monitor
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+	"traffic-monitor/internal/replication"
+)
+
+func TestCalendarClockChanges(t *testing.T) {
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	mustOK(t, err)
+	for _, date := range []string{"2026-03-08", "2026-11-01"} {
+		first, err := time.ParseInLocation("2006-01-02", date, loc)
+		mustOK(t, err)
+		until := first.AddDate(0, 0, 9)
+		next := first.AddDate(0, 0, 1).UnixMilli()
+		s := newSyncTestService(t, "mac", true, until)
+		insertTestAggregates(t, s.db, []aggregatedEntry{
+			{DeviceID: "mac", Process: "app", BucketStart: next - minuteMS, Upload: 17, Count: 1},
+			{DeviceID: "mac", Process: "app", BucketStart: next, Upload: 4, Count: 1},
+		})
+		params := fmt.Sprintf("?device=mac&start=%d&end=%d&zone=America/Los_Angeles", first.UnixMilli(), until.UnixMilli()-1)
+		path := "/api/traffic/trend" + params + "&bucket=86400000"
+		check := func(points []trendPoint) {
+			t.Helper()
+			if len(points) != 9 || points[1].Timestamp != next || points[0].Upload != 17 || points[1].Upload != 4 {
+				t.Fatalf("%s %+v", date, points)
+			}
+		}
+		check(readSyncResponse[[]trendPoint](t, syncTestRequest(t, s.routes(), "GET", path, nil)))
+		grouped := readSyncResponse[groupedTrend](t, syncTestRequest(t, s.routes(), "GET", path+"&groupBy=process", nil))
+		check(grouped.Points)
+		check(grouped.Series[0].Points)
+		data := readSyncResponse[exploreResult](t, syncTestRequest(t, s.routes(), "GET", "/api/traffic/explore"+params, nil))
+		check(data.Points)
+		week := newTrendGrid(first.UnixMilli(), until.UnixMilli()-1, 7*summaryBucketSize, 0, until.UnixMilli()).calendar(loc)
+		if week.slot(next) != 1 || week.slot(next-1) != 0 {
+			t.Fatal(week)
+		}
+		if v, err := s.compareYesterday(context.Background(), "mac", first.Add(5*time.Hour)); err != nil || v.Reason != "暂无等长时段" {
+			t.Fatal(v, err)
+		}
+	}
+}
+
+func TestSkippedMidnight(t *testing.T) {
+	loc, err := queryZone("America/Santiago")
+	mustOK(t, err)
+	start := dayStart(2026, 9, 6, loc)
+	if start.Day() != 6 || start.Hour() != 1 {
+		t.Fatal(start)
+	}
+	s := newTestService(t)
+	v, err := s.compareYesterday(context.Background(), "local", start.Add(time.Hour))
+	if err != nil || v.Reason != "暂无等长时段" {
+		t.Fatal(v, err)
+	}
+}
+
+func TestYesterdaySnapshotAndMeterHistory(t *testing.T) {
+	now := time.Date(2026, 10, 18, 0, 2, 0, 0, time.UTC)
+	s := newSyncTestService(t, "mac", true, now)
+	start := now.UnixMilli() - 2*minuteMS
+	prev := start - summaryBucketSize
+	s.observed = map[int64]bool{start: true, start + minuteMS: true, prev: true, prev + minuteMS: true}
+	insertTestAggregates(t, s.db, []aggregatedEntry{{DeviceID: "mac", BucketStart: prev, Upload: 7, Count: 1}})
+	s.aggregateBuffer[bucketKey{}] = &aggregatedEntry{DeviceID: "mac", BucketStart: start, BucketEnd: start + minuteMS, Download: 9, Count: 1}
+	get := func() dailyComparison {
+		return readSyncResponse[dailyComparison](t, syncTestRequest(t, s.routes(), "GET", "/api/traffic/yesterday?zone=UTC&device=mac", nil))
+	}
+	if v := get(); v.Reason != "" || v.Today != 9 || v.Yesterday != 7 {
+		t.Fatal(v)
+	}
+	delete(s.observed, start+minuteMS)
+	if get().Reason == "" {
+		t.Fatal("compared missing data")
+	}
+	s.observed[start+minuteMS] = true
+	tx, err := s.db.Begin()
+	mustOK(t, err)
+	mustOK(t, storeMeter(tx, "mac", prev, 0, 1, false, replication.Meter{Samples: 1, LinkedDown: 12}))
+	mustOK(t, tx.Commit())
+	s.meters = map[int64]replication.Meter{prev: {Samples: 1, ControllerDown: 3}, start: {Samples: 2, ControllerUp: 9, Resets: 1}}
+	if get().Reason == "" {
+		t.Fatal("compared after reset")
+	}
+	url := fmt.Sprintf("/api/traffic/meter?start=%d&end=%d&zone=UTC", prev, now.UnixMilli()-1)
+	result := readSyncResponse[meterResult](t, syncTestRequest(t, s.routes(), "GET", url+"&device=mac", nil))
+	if len(result.Days) != 2 || result.Days[0].Minutes != 1 || result.Days[0].Delta != -9 || result.Days[1].Delta != 9 || !result.Days[1].Interrupted || len(result.Peaks) != 2 || result.Peaks[0].Start != start || result.Devices[0].Minutes != 2 || result.Devices[0].First != prev {
+		t.Fatalf("%+v", result)
+	}
+	for _, path := range []string{url, "/api/traffic/yesterday?zone=Local", "/api/traffic/trend?start=10&end=20&zone=UTC", "/api/traffic/explore?start=60000&end=120000&zone=Bad/Zone"} {
+		if rec := syncTestRequest(t, s.routes(), "GET", path, nil); rec.Code != 400 {
+			t.Fatal(path, rec.Code)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // 所有公开维度先转为白名单列名，不从查询参数拼接 SQL。
@@ -29,6 +30,7 @@ type exploreSpec struct {
 }
 
 type pathSelector struct {
+	zone   *time.Location
 	filter pathFilter
 	extra  []queryCondition
 	groups []pathGroup
@@ -187,6 +189,7 @@ type comparisonRow struct {
 	Previous int64  `json:"previous"`
 }
 type exploreResult struct {
+	UTC                 bool                       `json:"utc,omitempty"`
 	Interrupted         bool                       `json:"interrupted"`
 	MissingSource       int64                      `json:"missingSourceBytes"`
 	PreviousMissing     int64                      `json:"previousMissingBytes"`
@@ -222,6 +225,10 @@ func (s *service) handleExplore(r *http.Request) trafficResult {
 	spec, compare, err := parseExplore(r.URL.Query().Get("spec"))
 	if err != nil {
 		return trafficResult{400, err}
+	}
+	spec.zone, err = queryZone(r.URL.Query().Get("zone"))
+	if err != nil {
+		return trafficResult{400, errors.New("请选择有效时区")}
 	}
 	// 只比较完整分钟，避免把正在增长的一分钟与已经结束的一分钟直接相比。
 	end = min(end/minuteMS*minuteMS+minuteMS, s.currentTime().UnixMilli()/minuteMS*minuteMS)
@@ -283,13 +290,17 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 	default:
 		u.Bucket = minuteMS
 	}
-	first := start / u.Bucket * u.Bucket
-	u.Points = make([]trendPoint, (end-first-1)/u.Bucket+1)
-	for i := range u.Points {
-		p := &u.Points[i]
-		at := first + int64(i)*u.Bucket
-		p.Timestamp = max(at, start)
-		p.Coverage = cov.status(p.Timestamp, min(end, at+u.Bucket), q.limits.Day)
+	grid := newTrendGrid(start, end-1, u.Bucket, 0, end-1)
+	if u.Bucket == summaryBucketSize {
+		u.UTC = start < q.limits.Hour || spec.zone == nil
+		if !u.UTC {
+			grid = grid.calendar(spec.zone)
+		}
+	}
+	grid.plan.limits = q.limits
+	u.Points, err = grid.points(ctx, cov)
+	if err != nil {
+		return u, err
 	}
 	type totals struct{ Upload, Download int64 }
 	paths := map[pathKey]totals{}
@@ -308,7 +319,7 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 				} else {
 					u.MissingSource += e.Upload + e.Download
 					if !unplaced {
-						u.Points[(max(start, e.BucketStart)-first)/u.Bucket].MissingSourceBytes += e.Upload + e.Download
+						u.Points[grid.slot(e.BucketStart)].MissingSourceBytes += e.Upload + e.Download
 					}
 				}
 			}
@@ -344,7 +355,7 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 			if unplaced {
 				u.Unplaced += e.Upload + e.Download
 			} else {
-				p := &u.Points[(max(start, e.BucketStart)-first)/u.Bucket]
+				p := &u.Points[grid.slot(e.BucketStart)]
 				p.Upload += e.Upload
 				p.Download += e.Download
 			}
@@ -356,16 +367,13 @@ func (s *service) explore(ctx context.Context, device string, start, end, before
 			return nil
 		}
 	}
-	plan, err := q.walkPaths(ctx, start, end-1, first, u.Bucket, device, spec.filter, visit(false))
+	plan, err := q.walkGrid(ctx, grid, device, spec.filter, visit(false))
 	if err != nil {
 		return u, err
 	}
 	u.Inexact = len(plan.missing) > 0
-	for _, gap := range plan.missing {
-		for slot := (gap.lo - first) / u.Bucket; slot <= (gap.hi-1-first)/u.Bucket; slot++ {
-			u.Points[slot].Inexact = true
-		}
-	}
+	grid.plan = plan
+	grid.markArchives(u.Points)
 	if before > 0 && !u.Interrupted && u.MissingSource == 0 && !u.Pending && u.Coverage == "observed" && !u.Inexact {
 		until := before + duration
 		c, err := q.observedRange(ctx, before, until-1, device)

@@ -12,7 +12,10 @@ import { deviceName, primaryName } from "../core/labels.ts"
 import { plottable } from "../core/trend.ts"
 import { changeWithUndo, undoView } from "../core/navigation.ts"
 import { useLazyView } from "../core/panel.ts"
-import { formatBytes, formatPercent } from "../core/utils.ts"
+import { api } from "../core/dashboard.ts"
+import { isAbortError } from "../core/api.ts"
+import { dashboard } from "../core/pages.ts"
+import { formatBytes, formatPercent, formatShortTime, localZone } from "../core/utils.ts"
 import Plan from "./Plan.vue"
 import Trend from "./Trend.vue"
 import UndoNotice from "./UndoNotice.vue"
@@ -95,6 +98,22 @@ const kpis = computed(() => (["total", "upload", "download"] as const).map(key =
   return { key, amount, unit, percent: key !== "total" && !unavailable.value && metrics.value.total
     ? formatPercent(value, metrics.value.total) : "" }
 }))
+const yesterday = ref("")
+watch([() => dashboard.value && analysis.overview && !analysis.focus && filters.range === "today",
+  () => filters.device, () => Math.floor(runtime.lastUpdated / 60000)],
+async ([show, , minute], _, cleanup) => {
+  yesterday.value = ""
+  if (!show || !minute) return
+  cleanup(() => api.abort("yesterday"))
+  try {
+    const v = await api.read<{ reason: string; until: number; yesterday: number; today: number }>("yesterday", "traffic/yesterday", { zone: localZone })
+    const delta = v.today - v.yesterday
+    yesterday.value = v.reason ? "昨日同期暂不比较 · " + v.reason : "截至 " + formatShortTime(v.until) + "，较昨日同期" +
+      (!delta ? "持平" : (delta > 0 ? "多 " : "少 ") + formatBytes(Math.abs(delta)))
+  } catch (e) {
+    if (!isAbortError(e)) yesterday.value = "昨日同期读取失败"
+  }
+}, { immediate: true })
 const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endExclusive))
 </script>
 <template>
@@ -147,9 +166,11 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
       <template v-if="metrics.expired">有时段已超出保留期。</template>
       <template v-if="metrics.inexact">边界处的历史汇总无法精确拆分，已排除对应时段。</template>
       <template v-if="metrics.archivedBytes">{{ formatBytes(metrics.archivedBytes) }} 已计入合计，无法按图表刻度拆分。</template>
-      <template v-if="detailArchive">部分连接明细已过期，仍可查看排行和关联分布。</template>
+      <template v-if="detailArchive">{{ runtime.minuteStart < filters.endExclusive ? "部分连接明细已过期" : "这段时间的连接明细已过期" }}，仍可查看排行和关联分布。</template>
     </span>
     <button v-if="metrics.inexact" class="link" @click="zoomToWindow(fullDays.start, fullDays.endExclusive)">按完整 UTC 日查看</button>
+    <button v-if="detailArchive && runtime.minuteStart > filters.start && runtime.minuteStart < filters.endExclusive"
+      class="link" @click="zoomToWindow(runtime.minuteStart, filters.endExclusive)">只看有明细的时段</button>
     <button v-if="detailArchive" class="link" @click="setMode('summary')">切换到汇总</button>
   </div>
   <div v-if="missed && !detailArchive && !metrics.inexact" class="notice" role="status">
@@ -157,6 +178,10 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
     <button class="link" @click="changeWithUndo(() => setFocus(null), 'focus')">清除聚焦</button>
   </div>
   <Trend v-if="analysis.overview || analysis.focus || group" ref="trend" :dark :groups="series" :group-title="groupTitle">
+    <template #context>
+      <span v-if="yesterday" class="muted desktop">{{ yesterday }}</span>
+      <button v-if="analysis.overview && observedWindow && !gapInfo" class="desktop link" @click="zoomObserved">略去首尾无采样时段</button>
+    </template>
     <template v-if="analysis.overview && !analysis.focus" #group>
       <label class="trend-grain row">
         <select aria-label="趋势分组" :value="group || ''"

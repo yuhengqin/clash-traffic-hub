@@ -33,7 +33,7 @@ function change(delta: number) {
 }
 function amount(p: Point) {
   const text = known(p) ? formatBytes(bytes(p)) : "—"
-  return text + (p.missingSourceBytes ? " · 部分流量未记录订阅" : p.inexact ? " · 归档无法拆分" : p.coverage === "expired" ? " · 已过期"
+  return text + (p.missingSourceBytes ? " · 部分流量未记录订阅" : p.inexact || p.archived ? " · 归档无法拆分" : p.coverage === "expired" ? " · 已过期"
     : p.coverage === "unobserved" ? " · 无采样" : p.coverage === "partial" ? " · 采样不完整" : "")
 }
 </script>
@@ -62,11 +62,12 @@ function amount(p: Point) {
       <p v-if="data.compareStart && data.previous == null">两期有效数据不足或设备不同，暂不比较。</p>
     </div>
     <section v-if="data.points.length" class="series">
+      <p v-if="data.utc" class="muted">历史日归档按 UTC 划分，起止时间以本地时间显示。</p>
       <div class="columns" aria-hidden="true" @pointermove="selected = Math.max(0, Math.min(data.points.length - 1, Math.floor($event.offsetX * data.points.length / ($event.currentTarget as HTMLElement).clientWidth)))">
         <i v-for="(p,i) in data.points" :key="p.timestamp" :class="{ selected: i === selected, missing: !known(p) }"
           :style="{ height: (known(p) ? Math.max(2, bytes(p) * 100 / maximum) : 100) + '%' }" />
       </div>
-      <input type="range" step="1" min="0" :max="data.points.length - 1" v-model.number="selected"
+      <input v-if="data.points.length > 1" type="range" step="1" min="0" :max="data.points.length - 1" v-model.number="selected"
         aria-label="查看各时段流量" :aria-valuetext="formatDateTime(point.timestamp) + ' ' + amount(point)" />
       <div class="muted">{{ formatDateTime(point.timestamp) }} · {{ amount(point) }}</div>
       <p v-if="data.unplaced" class="muted">另有 {{ formatBytes(data.unplaced) }} 已计入总量，无法定位到具体刻度。</p>

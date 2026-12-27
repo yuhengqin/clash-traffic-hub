@@ -1,4 +1,5 @@
 const pad = (value: number) => String(value).padStart(2, "0")
+export const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
 const units = ["B", "KB", "MB", "GB", "TB", "PB"]
 
 /** 仅为本机简写补齐 HTTP 地址。其他主机必须由用户指定协议。 */

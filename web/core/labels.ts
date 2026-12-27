@@ -64,7 +64,7 @@ export const scopeDates = computed(() => {
   const end = formatDateTime(filters.endExclusive - 1)
   if (filters.range === "1h") {
     const offset = start.slice(0, 10) === end.slice(0, 10) ? 11 : 5
-    return start.slice(offset) + " 至 " + end.slice(offset)
+    return start.slice(offset) + " 至 " + end.slice(offset) + " · 含当前分钟"
   }
   if (filters.range === "yesterday") return start.slice(0, 10)
   return start.slice(0, 10) + " 至 " + end.slice(0, 10)

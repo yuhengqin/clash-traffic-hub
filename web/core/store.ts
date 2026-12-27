@@ -1,5 +1,5 @@
 import { computed, reactive, shallowReactive } from "vue"
-import { formatPercent } from "./utils.ts"
+import { formatPercent, localZone } from "./utils.ts"
 import { trendStats } from "./trend.ts"
 import type {
   Analysis, Bounds, Catalog, Cycles, Usage, Dimension, Device, Filters, Lists, ListState, Mode, Navigation,
@@ -466,13 +466,13 @@ export function queryParams(current = state) {
   const groupBy = focus ? undefined : analysis.groupBy
   const selected = current.lists.primary.selected
   const primary = focus
-  const { bucket, utcOffset } = chartScale(current)
+  const { bucket, utcOffset, utc } = chartScale(current)
   const range = { ...toApiRange(filters), summary: filters.mode === "summary" ? 1 : undefined }
   const byDevice = dimension === "host" && !settings.domainGroupingEnabled
   return {
     aggregate: { ...range, dimension },
     trend: {
-      ...range, bucket, utcOffset, weekStart: bucket === WEEK ? 1 : undefined,
+      ...range, bucket, utcOffset, ...(bucket >= DAY && !utc ? { zone: localZone } : {}), weekStart: bucket === WEEK ? 1 : undefined,
       groupBy, labels: groupBy && selected?.length ? JSON.stringify(selected) : undefined,
       ...(focus ? { dimension, label: focus } : {}),
     },
@@ -515,7 +515,8 @@ export function computeTrend(current = state, now = Date.now(), trend = current.
     const total = up + down
     archivedBytes += point.upload + point.download - total
     const future = point.timestamp > now || point.coverage === "future"
-    const endExclusive = Math.min(trend[index + 1]?.timestamp ?? filters.endExclusive, point.timestamp + bucketMs)
+    const next = trend[index + 1]?.timestamp ?? filters.endExclusive
+    const endExclusive = bucketMs >= DAY ? next : Math.min(next, point.timestamp + bucketMs)
     const inProgress = !future && now < endExclusive
     const archivedOnly = !future && total === 0 && (Boolean(point.archived) ||
       point.coverage === "expired" || point.coverage === "unobserved")

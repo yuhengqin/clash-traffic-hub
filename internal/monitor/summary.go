@@ -33,6 +33,11 @@ func (s *selection) append(part segment) {
 // 排行与趋势采用相同的左闭右开分钟范围。先使用完整的大桶，只在边缘和
 // 跨图表刻度时下探。落在两个刻度之间且已不能拆分的整桶只计入总量。
 func (q *trafficSnapshot) selectRange(ctx context.Context, start, end, first, bucket int64) (selection, error) {
+	return q.selectGrid(ctx, trendGrid{start: start, end: end, first: first, bucket: bucket})
+}
+
+func (q *trafficSnapshot) selectGrid(ctx context.Context, g trendGrid) (selection, error) {
+	start, end := g.start, g.end
 	var out selection
 	if end < start || start < 0 || end-start > 1462*summaryBucketSize || end > 253402300799999 {
 		return out, errRange
@@ -66,20 +71,37 @@ func (q *trafficSnapshot) selectRange(ctx context.Context, start, end, first, bu
 			left, right := storage.CutBounds(edges, at, grain)
 			finer := grain == summaryBucketSize && at >= l.Hour || grain == hourMS && at >= l.Minute
 			whole := at == left && right <= hi
-			crosses := bucket > 0 && (max(at, start)-first)/bucket != (min(right-1, end)-first)/bucket
+			crosses := g.bucket > 0 && g.slot(at) != g.slot(min(right-1, end))
 			if finer && (!whole || crosses) {
 				continue
 			}
 			if !whole {
 				out.missing = append(out.missing, segment{grain, at, min(right, hi), true})
 			} else {
-				out.append(segment{grain, at, right, crosses && grain != minuteMS})
+				part := segment{grain, at, right, crosses && grain != minuteMS}
+				if n := len(out.spans); g.cuts != nil && n > 0 && !g.canMerge(out.spans[n-1].lo, at) {
+					out.spans = append(out.spans, part)
+				} else {
+					out.append(part)
+				}
 			}
 			at = right
 			break
 		}
 	}
 	return out, nil
+}
+
+func (g trendGrid) canMerge(lo, at int64) bool {
+	if g.slot(lo) == g.slot(at) {
+		return true
+	}
+	i := g.slot(at)
+	hi := g.end + 1
+	if i+1 < int64(len(g.cuts)) {
+		hi = g.cuts[i+1]
+	}
+	return g.origin(lo) == g.origin(at) && hi-g.cuts[i] <= g.bucket
 }
 
 func (part segment) source() (string, []any) {

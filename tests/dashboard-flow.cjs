@@ -176,6 +176,7 @@ async function checkAnalysis(browser, origin, width, height) {
   await meter.getByText("无对账记录").first().waitFor()
   assert.equal(await page.locator("dialog").count(), 0)
   await meter.locator('[data-meter-device="mac"] button').click()
+  if (!phone) await meter.getByText(/按小时查看差额/).waitFor()
   assert.match(await meter.innerText(), /最后采样分钟.*3 次采样/)
   assert.equal(await meter.evaluate(el => el.scrollWidth > el.clientWidth), false)
   if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: ".codex/meter-" + width + ".png" })
@@ -1241,6 +1242,15 @@ async function checkExplore(browser, origin, width) {
   await box.locator(".calendar").waitFor()
   await checkWidth()
   assert.equal(await box.locator(".calendar button").count(), 56)
+  if (width > 760) {
+    await box.getByText("上个月", { exact: true }).click()
+    await box.locator(".calendar").waitFor()
+    assert.equal(await box.locator(".calendar button").count(), new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0)).getUTCDate())
+    await box.getByLabel("按 UTC 日").check()
+    await box.getByText("本月", { exact: true }).click()
+    await box.locator(".calendar").waitFor()
+    assert.equal(await box.locator(".calendar button").count(), now.getUTCDate())
+  }
   if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: ".codex/calendar-" + width + ".png" })
   await box.getByRole("button", { name: new RegExp("^" + now.toISOString().slice(0,10)) }).click()
   await total.waitFor()

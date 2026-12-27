@@ -59,7 +59,7 @@ const active = ref(-1), anchor = ref(-1)
 const selected = computed(() => points.value[active.value])
 const cursor = ref(0), startX = ref(0), width = ref(0), divisions = ref(3)
 const future = computed(() => !!data.trend.length && !timeline.value.length)
-const zoomable = computed(() => filters.endExclusive - filters.start > 60000)
+const zoomable = computed(() => metrics.value.plotPoints.length > 1)
 const marker = shallowRef<{ left: number; top: number }>()
 // 分组峰值还要显示对象名。只在接近图表边缘时移动文字，圆点仍标在真实峰值处。
 const peakStyle = computed(() => {
@@ -404,6 +404,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <span class="muted average" v-if="!empty && !multiple && stats.averageBytesPerBucket !== null">均值 {{ formatBytes(stats.averageBytesPerBucket) }}</span>
+          <slot name="context" />
           <div class="segmented trend-mode" :class="{ summary: stacked }" role="group" aria-label="图表视图">
             <button class="plain" :aria-pressed="!stacked" @click="stacked = false">趋势</button>
             <button class="plain" :aria-pressed="stacked" @click="stacked = true">构成</button>

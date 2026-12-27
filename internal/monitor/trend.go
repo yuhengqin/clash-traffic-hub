@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"math/bits"
+	"sort"
+	"time"
 )
 
 type trendFilter struct {
 	offset   int64
+	zone     *time.Location
 	deviceID string
 	filter   pathFilter
 }
@@ -40,6 +43,7 @@ var errRange = errors.New("查询范围无效，请选择四年以内的区间")
 type trendGrid struct {
 	start, end, first, bucket, now int64
 	plan                           selection
+	cuts                           []int64
 }
 
 func newTrendGrid(start, end, bucket, offset, now int64) trendGrid {
@@ -47,12 +51,78 @@ func newTrendGrid(start, end, bucket, offset, now int64) trendGrid {
 	return trendGrid{start: start, end: end, first: first, bucket: bucket, now: now}
 }
 
+func queryZone(name string) (*time.Location, error) {
+	if name == "" {
+		return nil, nil
+	}
+	if len(name) > 100 || name == "Local" {
+		return nil, errRange
+	}
+	return time.LoadLocation(name)
+}
+
+// 固定长度的日、周沿用常规聚合。跨夏令时才按当地日历逐格划分。
+func (g trendGrid) calendar(loc *time.Location) trendGrid {
+	if loc == nil || (g.bucket != summaryBucketSize && g.bucket != 7*summaryBucketSize) || g.end-g.start > 1462*summaryBucketSize || g.start < 0 || g.end > 253402300799999 {
+		return g
+	}
+	t := time.UnixMilli(g.start).In(loc)
+	y, m, d := t.Date()
+	step := int(g.bucket / summaryBucketSize)
+	if step == 7 {
+		d -= (int(t.Weekday()) + 6) % 7
+	}
+	var cuts []int64
+	fixed := true
+	for ; ; d += step {
+		at := dayStart(y, m, d, loc).UnixMilli()
+		if at > g.end {
+			break
+		}
+		if len(cuts) > 0 {
+			if at <= cuts[len(cuts)-1] {
+				continue
+			}
+			if at-cuts[len(cuts)-1] != g.bucket {
+				fixed = false
+			}
+		}
+		cuts = append(cuts, at)
+	}
+	if len(cuts) > 0 {
+		g.first = cuts[0]
+		if !fixed || g.end-g.first >= int64(len(cuts))*g.bucket {
+			g.cuts = cuts
+		}
+	}
+	return g
+}
+
+// 偏移不变的连续刻度共用一次 SQL。变长的单个刻度独立聚合，避免多出第 25 小时。
+func (g trendGrid) origin(at int64) int64 {
+	if g.cuts == nil {
+		return g.first
+	}
+	slot := g.slot(at)
+	return g.cuts[slot] - slot*g.bucket
+}
+
+func (g trendGrid) slotSQL(part segment) (string, []any) {
+	if g.cuts != nil && g.slot(part.lo) == g.slot(part.hi-1) {
+		return "?", []any{g.slot(part.lo)}
+	}
+	return "(MAX(bucket_start,?)-?)/?", []any{g.start, g.origin(part.lo), g.bucket}
+}
+
 func (g trendGrid) slot(at int64) int64 {
+	if g.cuts != nil {
+		return int64(max(0, sort.Search(len(g.cuts), func(i int) bool { return g.cuts[i] > at })-1))
+	}
 	return (max(g.start, at) - g.first) / g.bucket
 }
 
 func (g *trendGrid) prepare(ctx context.Context, q *trafficSnapshot, selected string) (coverage, error) {
-	plan, err := q.selectRange(ctx, g.start, g.end, g.first, g.bucket)
+	plan, err := q.selectGrid(ctx, *g)
 	if err != nil {
 		return nil, err
 	}
@@ -69,6 +139,13 @@ func (g trendGrid) points(ctx context.Context, cov coverage) ([]trendPoint, erro
 		p := &points[i]
 		p.Timestamp = max(g.start, g.first+int64(i)*g.bucket)
 		hi := min(g.end+1, g.first+int64(i+1)*g.bucket, g.now+1)
+		if g.cuts != nil {
+			p.Timestamp = max(g.start, g.cuts[i])
+			hi = min(g.end+1, g.now+1)
+			if i+1 < len(g.cuts) {
+				hi = min(hi, g.cuts[i+1])
+			}
+		}
 		if hi <= p.Timestamp {
 			p.Coverage = "future"
 			continue
@@ -84,6 +161,11 @@ func (g trendGrid) points(ctx context.Context, cov coverage) ([]trendPoint, erro
 			p.Precision = "minute"
 		}
 	}
+	g.markArchives(points)
+	return points, nil
+}
+
+func (g trendGrid) markArchives(points []trendPoint) {
 	mark := func(part segment, inexact bool) {
 		for i := g.slot(part.lo); i <= g.slot(min(g.end, part.hi-1)); i++ {
 			points[i].Archived = true
@@ -98,7 +180,6 @@ func (g trendGrid) points(ctx context.Context, cov coverage) ([]trendPoint, erro
 			mark(part, false)
 		}
 	}
-	return points, nil
 }
 
 func (p *trendPoint) add(up, down int64, unplaced bool) {
@@ -120,7 +201,7 @@ func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scop
 	if scope.deviceID != "" && selected == "" {
 		selected = scope.deviceID
 	}
-	grid := newTrendGrid(start, end, bucket, scope.offset, s.currentTime().UnixMilli())
+	grid := newTrendGrid(start, end, bucket, scope.offset, s.currentTime().UnixMilli()).calendar(scope.zone)
 	cov, err := grid.prepare(ctx, q, selected)
 	if err != nil {
 		return nil, err
@@ -152,8 +233,8 @@ func (q *trafficSnapshot) addTrend(ctx context.Context, part segment, filter str
 		src += " AND " + filter
 	}
 	bind = append(bind, args...)
-	rows, err := q.tx.QueryContext(ctx, `SELECT (MAX(bucket_start,?)-?)/?,SUM(upload),SUM(download) FROM `+src+" GROUP BY 1",
-		append([]any{grid.start, grid.first, grid.bucket}, bind...)...)
+	slot, params := grid.slotSQL(part)
+	rows, err := q.tx.QueryContext(ctx, "SELECT "+slot+",SUM(upload),SUM(download) FROM "+src+" GROUP BY 1", append(params, bind...)...)
 	if err != nil {
 		return err
 	}
