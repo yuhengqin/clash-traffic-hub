@@ -9,7 +9,8 @@ import { createApiClient } from "./core/api.ts"
 import { message, refresh, status, useDashboard } from "./core/dashboard.ts"
 import { changeWithUndo, visit, returnPage } from "./core/navigation.ts"
 import { vSelection } from "./core/selection.ts"
-import TopBar from "./components/TopBar.vue"
+import DashboardTools from "./components/DashboardTools.vue"
+import logo from "./favicon.svg"
 import Filters from "./components/Filters.vue"
 import Overview from "./components/Overview.vue"
 import Explorer from "./components/Explorer.vue"
@@ -33,7 +34,15 @@ watch(plans, value => { if (value) visitedPlans.value = true })
 watchEffect(() => { document.title = dashboard.value ? "Clash Traffic Hub" : pageTitle.value + " · Clash Traffic Hub" })
 function showRanking(key: Dimension | "overview") {
   if (!dashboard.value) visit("dashboard", "dimension-" + key)
+  else if (key !== active.value && matchMedia("(width > 990px)").matches) window.scrollTo(0, 0)
   changeWithUndo(() => setDimension(key))
+}
+function revealNavItem(event: FocusEvent) {
+  // 返回时页面会恢复原滚动位置。短窗口内还要让获得焦点的入口在侧栏中可见。
+  const nav = event.currentTarget as HTMLElement
+  if (nav.scrollHeight > nav.clientHeight && event.target instanceof HTMLElement) {
+    event.target.scrollIntoView({ block: "nearest" })
+  }
 }
 const findings = shallowRef<Report["items"]>([])
 const first = computed(() => findings.value[0])
@@ -87,28 +96,32 @@ useDashboard()
 
 <template>
   <NConfigProvider :locale="zhCN" :theme="dark ? darkTheme : null" :theme-overrides="themeOverrides">
-    <TopBar :dark :dashboard @toggle-theme="toggleTheme" />
     <main class="container workspace" :class="{ breakdown: !analysis.overview }">
-      <nav aria-label="看板导航" class="dimensions" v-selection="String(active) + visibleDimensions.length + findings.length" :inert="!runtime.ready">
-        <button id="dimension-overview" data-dimension="overview" :aria-pressed="active === 'overview'" @click="showRanking('overview')">
-          <IconLayoutDashboard aria-hidden="true" />概览
-        </button>
-        <h2>流量维度</h2>
-        <button v-for="key in visibleDimensions" :key :id="'dimension-' + key" :data-dimension="key"
-          :aria-pressed="active === key" @click="showRanking(key)">
-          <component :is="icons[key]" aria-hidden="true" />{{ dimensions[key] }}
-        </button>
-        <div class="workspace-tools">
-          <h2>深入分析</h2>
-          <button id="exploreBtn" :aria-pressed="active === 'explore'" @click="page.name !== 'explore' && visit('explore', 'exploreBtn')">
-            <IconAdjustmentsHorizontal aria-hidden="true" />交叉分析
+      <header class="navigation">
+        <h1 class="row"><img :src="logo" alt="" width="30" height="30" />Clash Traffic Hub</h1>
+        <nav aria-label="看板导航" class="dimensions" v-selection="String(active) + visibleDimensions.length + findings.length"
+          :inert="!runtime.ready" @focusin="revealNavItem">
+          <button id="dimension-overview" data-dimension="overview" :aria-pressed="active === 'overview'" @click="showRanking('overview')">
+            <IconLayoutDashboard aria-hidden="true" />概览
           </button>
-          <button id="insightsBtn" :aria-pressed="active === 'report'" @click="page.name !== 'report' && visit('report', 'insightsBtn')">
-            <IconActivity aria-hidden="true" />用量洞察<span v-if="findings.length" class="finding-count">{{ findings.length }}</span>
+          <h2>流量维度</h2>
+          <button v-for="key in visibleDimensions" :key :id="'dimension-' + key" :data-dimension="key"
+            :aria-pressed="active === key" @click="showRanking(key)">
+            <component :is="icons[key]" aria-hidden="true" />{{ dimensions[key] }}
           </button>
-          <button id="subscriptionsBtn" :aria-pressed="active === 'plans'" @click="page.name === 'editor' ? returnPage() : !plans && visit('plans', 'subscriptionsBtn')"><IconWallet aria-hidden="true" />套餐管理</button>
-        </div>
-      </nav>
+          <div class="workspace-tools">
+            <h2>深入分析</h2>
+            <button id="exploreBtn" :aria-pressed="active === 'explore'" @click="page.name !== 'explore' && visit('explore', 'exploreBtn')">
+              <IconAdjustmentsHorizontal aria-hidden="true" />交叉分析
+            </button>
+            <button id="insightsBtn" :aria-pressed="active === 'report'" @click="page.name !== 'report' && visit('report', 'insightsBtn')">
+              <IconActivity aria-hidden="true" />用量洞察<span v-if="findings.length" class="finding-count">{{ findings.length }}</span>
+            </button>
+            <button id="subscriptionsBtn" :aria-pressed="active === 'plans'" @click="page.name === 'editor' ? returnPage() : !plans && visit('plans', 'subscriptionsBtn')"><IconWallet aria-hidden="true" />套餐管理</button>
+          </div>
+        </nav>
+        <DashboardTools :dark :dashboard @toggle-theme="toggleTheme" />
+      </header>
       <section v-show="!dashboard" class="tool-page" aria-labelledby="pageTitle">
         <header class="page-heading row">
           <h2 id="pageTitle" tabindex="-1">{{ pageTitle }}</h2>

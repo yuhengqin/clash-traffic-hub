@@ -125,23 +125,50 @@ async function ready(page, layer = "ranking") {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
 }
 
-async function checkTopBar(page, ...labels) {
-  const location = page.locator(".topbar-location")
-  if (page.viewportSize().width <= 990) {
-    assert.equal(await location.isVisible(), false)
-    return
+async function checkNavigation(page, active, title) {
+  assert.equal(await page.locator('.dimensions [aria-pressed="true"]').getAttribute("id"), active)
+  if (title) {
+    assert.equal(await page.locator("#pageTitle:visible").innerText(), title)
+    assert.equal(await page.locator("#refreshBtn, #settingsBtn, #autoSwitchBtn").count(), 0)
   }
-  assert.deepEqual(await location.locator("span, strong").allInnerTexts(), labels)
-  const bounds = await page.evaluate(() => {
+  const layout = await page.evaluate(() => {
     const rect = selector => document.querySelector(selector).getBoundingClientRect()
-    const content = [...document.querySelectorAll(".content, .tool-page")].find(el => el.offsetWidth)
-    return {
-      divider: rect(".topbar h1").right - rect(".dimensions").right,
-      logo: rect(".topbar img").left - rect(".dimensions button svg").left,
-      title: rect(".topbar-location").left - content.getBoundingClientRect().left,
-    }
+    const nav = rect(".dimensions")
+    const theme = rect(".theme")
+    const tools = [...document.querySelectorAll(".nav-tools button, #lastRefresh")].filter(el => el.offsetWidth)
+    if (innerWidth <= 990) return theme.bottom <= nav.top && nav.bottom <= rect(".navigation").bottom
+    const content = rect(".controls")
+    return (!content.width || content.top === rect(".workspace").top && nav.right < content.left) &&
+      rect(".navigation img").left === rect(".dimensions button svg").left &&
+      tools.every(el => {
+        const box = el.getBoundingClientRect()
+        return box.top >= nav.bottom && box.bottom <= innerHeight && box.right <= nav.right && el.scrollWidth <= el.clientWidth
+      })
   })
-  assert.deepEqual(bounds, { divider: 0, logo: 0, title: 0 })
+  assert.ok(layout, "桌面筛选区从顶部开始，工具位于侧栏底部，窄屏保留顶部导航")
+}
+
+async function checkShortSidebar(browser, origin) {
+  const { page, done } = await openPage(browser, origin, 991, 440)
+  await ready(page)
+  await page.evaluate(() => window.scrollTo(0, 100))
+  assert.equal(await page.evaluate(() => scrollY), 100)
+  await checkNavigation(page, "dimension-overview")
+  await page.click("#dimension-process")
+  await ready(page)
+  assert.equal(await page.evaluate(() => scrollY), 0)
+  await page.locator("#exploreBtn").press("Enter")
+  await page.locator("#pageBack").waitFor()
+  await page.locator(".dimensions").evaluate(nav => nav.scrollTop = 0)
+  await page.click("#pageBack")
+  await ready(page)
+  assert.ok(await page.evaluate(() => {
+    const nav = document.querySelector(".dimensions").getBoundingClientRect()
+    const focused = document.activeElement.getBoundingClientRect()
+    return document.activeElement.id === "exploreBtn" && focused.top >= nav.top && focused.bottom <= nav.bottom
+  }), "返回后入口应在侧栏可见区域内获得焦点")
+  await checkNavigation(page, "dimension-process")
+  await done()
 }
 
 async function checkAnalysis(browser, origin, width, height) {
@@ -308,7 +335,7 @@ async function checkDeviceStatus(browser, origin) {
   await page.click(".theme")
   for (const width of [1280, 1024, 991, 990, 920]) {
     await page.setViewportSize({ width, height: 800 })
-    await checkTopBar(page, "概览")
+    await checkNavigation(page, "dimension-overview")
     assert.ok(await page.evaluate(() => document.querySelector(".explorer").getBoundingClientRect().right <=
       document.querySelector("aside").getBoundingClientRect().left && document.documentElement.scrollWidth <= innerWidth))
   }
@@ -421,8 +448,7 @@ async function checkBreakdown(browser, origin, width, height) {
   const dimension = async name => {
     await page.click('[data-dimension="' + name + '"]')
     await ready(page)
-    const label = await page.locator('.dimensions [aria-pressed="true"]').innerText()
-    await checkTopBar(page, ...(name === "overview" ? [label] : ["流量维度", label]))
+    await checkNavigation(page, "dimension-" + name)
   }
   await ready(page)
   assert.equal(await page.locator('[data-dimension="overview"]').getAttribute("aria-pressed"), "true")
@@ -1339,8 +1365,7 @@ async function checkExplore(browser, origin, width) {
   assert.equal(JSON.parse(last().get("spec")).conditions.length, 3)
   assert.equal(await page.locator("dialog").count(), 0)
   assert.equal(await page.locator(".controls").isVisible(), false)
-  assert.equal(await page.locator(".dimensions [aria-pressed=true]").innerText(), "交叉分析")
-  await checkTopBar(page, "深入分析", "交叉分析")
+  await checkNavigation(page, "exploreBtn", "交叉分析")
   await page.click("#subscriptionsBtn")
   await box.getByText("近 30 天代理用量").waitFor()
   assert.equal(await box.getByLabel("分析设备").count(), 0)
@@ -1355,7 +1380,7 @@ async function checkExplore(browser, origin, width) {
   await box.getByText("流量日历").click()
   await pick("分析设备", "windows")
   await box.locator(".calendar").waitFor()
-  await checkTopBar(page, "交叉分析", "流量日历")
+  await checkNavigation(page, "exploreBtn", "流量日历")
   await checkWidth()
   assert.equal(await box.locator(".calendar button").count(), 56)
   if (width > 760) {
@@ -1498,7 +1523,7 @@ async function checkSubscriptions(browser, origin, lan) {
   if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: ".codex/observed.png" })
   await page.click("#newSubscription")
   await page.getByLabel("套餐名称").fill("工作套餐")
-  await checkTopBar(page, "套餐管理", "添加套餐")
+  await checkNavigation(page, "subscriptionsBtn", "添加套餐")
   await page.getByLabel("总额度（GB）").fill("80")
   await page.getByLabel("每月重置日（0 为不重置）").fill(String(new Date(start - 3 * 86400000).getUTCDate()))
   await page.getByLabel("节点或策略组（每行一个）").fill("香港 01\n自动选择")
@@ -1528,7 +1553,7 @@ async function checkSubscriptions(browser, origin, lan) {
   assert.match(await page.locator(".breakdown").innerText(), /32.76 GB/)
   await page.getByRole("button", { name: "编辑套餐" }).click()
   await page.getByText(/在创建后固定/).waitFor()
-  await checkTopBar(page, "套餐管理", "编辑套餐")
+  await checkNavigation(page, "subscriptionsBtn", "编辑套餐")
   assert.ok(await page.getByLabel("账期时区", { exact: true }).isDisabled())
   await page.getByLabel("节点倍率（可选）").fill("香港 01 = 0.5")
   await submit.click()
@@ -1660,6 +1685,7 @@ async function main() {
     await checkAnalysis(browser, lan, 390, 844)
     await checkAnalysis(browser, origin, 390, 844)
     await checkFeatureRecovery(browser, origin)
+    await checkShortSidebar(browser, origin)
     await checkDeviceStatus(browser, origin)
     await checkMeter(browser, origin, 1366)
     await checkMeter(browser, lan, 320)
