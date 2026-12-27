@@ -124,8 +124,11 @@ body:has(aside#devicePanel) .controls { flex-wrap: wrap; gap: 8px; }
   body:has(aside#devicePanel) .kpis { grid-template-columns: 1.4fr repeat(3, 1fr); gap: 8px; }
   body:has(aside#devicePanel) .kpis .row .muted { display: none; }
 }
-@media (max-width: 1430px) {
+@media (max-width: 990px) {
   body:has(aside#devicePanel) { --gutter: 14px; }
+}
+@media (max-width: 1430px) {
+  body:has(aside#devicePanel) .workspace { --board-gap: 14px; }
   body:has(aside#devicePanel) .ranges button.plain { padding-inline: 6px; }
   body:has(aside#devicePanel) .traffic-table :is(th, td) { padding-inline: 5px; font-size: 12px; }
   body:has(aside#devicePanel) .traffic-table .share { width: 16%; }

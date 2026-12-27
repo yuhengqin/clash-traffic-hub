@@ -118,19 +118,25 @@ footer a:hover { color: var(--text); }
   .nav-tools {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
-    reading-flow: grid-rows;
-    gap: 2px 4px;
+    gap: 6px 4px;
     margin-inline: var(--nav-padding);
     padding-block: 6px 10px;
     border-top: 1px solid var(--line);
   }
-  #lastRefresh { padding-left: var(--nav-inset); font-size: 12px; }
-  .nav-tools .actions { display: contents; }
-  .nav-tools .plain { gap: 6px; }
-  .nav-tools .actions button { justify-content: start; padding-inline: var(--nav-inset); }
-  #autoSwitchBtn { grid-column: 1 / -1; order: -1; }
+  .nav-tools .actions {
+    grid-column: 1 / -1;
+    display: grid;
+    gap: 2px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+  }
+  .nav-tools .plain { gap: 8px; }
+  .nav-tools .actions button, #refreshBtn { justify-content: start; padding-inline: var(--nav-inset); }
+  #autoSwitchBtn span { margin-left: auto; font-weight: 400; }
+  #autoSwitchBtn span:not(.good) { color: var(--muted); }
+  #refreshBtn { padding-right: 0; }
+  #lastRefresh { font-size: 12px; font-weight: 400; }
   .theme { grid-column: 2; }
-  #autoSwitchBtn span { margin-left: auto; }
   .nav-tools .plain:enabled:hover { background: var(--panel-bg); color: var(--accent); }
   .nav-tools .plain:enabled:active { background: var(--line); }
   .dimensions {
@@ -191,6 +197,7 @@ footer a:hover { color: var(--text); }
 @media (990px < width <= 1180px) {
   .navigation { --nav-inset: 8px; --nav-padding: 9px; }
   .navigation h1 { font-size: 13px; }
+  .nav-tools { column-gap: 0; }
   .nav-tools .plain { gap: 4px; }
   .dimensions button { gap: 6px; }
 }
@@ -478,7 +485,7 @@ fieldset { border: 0; min-width: 0; padding: 0; }
   }
   .navigation h1 { min-height: 64px; margin: 0 auto 0 var(--gutter); gap: 10px; }
   .nav-tools { gap: 6px; margin-right: var(--gutter); }
-  .nav-tools .actions { order: -1; gap: 0; }
+  .nav-tools .actions { gap: 0; }
   .nav-tools:has(.actions) #lastRefresh { display: none; }
   .dimensions {
     display: flex;
