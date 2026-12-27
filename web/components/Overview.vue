@@ -7,7 +7,8 @@ import {
   computeTrend, dimensions, groupTrend, visibleDimensions,
 } from "../core/store.ts"
 import type { Dimension } from "../core/models.ts"
-import { primaryName } from "../core/labels.ts"
+import { issues, showDevices, snapshot } from "../core/diagnostics.ts"
+import { deviceName, primaryName } from "../core/labels.ts"
 import { plottable } from "../core/trend.ts"
 import { changeWithUndo, undoView } from "../core/navigation.ts"
 import { useLazyView } from "../core/panel.ts"
@@ -100,6 +101,12 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
   <div v-if="sampling" class="notice arrive" :class="{ warning: !waiting }" role="status">
     <span>{{ sampling }}</span>
     <button v-if="!waiting" class="link" @click="openSettings(!settings.mihomo?.url)">{{ settings.mihomo?.url ? "检查设置" : "连接 Mihomo" }}</button>
+  </div>
+  <div v-if="snapshot?.addressChanged || snapshot?.deliveryFailed || issues.some(v => !v.d.isLocal)" class="notice warning" role="status">
+    <span v-if="snapshot?.deliveryFailed">上报失败，记录已留在本机，将自动重试。请核对中心地址与网络。</span>
+    <span v-else-if="snapshot?.addressChanged">中心配置的局域网地址不在本机网卡上，请核对上报地址。</span>
+    <span v-else>{{ issues.filter(v => !v.d.isLocal).map(v => deviceName(v.d.deviceId)).join("、") }} 在线，但最近采集失败。请在对应设备检查 Mihomo。</span>
+    <button class="link" @click="showDevices">查看设备状态</button>
   </div>
   <Plan v-if="runtime.cycles && analysis.overview" />
   <section class="kpis" aria-label="流量概览" :aria-busy="runtime.pending.size > 0">

@@ -1,30 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue"
+import { onBeforeUnmount, onMounted, ref } from "vue"
 import { state } from "../core/store.ts"
-import { api, refresh } from "../core/dashboard.ts"
-import { isAbortError } from "../core/api.ts"
-import { deviceName, health, samplingLabels } from "../core/labels.ts"
-import type { Device } from "../core/models.ts"
-import { formatDateTime, formatBytes } from "../core/utils.ts"
+import { refresh } from "../core/dashboard.ts"
+import { deviceName, samplingLabels } from "../core/labels.ts"
+import { formatDateTime, formatBytes, formatRelativeTime } from "../core/utils.ts"
 
-interface Check extends Device {
-  pending: boolean; lastClockOffsetMs: number; interrupted: boolean; covered: number
-  health?: {
-    sampling: keyof typeof samplingLabels; resumeAt?: number; lastSample: number; databaseBytes?: number; queued?: number; pollMs: number
-    revision?: string; modified?: boolean; filterDirect: boolean
-  }
-}
-interface Diagnostics {
-  backup?: { day: string; running: boolean; failed: boolean }
-  now: number; protocol: number; upload: boolean; lastDelivery: number; deliveryFailed: boolean
-  devices: Check[]
-}
+import { devices, failed, loading, snapshot } from "../core/diagnostics.ts"
 const props = defineProps<{ mobile: boolean }>()
 const emit = defineEmits<{ close: [] }>()
-const { data, runtime, filters } = state
+const { runtime, filters } = state
 const root = ref<HTMLElement>()
-const snapshot = shallowRef<Diagnostics>()
-const loading = ref(false), failed = ref(false)
 const time = (n: number) => n > 0 ? formatDateTime(n) : "暂无记录"
 const screen = matchMedia("(max-width: 899px)")
 function close() { emit("close") }
@@ -38,35 +23,6 @@ onBeforeUnmount(() => {
   if (root.value instanceof HTMLDialogElement) root.value.close()
 })
 
-watch([() => data.devices, () => runtime.localControls, () => runtime.catalogError], async (_, __, cleanup) => {
-  failed.value = false
-  if (!runtime.localControls || runtime.catalogError) {
-    snapshot.value = undefined
-    loading.value = false
-    return
-  }
-  loading.value = true
-  let current = true
-  cleanup(() => { current = false; api.abort("diagnostics") })
-  try {
-    const result = await api.read<Diagnostics>("diagnostics", "diagnostics")
-    if (current) snapshot.value = result
-  } catch (err) {
-    if (current && !isAbortError(err)) { failed.value = true; snapshot.value = undefined }
-  } finally { if (current) loading.value = false }
-}, { immediate: true })
-
-const devices = computed(() => data.devices.map(d => {
-  const check = snapshot.value?.devices.find(row => row.deviceId === d.deviceId)
-  const info = check?.health
-  const stale = !d.isLocal && (d.status !== "online" || !d.lastSeenAt || check && check.lastSeenAt < d.lastSeenAt)
-  const sampling = stale ? undefined : info?.sampling
-  // 按上报的时钟偏差换回中心时间。超过两次采样间隔只提示核对，不推断控制器失败。
-  const oldSample = sampling === "active" && info && (!info.lastSample ||
-    snapshot.value!.now - info.lastSample - (check?.lastClockOffsetMs ?? 0) > 2 * info.pollMs)
-  const label = runtime.catalogError ? "状态未知" : health(d)
-  return { d, check, info, label, stale, sampling, oldSample }
-}).sort((a, b) => Number(b.d.deviceId === filters.device) - Number(a.d.deviceId === filters.device)))
 </script>
 <template>
   <component :is="props.mobile ? 'dialog' : 'aside'" ref="root" id="devicePanel" aria-label="设备状态"
@@ -87,6 +43,7 @@ const devices = computed(() => data.devices.map(d => {
         <h3>{{ deviceName(d.deviceId) }} <small v-if="d.deviceId === filters.device">当前选择</small></h3>
         <span>{{ label }}</span>
       </div>
+      <p v-if="d.status === 'offline' && d.lastSeenAt" class="muted">最近联系在 {{ formatRelativeTime(d.lastSeenAt) }}，请核对设备是否休眠或上报地址已变化。</p>
       <p v-if="check?.pending" class="caution">分批上报尚未完成，统计可能偏低，请等待补传。</p>
       <p v-else-if="!stale && info?.queued" class="muted">上次报告仍有记录待传，请稍后刷新。</p>
       <p v-if="sampling === 'denied'" class="caution">控制器拒绝访问，未能采集，请在该设备核对密钥。</p>
@@ -125,8 +82,9 @@ const devices = computed(() => data.devices.map(d => {
     </article>
     <template v-if="snapshot">
       <p v-if="snapshot.upload" :class="{ caution: snapshot.deliveryFailed }">
-        最近成功上报 {{ time(snapshot.lastDelivery) }}。{{ snapshot.deliveryFailed ? "本次上报失败，请检查中心地址、网络和授权。" : "" }}
+        本次启动后最近成功上报 {{ time(snapshot.lastDelivery) }}。{{ snapshot.deliveryFailed ? "本次上报失败，请检查中心地址、网络和授权。" : "" }}
       </p>
+      <p v-if="snapshot.addressChanged" class="caution">允许的局域网地址与本机网卡不匹配。若未使用反向代理，请核对中心地址和各设备的上报目标。</p>
       <div class="backup" v-if="snapshot.backup">
         <strong>自动备份</strong>
         <span v-if="snapshot.backup.day">已校验 {{ snapshot.backup.day }}（UTC）的副本</span>

@@ -45,6 +45,8 @@ export default defineConfig({
   build: {
     rolldownOptions: {
       output: {
+        // Go 嵌入目录会跳过下划线开头的文件，Vue 的共享辅助模块也必须随程序发布。
+        chunkFileNames: ({ name }) => /^[_.]/.test(name) ? "assets/shared-[name]-[hash].js" : "assets/[name]-[hash].js",
         codeSplitting: {
           groups: [
             { name: "echarts", priority: 2, test: /node_modules[\\/]echarts[\\/]/ },

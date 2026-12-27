@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch, onUnmounted } from "vue"
-import { NDropdown, NPopover } from "naive-ui"
+import { NPopover } from "naive-ui"
 import {
   IconArrowLeft, IconArrowNarrowDown, IconChartLine, IconChevronRight, IconDevices,
   IconFilter, IconInfoCircle, IconRoute, IconSearch, IconSortAscending, IconSortDescending,
@@ -9,9 +9,10 @@ import {
 import { compareLabel, dimensions, getDirectPolicySummary, groupTrend, layer, maxCompare, metrics, setInteractiveRegion, state } from "../core/store.ts"
 import { refresh } from "../core/dashboard.ts"
 import { useNavigation } from "../core/navigation.ts"
-import { formatBytes, formatPercent } from "../core/utils.ts"
+import { formatBytes, formatPercent, formatRelativeTime } from "../core/utils.ts"
 import { byDevice, primaryName, primaryTitle, secondaryName, secondaryTitle } from "../core/labels.ts"
 import type { Series } from "../core/models.ts"
+import { deviceNotes, showDevices } from "../core/diagnostics.ts"
 import Connections from "./Connections.vue"
 import CopyText from "./CopyText.vue"
 
@@ -25,6 +26,12 @@ const title = computed(() => layer.value === "ranking" ? primaryTitle.value
   : layer.value === "secondary" ? secondaryTitle.value : "连接明细")
 const itemLabel = computed(() => layer.value === "ranking" ? dimensions[analysis.dimension] : secondaryTitle.value)
 const name = computed(() => layer.value === "ranking" ? primaryName : secondaryName)
+function deviceNote(id: string) {
+  const d = data.devices.find(row => row.deviceId === id)
+  if (!d || runtime.catalogError) return ""
+  const last = d.lastBucketEnd ? " · 最近流量 " + formatRelativeTime(d.lastBucketEnd - 60000) : ""
+  return (deviceNotes.value.get(id) ?? "") + last
+}
 const rowIcon = computed(() => layer.value === "ranking" ? icons[analysis.dimension] : byDevice.value ? IconDevices : IconWorld)
 const drillable = computed(() => layer.value === "ranking" || (filters.mode === "detail" && filters.start >= runtime.minuteStart && !metrics.value.noDetails))
 const copyable = computed(() => layer.value === "ranking" ? ["process", "host"].includes(analysis.dimension) : !byDevice.value)
@@ -49,6 +56,12 @@ const searchButton = ref<HTMLButtonElement>()
 const searchOpen = ref(false)
 const direction = ref<"forward" | "backward" | "">("")
 const policyOpen = ref(false)
+const sortOpen = ref(false), sortTrigger = ref<HTMLButtonElement>()
+watch(sortOpen, async open => {
+  if (!open) return
+  await nextTick()
+  panel.value?.querySelector<HTMLButtonElement>('.sort-options [aria-pressed="true"]')?.focus({ preventScroll: true })
+})
 const term = computed(() => list.value.search.trim().toLowerCase())
 // 搜索只筛选已排序的数组，连续输入时不反复对整份排行排序。
 const ordered = computed(() => {
@@ -113,9 +126,18 @@ function sortBy(key: Series, order?: "asc" | "desc") {
   current.sort = key
   current.page = 0
 }
+function focusSort(event: KeyboardEvent) {
+  const buttons = [...(event.currentTarget as HTMLElement).querySelectorAll("button")]
+  const current = buttons.indexOf(document.activeElement as HTMLButtonElement)
+  if (!buttons.length || !["ArrowDown", "ArrowUp"].includes(event.key)) return
+  event.preventDefault()
+  buttons[(current + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length].focus()
+}
 function chooseSort(value: string) {
   const [key, order] = value.split("-")
   sortBy(key as Series, order as "asc" | "desc")
+  sortOpen.value = false
+  sortTrigger.value?.focus()
 }
 function updateSearch(text: string) {
   list.value.search = text
@@ -219,11 +241,17 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
           :aria-expanded="!!(searchOpen || term)" @click="toggleSearch">
           <IconX v-if="searchOpen || term" class="swap" /><IconSearch v-else class="swap" />
         </button>
-        <NDropdown v-if="rows.length > 1 || pending" trigger="click" :options="sortOptions" :value="list.sort + '-' + list.order" @select="chooseSort">
-          <button class="plain sort" :aria-label="'选择排序方式，当前按' + columns[list.sort] + (list.order === 'desc' ? '降序' : '升序')">
-            <IconSortDescending v-if="list.order === 'desc'" class="swap" /><IconSortAscending v-else class="swap" />{{ columns[list.sort] }}
-          </button>
-        </NDropdown>
+        <NPopover v-if="rows.length > 1 || pending" v-model:show="sortOpen" placement="bottom-end" trigger="click" :show-arrow="false" :to="false">
+          <template #trigger>
+            <button ref="sortTrigger" class="plain sort" :aria-expanded="sortOpen" @keydown.esc="sortOpen = false" @keydown.down.prevent="sortOpen = true" :aria-label="'选择排序方式，当前按' + columns[list.sort] + (list.order === 'desc' ? '降序' : '升序')">
+              <IconSortDescending v-if="list.order === 'desc'" class="swap" /><IconSortAscending v-else class="swap" />{{ columns[list.sort] }}
+            </button>
+          </template>
+          <div class="sort-options" @keydown="focusSort" role="group" aria-label="排序方式" @keydown.esc="sortOpen = false; sortTrigger?.focus()">
+            <button v-for="item in sortOptions" :key="item.key" class="plain" :aria-pressed="item.key === list.sort + '-' + list.order"
+              @click="chooseSort(item.key)">{{ item.label }}</button>
+          </div>
+        </NPopover>
       </template>
     </div>
     <div v-if="canCompare && selected.length" class="chosen row">
@@ -265,7 +293,7 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
       </thead>
       <tbody :key="layer + analysis.dimension">
         <tr v-for="row in records" :key="row.label"
-          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel, canCompare, selected]"
+          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel, canCompare, selected, rowIcon === IconDevices && deviceNotes]"
           @click="drillable && enter(row.label)">
           <td v-if="canCompare" class="choose" @click.stop>
             <label><input type="checkbox" :checked="selected.includes(row.label)" :aria-label="'对比 ' + row.labelText"
@@ -279,6 +307,7 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
                 <span v-else>{{ row.labelText.slice(0,row.index) }}<mark>{{ row.labelText.slice(row.index,row.index + term.length) }}</mark>{{ row.labelText.slice(row.index + term.length) }}</span>
               </component>
             </CopyText>
+            <button v-if="rowIcon === IconDevices && !runtime.catalogError" class="link device-note desktop" @click.stop="showDevices">{{ deviceNote(row.label) }}</button>
             <span class="mobile bytes"><span>上传 {{ formatBytes(row.upload) }}</span><span>下载 {{ formatBytes(row.download) }}</span></span>
           </th>
           <td class="upload">{{ formatBytes(row.upload) }}</td>

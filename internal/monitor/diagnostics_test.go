@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -112,5 +113,17 @@ func TestDiagnosticsCheckStateAndPersistenceBoundary(t *testing.T) {
 	mustOK(t, err)
 	if !d.Devices[1].Pending || d.Devices[1].Health != nil {
 		t.Fatal("recent state survived restart")
+	}
+}
+
+func TestConfiguredLANAddress(t *testing.T) {
+	addrs := []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.1.20")}, &net.IPNet{IP: net.ParseIP("fd00::20")}}
+	for _, s := range []string{"", "host.local", "192.168.1.20", "fd00::20", "127.0.0.1", "203.0.113.8"} {
+		if missingLANAddress(s, addrs) {
+			t.Errorf("false warning for %s", s)
+		}
+	}
+	if !missingLANAddress("192.168.1.21", addrs) || missingLANAddress("192.168.1.21", nil) {
+		t.Fatal("address check")
 	}
 }

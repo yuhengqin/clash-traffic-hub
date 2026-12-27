@@ -6,6 +6,10 @@ import { deviceName, health } from "../core/labels.ts"
 import { devicePanel, toggleDevices } from "../core/navigation.ts"
 import { usePanel } from "../core/panel.ts"
 
+import { devices, issues, useDiagnostics } from "../core/diagnostics.ts"
+import { formatRelativeTime } from "../core/utils.ts"
+
+useDiagnostics()
 const { runtime, filters, data } = state
 const { panel: Diagnostics, open, close } = usePanel()
 const status = ref<HTMLButtonElement>()
@@ -29,8 +33,19 @@ const online = computed(() => data.devices.filter(d => d.isLocal || d.status ===
 const count = computed(() => runtime.catalogError || !data.devices.length ? "状态未知" : online.value + "/" + data.devices.length + " 在线")
 const summary = computed(() => runtime.catalogError ? "状态未知" : deviceMissing.value ? "暂不可用" : current.value
   ? health(current.value) : count.value)
+const warning = computed(() => issues.value.length && filters.device === "all"
+  ? issues.value.length + " 台" + (issues.value.every(v => v.issue === "采集失败") ? "采集失败" : "异常")
+  : issues.value[0]?.issue)
+const notices = computed(() => new Map(devices.value.map(v => [v.d.deviceId, v.issue])))
+function option(d: typeof data.devices[number]) {
+  if (runtime.catalogError) return "状态未知"
+  const issue = notices.value.get(d.deviceId)
+  if (issue) return health(d) + " · " + issue
+  return d.status === "offline" && d.lastSeenAt ? "最近联系 " + formatRelativeTime(d.lastSeenAt) : health(d)
+}
 const failed = computed(() => !runtime.catalogError && (filters.device === "all" || current.value?.isLocal) &&
   (runtime.samplingStatus === "failed" || runtime.samplingStatus === "denied"))
+const notice = computed(() => warning.value || (failed.value ? "采集失败" : ""))
 function dismiss() {
   expanded.value = false
   trigger.value?.focus({ preventScroll: true })
@@ -58,9 +73,9 @@ onUnmounted(() => {
       :title="deviceName(filters.device)" :aria-label="'数据来源，' + deviceName(filters.device)" @click="expanded = !expanded">
       <IconDevices /><strong>{{ deviceName(filters.device) }}</strong><IconChevronDown />
     </button>
-    <button id="deviceStatusBtn" ref="status" class="plain" :class="{ caution: failed }" :aria-expanded="!!devicePanel"
-      :aria-label="'设备状态，' + summary + (failed ? '，本机采集失败' : '')" title="设备状态" @click="expanded = false; toggleDevices()">
-      <IconActivity />{{ isMultiDeviceMode() ? summary : '设备状态' }}<span v-if="failed">采集失败</span>
+    <button id="deviceStatusBtn" ref="status" class="plain" :class="{ caution: notice }" :aria-expanded="!!devicePanel"
+      :aria-label="'设备状态，' + summary + (notice ? '，' + notice : '')" title="设备状态" @click="expanded = false; toggleDevices()">
+      <IconActivity />{{ isMultiDeviceMode() ? summary : '设备状态' }}<span v-if="notice">{{ notice }}</span>
     </button>
     <section v-if="expanded" aria-label="选择设备" class="device-status arrive">
       <button class="plain" data-device="all" :aria-pressed="filters.device === 'all'" @click="select('all')">
@@ -71,7 +86,7 @@ onUnmounted(() => {
         :aria-pressed="filters.device === d.deviceId" @click="select(d.deviceId)">
         <IconCheck v-if="filters.device === d.deviceId" /><i v-else></i>
         <span>{{ deviceName(d.deviceId) }}</span>
-        <span :class="!runtime.catalogError && (d.isLocal || d.status === 'online') ? 'good' : 'muted'">{{ runtime.catalogError ? '状态未知' : health(d) }}</span>
+        <span :class="notices.get(d.deviceId) ? 'caution' : !runtime.catalogError && (d.isLocal || d.status === 'online') ? 'good' : 'muted'">{{ option(d) }}</span>
       </button>
     </section>
   </div>
@@ -81,6 +96,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.caution { color: var(--warn); }
 .device-picker { position: relative; display: flex; align-items: center; gap: 4px; min-width: 0; }
 .source { min-width: 0; max-width: 178px; border: 1px solid var(--border); gap: 7px; justify-content: flex-start; padding-inline: 10px; }
 .source:hover, .source[aria-expanded=true] { border-color: var(--accent); }

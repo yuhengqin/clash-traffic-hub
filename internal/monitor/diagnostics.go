@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"math/bits"
+	"net"
 	"net/http"
+	"os"
 	"runtime/debug"
 
 	"traffic-monitor/internal/replication"
@@ -76,7 +78,23 @@ type deviceCheck struct {
 	Interrupted bool                `json:"interrupted"`
 	Pending     bool                `json:"pending"`
 }
+
+// 仅核对明确配置的私网 IP。代理和容器可能使用宿主机的地址，不自动更改允许的 Host。
+func missingLANAddress(host string, addresses []net.Addr) bool {
+	ip := net.ParseIP(host)
+	if !ip.IsPrivate() || len(addresses) == 0 {
+		return false
+	}
+	for _, a := range addresses {
+		if network, ok := a.(*net.IPNet); ok && ip.Equal(network.IP) {
+			return false
+		}
+	}
+	return true
+}
+
 type diagnostics struct {
+	AddressChanged bool          `json:"addressChanged,omitempty"`
 	Backup         *backupStatus `json:"backup,omitempty"`
 	Now            int64         `json:"now"`
 	Protocol       int           `json:"protocol"`
@@ -108,6 +126,11 @@ func (s *service) diagnostics(ctx context.Context) (diagnostics, error) {
 		d.Backup = &b
 	}
 	s.mu.Unlock()
+	if host := os.Getenv("TRAFFIC_MONITOR_LAN_HOST"); s.hubMode && net.ParseIP(host).IsPrivate() && !isContainerRuntime() {
+		if addrs, err := net.InterfaceAddrs(); err == nil {
+			d.AddressChanged = missingLANAddress(host, addrs)
+		}
+	}
 	var after *int64
 	if d.Upload {
 		cursor, err := s.loadUploadCursor(ctx)

@@ -230,6 +230,10 @@ table { border-spacing: 0; width: 100%; }
 .traffic-table { table-layout: fixed; }
 .traffic-table th, .traffic-table td { padding: 7px 14px; text-align: right; font-weight: 400; }
 .traffic-table .item { text-align: left; }
+.sort-options { display: grid; }
+.sort-options [aria-pressed="true"] { color: var(--accent); background: var(--tint); }
+.traffic-table .device-note { color: var(--muted); text-align: left; white-space: normal; font-size: 12px; font-weight: 400; min-height: 24px; line-height: 1.45; padding: 2px 0; }
+.traffic-table .device-note:hover { color: var(--accent); }
 .traffic-table thead th { height: 40px; padding-block: 0; font-size: 13px; color: var(--muted); background: var(--soft); position: sticky; top: 0; z-index: 1; }
 .traffic-table thead th:first-child { border-radius: var(--radius) 0 0 var(--radius); }
 .traffic-table thead th:last-child { border-radius: 0 var(--radius) var(--radius) 0; }
