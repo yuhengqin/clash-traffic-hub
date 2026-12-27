@@ -9,7 +9,7 @@ import {
 import { compareLabel, dimensions, getDirectPolicySummary, groupTrend, layer, maxCompare, metrics, setInteractiveRegion, state } from "../core/store.ts"
 import { refresh } from "../core/dashboard.ts"
 import { useNavigation } from "../core/navigation.ts"
-import { formatBytes, formatPercent, formatRelativeTime } from "../core/utils.ts"
+import { formatBytes, formatPercent } from "../core/utils.ts"
 import { byDevice, deviceName, primaryName, primaryTitle, secondaryName, secondaryTitle } from "../core/labels.ts"
 import { groupSoftware, type RankedRow } from "../core/ranking.ts"
 import type { Series } from "../core/models.ts"
@@ -27,12 +27,6 @@ const title = computed(() => layer.value === "ranking" ? primaryTitle.value
   : layer.value === "secondary" ? secondaryTitle.value : "连接明细")
 const itemLabel = computed(() => layer.value === "ranking" ? dimensions[analysis.dimension] : secondaryTitle.value)
 const name = computed(() => layer.value === "ranking" ? primaryName : secondaryName)
-function deviceNote(id: string) {
-  const d = data.devices.find(row => row.deviceId === id)
-  if (!d || runtime.catalogError) return ""
-  const last = d.lastBucketEnd ? " · 最近流量 " + formatRelativeTime(d.lastBucketEnd - 60000) : ""
-  return (deviceNotes.value.get(id) ?? "") + last
-}
 const rowIcon = computed(() => layer.value === "ranking" ? icons[analysis.dimension] : byDevice.value ? IconDevices : IconWorld)
 const drillable = computed(() => layer.value === "ranking" || (filters.mode === "detail" && filters.start >= runtime.minuteStart && !metrics.value.noDetails))
 const copyable = computed(() => layer.value === "ranking" ? ["process", "host"].includes(analysis.dimension) : !byDevice.value)
@@ -118,7 +112,8 @@ const start = computed(() => page.value.page * pageSize)
 const records = computed(() => matches.value.slice(start.value, Math.min(length.value, start.value + pageSize)).map(row => {
   const text = name.value(row.label)
   const index = term.value ? text.toLowerCase().indexOf(term.value) : -1
-  return { ...row, labelText: text, index }
+  const device = rowIcon.value === IconDevices && !runtime.catalogError ? deviceNotes.value.get(row.label) : undefined
+  return { ...row, labelText: text, index, device }
 }))
 const sortOptions = (Object.keys(columns) as Series[]).flatMap(key => [
   { label: columns[key] + "从高到低", key: key + "-desc" },
@@ -318,13 +313,13 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
       </thead>
       <tbody :key="layer + analysis.dimension">
         <tr v-for="row in records" :key="row.label"
-          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel, canCompare, selected, rowIcon === IconDevices && deviceNotes, row.sources, row.processes, list.openGroup === row.label]"
+          v-memo="[row.labelText, row.upload, row.download, row.total, total, term, copyable, drillable, itemLabel, canCompare, selected, row.device, row.sources, row.processes, list.openGroup === row.label]"
           @click="inspect(row)">
           <td v-if="canCompare" class="choose" @click.stop>
             <label v-if="!row.processes"><input type="checkbox" :checked="selected.includes(row.label)" :aria-label="'对比 ' + row.labelText"
               :disabled="selected.length >= maxCompare && !selected.includes(row.label)" @change="compareLabel(row.label)" /></label>
           </td>
-          <th scope="row" class="item">
+          <th scope="row" class="item" :class="{ 'device-item': row.device }">
             <CopyText :text="row.labelText" :label="itemLabel" :disabled="!!row.processes || !copyable || row.label === 'Unknown'">
               <component :is="drillable ? 'button' : 'span'" class="plain name" :data-label="row.label" :title="row.labelText" :aria-expanded="row.processes ? list.openGroup === row.label : undefined">
                 <component :is="rowIcon" aria-hidden="true" />
@@ -348,7 +343,15 @@ onUnmounted(() => setInteractiveRegion(layer.value, false))
               <div v-for="(s,i) in row.sources" :key="i">{{ deviceName(s.device) }} · {{ s.providers?.join(" → ") || "未记录订阅" }} · {{ formatBytes(s.bytes) }}</div>
               <div v-if="(row.sourceCount ?? 0) > row.sources.length">共 {{ row.sourceCount }} 项，仅列前 10 项</div>
             </div>
-            <button v-if="rowIcon === IconDevices && !runtime.catalogError" class="link device-note desktop" @click.stop="showDevices">{{ deviceNote(row.label) }}</button>
+            <template v-if="row.device">
+              <button class="link device-state" :class="{ online: row.device.online, caution: row.device.issue }"
+                @click.stop="showDevices">{{ row.device.status }}</button>
+              <button class="link device-note desktop" @click.stop="showDevices">
+                <span class="compact-note">{{ row.device.summary }}</span>
+                <span v-if="row.device.coverage">近一小时采样 {{ row.device.coverage }}</span>
+                <span v-if="row.device.last">{{ row.device.last }}</span>
+              </button>
+            </template>
             <span class="mobile bytes"><span>上传 {{ formatBytes(row.upload) }}</span><span>下载 {{ formatBytes(row.download) }}</span></span>
           </th>
           <td class="upload">{{ formatBytes(row.upload) }}</td>

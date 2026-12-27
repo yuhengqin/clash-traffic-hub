@@ -168,6 +168,23 @@ async function checkAnalysis(browser, origin, width, height) {
   else await page.keyboard.press("Escape")
   await panel.waitFor({ state: "hidden" })
   assert.equal(await page.evaluate(() => document.activeElement.id), "deviceStatusBtn")
+  const device = page.locator('.device-item:has([data-label="mac"])')
+  if (width > 990) {
+    if (origin.includes(lanHost)) assert.doesNotMatch(await device.innerText(), /近一小时采样/)
+    else await device.getByText(/近一小时采样/).waitFor()
+    assert.match(await device.locator(".device-note").innerText(), /最近流量/)
+    const [name, status, note] = await Promise.all([".name", ".device-state", ".device-note"].map(s => device.locator(s).boundingBox()))
+    assert.ok(status.x >= name.x + name.width && status.y < name.y + name.height && note.y >= status.y + status.height)
+    for (const button of [".device-state", ".device-note"]) {
+      await device.locator(button).click()
+      await panel.waitFor()
+      assert.equal(await page.locator(".explorer").getAttribute("data-layer"), "ranking")
+      await page.keyboard.press("Escape")
+      await panel.waitFor({ state: "hidden" })
+    }
+  } else if (phone) {
+    assert.equal(await device.locator(".device-state:visible, .device-note:visible").count(), 0)
+  }
   assert.equal(await page.locator("#meterBtn").getAttribute("aria-expanded"), "false")
   assert.ok(!queries.some(url => url.pathname.endsWith("/meter")))
   await page.click("#meterBtn")
@@ -255,6 +272,10 @@ async function checkDeviceStatus(browser, origin) {
   })
   await ready(page)
   await page.locator("#deviceStatusBtn").getByText("采集失败").waitFor()
+  const rowStatus = id => page.locator(`.device-item:has([data-label="${id}"]) .device-state`)
+  assert.equal(await rowStatus("mac").innerText(), "采集失败")
+  assert.equal(await rowStatus("linux").innerText(), "离线或休眠")
+  assert.equal(await page.locator(".device-state.online.caution").count(), 0)
   await page.getByRole("button", { name: "查看设备状态" }).click()
   const status = page.locator("aside#devicePanel")
   const mac = status.locator('[data-status-device="mac"]')
@@ -266,7 +287,7 @@ async function checkDeviceStatus(browser, origin) {
   assert.match(await status.locator('[data-status-device="linux"]').innerText(), /报告已过期/)
   assert.match(await status.locator('[data-status-device="nas"]').innerText(), /尚未收到诊断信息/)
   await page.click(".theme")
-  for (const width of [1280, 1024, 920]) {
+  for (const width of [1280, 1024, 991, 920]) {
     await page.setViewportSize({ width, height: 800 })
     assert.ok(await page.evaluate(() => document.querySelector(".explorer").getBoundingClientRect().right <=
       document.querySelector("aside").getBoundingClientRect().left && document.documentElement.scrollWidth <= innerWidth))

@@ -622,3 +622,121 @@ button.other span:first-child { margin-right: auto; }
   .traffic-table.comparable .share { width: 50px; }
   .traffic-table.comparable .share span:last-child { width: 49px; }
 }
+
+/* 桌面看板：筛选器在分区外，指标、趋势与对账共用一个区块。 */
+@media (max-width: 990px) {
+  .traffic-summary { display: contents; }
+  .kpis :is(.total, .count) > span > svg, .device-state, .device-note span:not(.compact-note) { display: none; }
+}
+@media (width > 990px) {
+  .workspace {
+    --board-gap: clamp(16px, 2vw, 30px);
+    --panel-pad: clamp(12px, 1.35vw, 20px);
+    --panel-bg: var(--surface);
+    --panel-well: var(--soft);
+    --panel-shadow: 0 1px 3px rgb(27 36 68 / 4%);
+    --switch-track: #e9ebef;
+    --switch-selected: var(--surface);
+    --switch-shadow: 0 1px 5px rgb(24 34 51 / 9%);
+    background: var(--soft);
+    column-gap: var(--board-gap);
+    padding-right: var(--board-gap);
+  }
+  :root[data-theme="dark"] .workspace {
+    --panel-bg: var(--soft);
+    --panel-well: #272f3a;
+    --panel-shadow: 0 1px 3px rgb(0 0 0 / 14%);
+    --switch-track: #242b36;
+    --switch-selected: var(--border);
+    --switch-shadow: 0 1px 5px rgb(0 0 0 / 20%);
+    background: var(--surface);
+  }
+  .traffic-summary, .explorer, .tool-page {
+    --surface: var(--panel-bg);
+    --soft: var(--panel-well);
+    padding-inline: var(--panel-pad);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: var(--panel-shadow);
+  }
+  .tool-page, .explorer { align-self: start; margin-block: 14px 20px; }
+  .tool-page { padding-block: var(--panel-pad); }
+  .traffic-summary { padding-top: 16px; }
+  .traffic-summary > .notice:first-child { margin-top: 0; }
+  .workspace .skeleton i, .scope .focus-tag { background: var(--panel-bg); }
+  .controls { padding: 16px 0; gap: 10px; flex-wrap: wrap; }
+  .controls .source { background: var(--panel-bg); border-color: var(--line); border-radius: 10px; }
+  .controls :is(.ranges, .segmented) {
+    flex: none;
+    gap: 2px;
+    padding: 3px;
+    margin-left: auto;
+    background: var(--switch-track);
+    border: 0;
+    border-radius: 10px;
+  }
+  .controls :is(.ranges, .segmented) .plain {
+    min-height: max(30px, var(--target) - 6px);
+    padding-inline: clamp(7px, 1vw, 14px);
+    border-radius: 7px;
+  }
+  .controls :is(.ranges, .segmented) [aria-pressed="true"] { color: var(--text); }
+  .controls .ranges[data-highlight]::before, .controls .segmented::before,
+  .controls .ranges:not([data-highlight]) [aria-pressed="true"] {
+    background: var(--switch-selected);
+    border-radius: 7px;
+    box-shadow: var(--switch-shadow);
+  }
+  .traffic-summary .kpis {
+    grid-template-columns: 1.15fr 1fr 1fr .85fr;
+    gap: 0;
+    padding: 0 0 13px;
+  }
+  .kpis > div + div { border-left: 1px solid var(--line); padding-left: var(--panel-pad); }
+  .traffic-summary .kpis > div > span { min-height: 24px; gap: 6px; margin-bottom: 4px; flex-wrap: wrap; }
+  .kpis > div > span > svg {
+    width: 24px;
+    height: 24px;
+    padding: 4px;
+    border-radius: 7px;
+    background: color-mix(in srgb, currentColor 10%, var(--surface));
+  }
+  .kpis .total > span > svg { color: var(--accent); }
+  .traffic-summary .kpis strong { font-size: clamp(20px, 1.9vw, 26px); line-height: 34px; }
+  .traffic-summary .kpis .total strong { font-size: clamp(24px, 2.4vw, 32px); font-weight: 680; }
+  .kpis small { font-size: 14px; }
+  .kpis .row { gap: 2px 8px; }
+  .explorer { padding-bottom: 6px; container-type: inline-size; }
+  .table-title { min-height: 60px; }
+  .table-title .search { background: var(--soft); border-radius: 10px; }
+  .table-title .search:not(:focus-within) { border-color: transparent; }
+  .traffic-table thead th { height: 36px; }
+  .traffic-table .share { width: 20%; }
+  .traffic-table tbody :is(th, td) { padding-block: 4px; height: 65px; }
+  .traffic-table .name { gap: 8px; font-weight: 570; }
+  .device-item .copy-field, .device-state { display: inline-flex; vertical-align: middle; }
+  .device-item :is(.name, .device-state) { min-height: 30px; }
+  .device-state { font-size: 12px; font-weight: 400; gap: 4px; margin-left: 4px; color: var(--muted); }
+  .device-state.caution { color: var(--warn); }
+  .device-state::before { content: ""; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+  .device-state.online::before { background: var(--good); }
+  .device-note .compact-note, .device-note:has(.compact-note:only-child) { display: none; }
+  .traffic-table .device-note { flex-wrap: wrap; justify-content: flex-start; gap: 0 8px; }
+  .device-note > span { text-wrap: pretty; }
+  @container (width < 960px) {
+    .traffic-table .share { width: 17%; }
+    .traffic-table :is(.upload, .download, .total) { width: 13%; font-size: 13px; }
+    .traffic-table :is(th, td) { padding-inline: 8px; }
+    .traffic-table .choose { width: 42px; }
+    .drillable :is(td, th):last-child { width: 30px; }
+  }
+  @container (width < 690px) {
+    .table-title { flex-wrap: wrap; }
+    .table-title .search { max-width: 152px; }
+    .traffic-table .name svg, .traffic-table .track { display: none; }
+    .traffic-table .choose { width: 32px; }
+    .drillable :is(td, th):last-child { width: 18px; }
+    .traffic-table :is(.upload, .download, .total) { width: 74px; }
+    .traffic-table .share span:last-child { width: auto; margin-left: auto; }
+  }
+}

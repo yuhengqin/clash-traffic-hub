@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue"
 import { NPopover } from "naive-ui"
-import { IconArrowDownLeft, IconArrowUpRight, IconChevronDown, IconInfoCircle } from "@tabler/icons-vue"
+import { IconArrowDownLeft, IconArrowUpRight, IconArrowsLeftRight, IconChevronDown, IconDevices, IconInfoCircle, IconListNumbers } from "@tabler/icons-vue"
 import {
   state, metrics, expandToFullUTCDays, setFocus, setMode, zoomToWindow, canUseLocalControls, openSettings,
   computeTrend, dimensions, groupTrend, visibleDimensions,
 } from "../core/store.ts"
 import type { Dimension } from "../core/models.ts"
 import { issues, showDevices, snapshot } from "../core/diagnostics.ts"
-import { deviceName, primaryName } from "../core/labels.ts"
+import { byDevice, deviceName, primaryName } from "../core/labels.ts"
 import { plottable } from "../core/trend.ts"
 import { changeWithUndo, undoView } from "../core/navigation.ts"
 import { useLazyView } from "../core/panel.ts"
@@ -130,7 +130,7 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
   <Plan v-if="runtime.cycles && analysis.overview" />
   <section class="kpis" aria-label="流量概览" :aria-busy="runtime.pending.size > 0">
     <div v-for="kpi in kpis" :key="kpi.key" :class="kpi.key">
-      <span v-if="kpi.key === 'total'">总流量
+      <span v-if="kpi.key === 'total'"><IconArrowsLeftRight aria-hidden="true" />总流量
         <NPopover v-if="metrics.partial && !unavailable" trigger="click" placement="bottom-start" v-model:show="gapInfo"
           :to="false" :show-arrow="false">
           <template #trigger>
@@ -157,7 +157,10 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
       <p v-if="kpi.key === 'total' && metrics.focusShare" class="muted">{{ metrics.focusShare }}</p>
     </div>
     <div class="count" :title="metrics.countCard.note">
-      <span>{{ metrics.countCard.label }}</span>
+      <span>
+        <component :is="(analysis.focus ? byDevice : analysis.dimension === 'device') ? IconDevices : IconListNumbers" aria-hidden="true" />
+        {{ metrics.countCard.label }}
+      </span>
       <strong id="countValue" class="value" :key="count" :class="{ placeholder: runtime.pending.has(analysis.focus ? 'secondary' : 'ranking') }">{{ count.split(" / ")[0] }} <small v-if="count.includes(' / ')">/ {{ count.split(" / ")[1] }} 台</small></strong>
     </div>
   </section>
@@ -208,7 +211,9 @@ const fullDays = computed(() => expandToFullUTCDays(filters.start, filters.endEx
   </Teleport>
 </template>
 <style scoped>
-#meterPanel { border-bottom: 1px solid var(--line); }
+@media (max-width: 990px) {
+  #meterPanel { border-bottom: 1px solid var(--line); }
+}
 #meterBtn { width: 100%; justify-content: flex-start; padding-inline: 0; font-weight: 580; scroll-margin-top: 10px; }
 #meterBtn[aria-expanded=false] svg { transform: rotate(-90deg); }
 #meterBtn span { color: var(--warn); font-weight: 450; font-size: 12px; }

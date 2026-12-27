@@ -5,6 +5,7 @@ import type { Device } from "./models.ts"
 import { api } from "./dashboard.ts"
 import { isAbortError } from "./api.ts"
 import { devicePanel, toggleDevices } from "./navigation.ts"
+import { formatRelativeTime } from "./utils.ts"
 
 interface Check extends Device {
   pending: boolean; lastClockOffsetMs: number; interrupted: boolean; covered: number
@@ -64,9 +65,14 @@ export const devices = computed(() => data.devices.map(d => {
 
 export const issues = computed(() => devices.value.filter(v => v.issue &&
   (filters.device === "all" || filters.device === v.d.deviceId)))
-export const deviceNotes = computed(() => new Map(devices.value.map(({ d, issue, check }) => {
-  const coverage = check && (check.covered || check.health?.sampling !== "unconfigured") ? " · 近一小时 " + check.covered + "/60 分钟" : ""
-  return [d.deviceId, (issue || health(d)) + coverage]
+export const deviceNotes = computed(() => new Map(devices.value.map(({ d, label, issue, check }) => {
+  const status = issue || label
+  const coverage = check && (check.covered || check.health?.sampling !== "unconfigured") ? check.covered + "/60 分钟" : ""
+  const last = d.lastBucketEnd ? "最近流量 " + formatRelativeTime(d.lastBucketEnd - 60000) : ""
+  return [d.deviceId, {
+    status, coverage, last, issue: !!issue, online: !issue && (d.isLocal || d.status === "online"),
+    summary: [status, coverage && "近一小时 " + coverage, last].filter(Boolean).join(" · "),
+  }]
 })))
 export function showDevices() {
   if (!devicePanel.value) toggleDevices()

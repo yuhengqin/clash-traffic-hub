@@ -135,7 +135,9 @@ useDashboard()
           </button>
           <button class="link" id="allFindings" @click="visit('report', 'allFindings')">查看全部 {{ findings.length }} 条洞察</button>
         </div>
-        <Overview v-if="runtime.ready" :dark />
+        <div v-if="runtime.ready" class="traffic-summary">
+          <Overview :dark />
+        </div>
         <template v-else-if="!status">
           <div class="skeleton" aria-hidden="true"><i /><i /><i /><i /></div>
           <div class="empty" role="status">正在读取设备和流量…</div>

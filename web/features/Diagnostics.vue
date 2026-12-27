@@ -132,4 +132,11 @@ body:has(aside#devicePanel) .controls { flex-wrap: wrap; gap: 8px; }
   body:has(aside#devicePanel) .kpis strong { font-size: 21px; }
   body:has(aside#devicePanel) .table-title { flex-wrap: wrap; }
 }
+@media (990px < width <= 1250px) {
+  body:has(aside#devicePanel) .kpis { grid-template-columns: 1.65fr repeat(3, 1fr); gap: 0; }
+  body:has(aside#devicePanel) .kpis > div + div { padding-left: 8px; }
+  body:has(aside#devicePanel) .ranges { justify-content: space-between; }
+  body:has(aside#devicePanel) .traffic-table :is(th, td) { padding-inline: 2px; }
+  body:has(aside#devicePanel) .traffic-table .share { width: 62px; }
+}
 </style>
