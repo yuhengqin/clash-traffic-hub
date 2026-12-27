@@ -49,8 +49,8 @@ export default defineConfig({
         chunkFileNames: ({ name }) => /^[_.]/.test(name) ? "assets/shared-[name]-[hash].js" : "assets/[name]-[hash].js",
         codeSplitting: {
           groups: [
-            { name: "echarts", priority: 2, test: /node_modules[\\/]echarts[\\/]/ },
-            { name: "zrender", priority: 3, test: /node_modules[\\/]zrender[\\/]/ },
+            // 趋势图总是一同加载 ECharts 和 zrender，合并后省去跨文件的导入与导出。
+            { name: "echarts", priority: 2, test: /node_modules[\\/](echarts|zrender)[\\/]/ },
             { name: "ui", test: /node_modules/ },
           ],
         },
