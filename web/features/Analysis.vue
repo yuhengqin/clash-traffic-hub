@@ -53,7 +53,7 @@ async function load() {
       const start = midnight(view.calendarMonth || moveDay(today, -55))
       const end = Math.min(stop, view.calendarMonth ? midnight(moveDay(view.calendarMonth, 0, 1)) : stop)
       days.value = start >= end ? [] : await client.read<Point[]>("analysis", "traffic/trend", {
-        start, end: end - 1, bucket: dayMS, zone: view.calendarUTC ? "UTC" : localZone,
+        start, end: end - 1, bucket: dayMS, calendar: 1, zone: view.calendarUTC ? "UTC" : localZone,
       })
     } else if (tab === "report") {
       report.value = await client.read<Report>("analysis", "traffic/insights", view.period ? { period: view.period, zone: localZone } : {})

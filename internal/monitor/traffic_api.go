@@ -186,6 +186,12 @@ func (s *service) handleTrend(r *http.Request) trafficResult {
 		return trafficResult{http.StatusBadRequest, err}
 	}
 	var data any
+	if q.Has("calendar") {
+		if q.Get("calendar") != "1" || group.column != "" || len(scope.filter) > 0 || bucket != summaryBucketSize || end-start > 57*summaryBucketSize || start%minuteMS != 0 || device != q.Get("device") {
+			return trafficResult{400, errors.New("日历只支持按设备查看近八周以内的日期范围")}
+		}
+		scope.calendar = true
+	}
 	if group.column == "" {
 		data, err = s.queryTrend(r.Context(), start, end, bucket, scope, device)
 	} else {

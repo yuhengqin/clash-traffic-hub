@@ -17,6 +17,7 @@ type aggregatedData struct {
 }
 
 type trendPoint struct {
+	Interrupted        bool   `json:"interrupted,omitempty"`
 	MissingSourceBytes int64  `json:"missingSourceBytes,omitempty"`
 	Coverage           string `json:"coverage,omitempty"`
 	Precision          string `json:"precision,omitempty"`

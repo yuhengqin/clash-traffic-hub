@@ -64,6 +64,7 @@ export interface Ranking extends Traffic {
   sourceCount?: number
 }
 export interface Point {
+  interrupted?: boolean
   missingSourceBytes?: number
   coverage?: "observed" | "partial" | "unobserved" | "expired" | "future"
   precision?: "minute" | "hour" | "day"

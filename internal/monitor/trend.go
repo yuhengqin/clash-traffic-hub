@@ -9,6 +9,7 @@ import (
 )
 
 type trendFilter struct {
+	calendar bool
 	offset   int64
 	zone     *time.Location
 	deviceID string
@@ -209,6 +210,12 @@ func (s *service) queryTrend(ctx context.Context, start, end, bucket int64, scop
 	points, err := grid.points(ctx, cov)
 	if err != nil {
 		return nil, err
+	}
+	if scope.calendar {
+		err = q.walkInterruptions(ctx, start, end+1, selected, func(_ string, at int64) { points[grid.slot(at)].Interrupted = true })
+		if err != nil {
+			return nil, err
+		}
 	}
 	filter, args := scope.filter.sql(device)
 	for _, part := range grid.plan.spans {

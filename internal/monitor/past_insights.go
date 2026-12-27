@@ -162,22 +162,6 @@ func (q *trafficSnapshot) excludeInterrupted(ctx context.Context, cov coverage, 
 			affected[dev] = true
 		}
 	}
-	for _, at := range q.interrupted {
-		clear(q.local, at)
-	}
-	rows, err := q.tx.QueryContext(ctx, `SELECT device_id,bucket_start FROM meter_minutes
- WHERE bucket_start>=? AND bucket_start<? AND (gaps>0 OR resets>0) AND (?='' OR device_id=?)`, start, end, id, id)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var dev string
-		var at int64
-		if err := rows.Scan(&dev, &at); err != nil {
-			return 0, err
-		}
-		clear(dev, at)
-	}
-	return len(affected), rows.Err()
+	err := q.walkInterruptions(ctx, start, end, id, clear)
+	return len(affected), err
 }

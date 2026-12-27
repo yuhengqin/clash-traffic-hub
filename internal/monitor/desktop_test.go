@@ -86,6 +86,14 @@ func TestYesterdaySnapshotAndMeterHistory(t *testing.T) {
 	if get().Reason == "" {
 		t.Fatal("compared after reset")
 	}
+	cal := fmt.Sprintf("/api/traffic/trend?zone=UTC&calendar=1&bucket=86400000&start=%d&end=%d", prev, now.UnixMilli()-1)
+	days := readSyncResponse[[]trendPoint](t, syncTestRequest(t, s.routes(), "GET", cal+"&device=mac", nil))
+	if len(days) != 2 || days[0].Interrupted || !days[1].Interrupted || days[1].Download != 9 {
+		t.Fatal(days)
+	}
+	if rec := syncTestRequest(t, s.routes(), "GET", cal+"&groupBy=process", nil); rec.Code != 400 {
+		t.Fatal(rec.Code)
+	}
 	url := fmt.Sprintf("/api/traffic/meter?start=%d&end=%d&zone=UTC", prev, now.UnixMilli()-1)
 	result := readSyncResponse[meterResult](t, syncTestRequest(t, s.routes(), "GET", url+"&device=mac", nil))
 	if len(result.Days) != 2 || result.Days[0].Minutes != 1 || result.Days[0].Delta != -9 || result.Days[1].Delta != 9 || !result.Days[1].Interrupted || len(result.Peaks) != 2 || result.Peaks[0].Start != start || result.Devices[0].Minutes != 2 || result.Devices[0].First != prev {

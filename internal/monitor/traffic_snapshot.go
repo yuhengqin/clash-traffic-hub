@@ -94,3 +94,25 @@ func (q *trafficSnapshot) interruptions(ctx context.Context, start, until int64,
 	}
 	return affected, rows.Err()
 }
+
+// 需要定位异常发生的分钟时，按校时后的落点合并同一快照里的持久化记录和待刷盘记录。
+func (q *trafficSnapshot) walkInterruptions(ctx context.Context, start, end int64, id string, visit func(string, int64)) error {
+	for _, at := range q.interrupted {
+		visit(q.local, at)
+	}
+	rows, err := q.tx.QueryContext(ctx, `SELECT device_id,bucket_start FROM meter_minutes
+ WHERE bucket_start>=? AND bucket_start<? AND (gaps>0 OR resets>0) AND (?='' OR device_id=?)`, start, end, id, id)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dev string
+		var at int64
+		if err := rows.Scan(&dev, &at); err != nil {
+			return err
+		}
+		visit(dev, at)
+	}
+	return rows.Err()
+}
