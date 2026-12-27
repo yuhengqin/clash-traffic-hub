@@ -1382,10 +1382,14 @@ async function checkExplore(browser, origin, width) {
   assert.equal(await page.locator(".finding-count").innerText(), "1")
   if (width > 990) {
     const viewport = page.viewportSize()
-    for (const w of [1000, 1181]) {
+    for (const w of [991, 1000, 1181]) {
       await page.setViewportSize({ width: w, height: viewport.height })
-      const heights = await page.locator(".workspace-tools button").evaluateAll(buttons => buttons.map(b => b.clientHeight))
-      assert.equal(heights[1], heights[0], "洞察角标不应把导航文字挤成两行")
+      const rows = await page.locator(".dimensions button").evaluateAll(buttons => buttons.map(b => ({
+        iconLeft: b.querySelector("svg").getBoundingClientRect().left,
+        height: b.clientHeight, overflow: b.scrollWidth > b.clientWidth,
+      })))
+      assert.ok(rows.every(row => row.iconLeft === rows[0].iconLeft), "两组侧栏图标应在同一列")
+      assert.ok(rows.every(row => row.height === rows[0].height && !row.overflow), "洞察角标不应导致导航换行或溢出")
     }
     await page.setViewportSize(viewport)
   }
